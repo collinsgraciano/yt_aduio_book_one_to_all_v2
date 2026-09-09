@@ -225,9 +225,9 @@ def sync_chapters_from_remote():
         """)
     )
 
-    # 3. 连接远程库，读取已上传的章节
+    # 3. 连接远程库（server-side cursor 流式拉取：全量 fetchall 遇 66 万行会把内存撑到 1GB+ 触发 OOM 重启）
     try:
-        remote_conn = pg_connect(remote_dsn, autocommit=True)
+        remote_conn = pg_connect(remote_dsn, autocommit=False, connect_timeout=15)
     except Exception as e:
         logger.error("连接远程数据库失败: %s", e)
         raise HTTPException(
@@ -235,50 +235,30 @@ def sync_chapters_from_remote():
             detail=f"无法连接远程数据库 ({safe_host}): {type(e).__name__}: {str(e)[:200]}",
         )
 
-    remote_chapters: list[dict] = []
     try:
-        with remote_conn:
-            with remote_conn.cursor() as remote_cur:
-                remote_cur.execute(
-                    """SELECT book_id, chapter_id, book_name, chapter_name,
-                              audio_url, telegram_file_id, telegram_message_id,
-                              telegram_bot_id, telegram_bot_user_id,
-                              upload_status, uploaded_at, worker_id, claimed_at,
-                              error_message
-                       FROM audiobook_chapters
-                       WHERE upload_status = 'uploaded'
-                       ORDER BY book_id, chapter_id"""
-                )
-                cols = [desc[0] for desc in remote_cur.description]
-                for row in remote_cur.fetchall():
-                    remote_chapters.append(dict(zip(cols, row)))
+        local_conn = pg_connect(get_dsn(), autocommit=False, connect_timeout=15)
     except Exception as e:
-        logger.error("从远程库读取章节失败: %s", e)
+        remote_conn.close()
+        logger.error("连接本地数据库失败: %s", e)
         raise HTTPException(
-            status_code=502,
-            detail=f"从远程库读取章节失败: {type(e).__name__}: {str(e)[:200]}",
+            status_code=503,
+            detail=f"连接本地数据库失败: {type(e).__name__}: {str(e)[:200]}",
         )
 
-    total_to_sync = len(remote_chapters)
-    logger.info("远程库已上传章节: %d 条", total_to_sync)
-
-    if total_to_sync == 0:
-        return {
-            "message": f"远程库 ({safe_host}) 无已上传章节，无需同步",
-            "remote_host": safe_host,
-            "remote_uploaded": 0,
-            "synced": 0,
-            "local_stats_before": {
-                "total": local_stats_before["total"] if local_stats_before else 0,
-                "uploaded": local_stats_before["uploaded"] if local_stats_before else 0,
-                "failed": local_stats_before["failed"] if local_stats_before else 0,
-                "pending": local_stats_before["pending"] if local_stats_before else 0,
-            },
-        }
-
-    # 4. 批量写入本地库（upsert: 不存在则插入，存在则合并 TG 缓存字段）
-    BATCH_SIZE = 500
+    # 4. 流式拉取远程章节并分批写入本地库（upsert: 不存在则插入，存在则合并 TG 缓存字段）
+    BATCH_SIZE = 5000
     total_synced = 0
+
+    REMOTE_SELECT_SQL = """
+        SELECT book_id, chapter_id, book_name, chapter_name,
+               audio_url, telegram_file_id, telegram_message_id,
+               telegram_bot_id, telegram_bot_user_id,
+               upload_status, uploaded_at, worker_id, claimed_at,
+               error_message
+        FROM audiobook_chapters
+        WHERE upload_status = 'uploaded'
+        ORDER BY book_id, chapter_id
+    """
 
     UPSERT_SQL = """
         INSERT INTO public.audiobook_chapters (
@@ -304,51 +284,49 @@ def sync_chapters_from_remote():
     """
 
     try:
-        local_conn = pg_connect(get_dsn(), autocommit=False)
-    except Exception as e:
-        logger.error("连接本地数据库失败: %s", e)
-        raise HTTPException(
-            status_code=503,
-            detail=f"连接本地数据库失败: {type(e).__name__}: {str(e)[:200]}",
-        )
-
-    try:
-        with local_conn:
+        with remote_conn.cursor(name="remote_sync_cursor") as remote_cur:
+            remote_cur.itersize = BATCH_SIZE
+            remote_cur.execute(REMOTE_SELECT_SQL)
             with local_conn.cursor() as local_cur:
-                for i in range(0, total_to_sync, BATCH_SIZE):
-                    batch = remote_chapters[i:i + BATCH_SIZE]
-                    params = [
-                        (
-                            ch["book_id"],
-                            ch["chapter_id"],
-                            ch["book_name"],
-                            ch["chapter_name"],
-                            ch["audio_url"],
-                            ch["telegram_file_id"],
-                            ch["telegram_message_id"],
-                            ch["telegram_bot_id"],
-                            ch["telegram_bot_user_id"],
-                            ch["upload_status"],
-                            ch["uploaded_at"],
-                            ch["worker_id"],
-                            ch["claimed_at"],
-                            ch["error_message"],
-                        )
-                        for ch in batch
-                    ]
-                    local_cur.executemany(UPSERT_SQL, params)
-                    total_synced += len(batch)
-                    logger.info("已同步 %d/%d 条章节到本地库", total_synced, total_to_sync)
-            local_conn.commit()
+                while True:
+                    rows = remote_cur.fetchmany(BATCH_SIZE)
+                    if not rows:
+                        break
+                    # fetchmany 返回的元组列顺序与 UPSERT_SQL 列顺序完全一致
+                    local_cur.executemany(UPSERT_SQL, rows)
+                    local_conn.commit()
+                    total_synced += len(rows)
+                    if total_synced % (BATCH_SIZE * 5) == 0:
+                        logger.info("已同步 %d 条章节到本地库", total_synced)
+        logger.info("远程库已上传章节流式同步完成: %d 条", total_synced)
     except Exception as e:
-        logger.error("批量更新本地库失败: %s", e)
+        local_conn.rollback()
+        remote_conn.rollback()
+        logger.error("同步过程中出错: %s", e)
         return {
-            "message": f"同步过程中出错（已同步 {total_synced}/{total_to_sync}）: "
+            "message": f"同步过程中出错（已同步 {total_synced} 条）: "
                        f"{type(e).__name__}: {str(e)[:200]}",
             "remote_host": safe_host,
-            "remote_uploaded": total_to_sync,
+            "remote_uploaded": total_synced,
             "synced": total_synced,
             "error": f"{type(e).__name__}: {str(e)[:200]}",
+            "local_stats_before": {
+                "total": local_stats_before["total"] if local_stats_before else 0,
+                "uploaded": local_stats_before["uploaded"] if local_stats_before else 0,
+                "failed": local_stats_before["failed"] if local_stats_before else 0,
+                "pending": local_stats_before["pending"] if local_stats_before else 0,
+            },
+        }
+    finally:
+        remote_conn.close()
+        local_conn.close()
+
+    if total_synced == 0:
+        return {
+            "message": f"远程库 ({safe_host}) 无已上传章节，无需同步",
+            "remote_host": safe_host,
+            "remote_uploaded": 0,
+            "synced": 0,
             "local_stats_before": {
                 "total": local_stats_before["total"] if local_stats_before else 0,
                 "uploaded": local_stats_before["uploaded"] if local_stats_before else 0,
@@ -401,7 +379,7 @@ def sync_chapters_from_remote():
     return {
         "message": msg,
         "remote_host": safe_host,
-        "remote_uploaded": total_to_sync,
+        "remote_uploaded": total_synced,
         "synced": total_synced,
         "books_status_updated": books_updated,
         "local_stats_before": {
