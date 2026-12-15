@@ -1,9 +1,9 @@
-"""运行核心：Podcast 管理（Show 封面、统一 Show 同步、Sensenova AI 引擎）+ Monkey-Patch。
+"""运行核心：Podcast 管理（Show 封面、统一 Show 同步、统一 AI 引擎）+ Monkey-Patch。
 
 对应原 runtime_core.py 行 8269-10247：
 - _PODCAST_RUNTIME_DEFAULTS + 二次 apply_runtime_config（行 8278-8299）
 - 所有 _podcast_* 辅助函数（行 8308-9270）
-- Sensenova AI 封面/文本引擎（行 8985-9237）
+- 统一 AI 封面/文本调用（经 ai_client）
 - 本地文字渐变封面生成（行 9392-9456）
 - _podcast_generate_named_cover_image / _show_cover_image（行 9500-9593）
 - Podcast 播放列表同步（行 9596-10116）
@@ -35,8 +35,8 @@ from google.auth.transport.requests import Request as GoogleAuthRequest
 from googleapiclient.http import MediaFileUpload
 from googleapiclient.errors import HttpError
 from PIL import Image, ImageDraw, ImageFont, ImageOps
-from openai import OpenAI
 
+from . import ai_client
 from . import config as cfg
 from .runtime import log, sanitize_filename, runtime_console_print, write_json_file
 from .audio import download_file
@@ -77,13 +77,6 @@ _PODCAST_RUNTIME_DEFAULTS = {
     "YOUTUBE_PODCAST_IMAGE_SIZE": 2048,
     "YOUTUBE_PODCAST_IMAGE_MAX_BYTES": 2097152,
     "YOUTUBE_PODCAST_SHOW_PLAYLIST_SETTING_KEY": "podcast_longform_show_playlist_id",
-    "SENSENOVA_BASE_URL": "https://token.sensenova.cn/v1",
-    "SENSENOVA_API_KEY": "sk-8Tr86c17YvA5jBEoem2uYYAQGXGzmpDU",
-    "YOUTUBE_PODCAST_TEXT_MODEL_PRIMARY": "deepseek-v4-flash",
-    "YOUTUBE_PODCAST_TEXT_MODEL_FALLBACK": "sensenova-6.7-flash-lite",
-    "YOUTUBE_PODCAST_IMAGE_MODEL_PRIMARY": "sensenova-u1-fast",
-    "YOUTUBE_PODCAST_TEXT_MODEL_RETRIES": 2,
-    "YOUTUBE_PODCAST_IMAGE_MODEL_RETRIES": 3,
     "YOUTUBE_PODCAST_AI_RETRY_BASE_SECONDS": 30.0,
     "YOUTUBE_PODCAST_YT_RETRIES": 5,
     "YOUTUBE_PODCAST_YT_RETRY_BASE_SECONDS": 3.0,
@@ -566,492 +559,25 @@ def _update_playlist_item_position_with_client(youtube, playlist_item_id, playli
 
 
 # ============================================================================
-# Sensenova 封面回退（原文件 cover 段，行 4364-4542，这里放 podcast.py 内联）
-# 依赖 _podcast_* 辅助函数，自然归属 podcast.py。
-# 同时 cover.py 中的 _dispatch_cover_text / _dispatch_cover_image 通过 lazy import 调用。
+# 统一 AI 文本 / 封面生成（全部走 pipeline.ai_client，不再使用第三方旧服务）
 # ============================================================================
 
-def _podcast_create_sensenova_client():
-    return OpenAI(
-        base_url=str(getattr(cfg, "SENSENOVA_BASE_URL", "https://token.sensenova.cn/v1") or "").strip(),
-        api_key=str(getattr(cfg, "SENSENOVA_API_KEY", "") or "").strip(),
-    )
-
-
-def _podcast_extract_chat_text(response):
-    try:
-        return str(response.choices[0].message.content or "").strip()
-    except Exception:
-        return ""
-
-
-def _podcast_is_rate_limited_error(error):
-    text = _podcast_error_text(error).lower()
-    return any(
-        token in text
-        for token in [
-            "429",
-            "rate limit",
-            "too many requests",
-            "quota",
-            "exceeded",
-            "rate_limit",
-            "call limit",
-        ]
-    )
-
-
-def _podcast_is_security_rejection_error(error):
-    text = _podcast_error_text(error).lower()
-    return (
-        "security reasons" in text
-        or ("invalid_request_error" in text and "'code': '18'" in text)
-        or ('"code": "18"' in text)
-        or ('"code":18' in text)
-    )
-
-
-def _podcast_is_retryable_ai_error(error):
-    text = _podcast_error_text(error).lower()
-    if _podcast_is_rate_limited_error(text):
-        return True
-    return any(
-        token in text
-        for token in [
-            "timeout",
-            "timed out",
-            "connection",
-            "temporarily",
-            "temporarily unavailable",
-            "server error",
-            "service unavailable",
-            "bad gateway",
-            "502",
-            "503",
-            "504",
-            "internal error",
-            "overloaded",
-        ]
-    )
-
-
-def _podcast_chat_complete_with_model(client, model, prompt, system_prompt="You are a helpful assistant."):
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ],
-    )
-    return _podcast_extract_chat_text(response)
-
-
 def _podcast_generate_text_via_models(prompt, purpose, fallback_text=""):
-    api_key = str(getattr(cfg, "SENSENOVA_API_KEY", "") or "").strip()
-    if not api_key:
-        return {
-            "text": fallback_text,
-            "model": "fallback",
-            "error": "SENSENOVA_API_KEY is empty",
-        }
-
-    client = _podcast_create_sensenova_client()
-    attempts_log = []
-    models = [
-        str(getattr(cfg, "YOUTUBE_PODCAST_TEXT_MODEL_PRIMARY", "deepseek-v4-flash") or "deepseek-v4-flash").strip(),
-        str(
-            getattr(cfg, "YOUTUBE_PODCAST_TEXT_MODEL_FALLBACK", "sensenova-6.7-flash-lite")
-            or "sensenova-6.7-flash-lite"
-        ).strip(),
-    ]
-    retries = max(1, int(getattr(cfg, "YOUTUBE_PODCAST_TEXT_MODEL_RETRIES", 2) or 2))
-
-    for model_index, model in enumerate(models):
-        if not model:
-            continue
-        for attempt_index in range(retries):
-            try:
-                if attempt_index > 0 or model_index > 0:
-                    _podcast_progress(
-                        f"{purpose}: trying text model {model} (attempt {attempt_index + 1}/{retries})"
-                    )
-                text = _podcast_chat_complete_with_model(client, model, prompt)
-                if text:
-                    return {
-                        "text": text,
-                        "model": model,
-                        "error": " ; ".join(attempts_log),
-                    }
-                attempts_log.append(f"{model} attempt {attempt_index + 1}: empty response")
-            except Exception as e:
-                err = _podcast_error_text(e)
-                attempts_log.append(f"{model} attempt {attempt_index + 1}: {err}")
-                if _podcast_is_rate_limited_error(err) and model_index == 0:
-                    _podcast_progress(
-                        f"{purpose}: {model} hit rate limit, switching to {models[-1] or 'fallback'}"
-                    )
-                    break
-                if _podcast_is_retryable_ai_error(err) and attempt_index < retries - 1:
-                    sleep_seconds = _podcast_ai_retry_sleep_seconds(attempt_index)
-                    _podcast_progress(f"{purpose}: {model} retrying in {sleep_seconds:.0f}s")
-                    time.sleep(sleep_seconds)
-                    continue
-                break
-
-    return {
-        "text": fallback_text,
-        "model": "fallback",
-        "error": " ; ".join(attempts_log) or "text generation failed",
-    }
-
-
-# ---- Sensenova cover 回退 ----
-
-def _sensenova_generate_cover_fallback(output_path, draw_prompt, resolution="1080p"):
-    """当 ModelScope 所有 token 生图触发 429 限流时，使用 Sensenova (Podcast AI) 作为最终回退方案。"""
-    import traceback as _tb
-    width, height = _map_resolution_to_2k_size(resolution)
-    size_str = f"{width}x{height}"
-
+    """调用统一 AI 文本接口生成 Podcast 文案；失败时返回 fallback_text。"""
     try:
-        client = OpenAI(
-            base_url=str(getattr(cfg, "SENSENOVA_BASE_URL", "https://token.sensenova.cn/v1") or "").strip(),
-            api_key=str(getattr(cfg, "SENSENOVA_API_KEY", "") or "").strip(),
+        text = ai_client.ai_generate_text(
+            "You are a helpful assistant for YouTube podcast show operations.",
+            prompt,
+            purpose=purpose,
         )
-    except TypeError as e:
-        tb_str = ''.join(_tb.format_exception(type(e), e, e.__traceback__))
-        log.error(
-            "❌ [Sensenova Image] 创建 OpenAI 客户端失败（库版本不兼容？）：\n%s\n完整堆栈:\n%s",
-            e,
-            tb_str,
-        )
-        return False
-    model_name = str(
-        getattr(cfg, "YOUTUBE_PODCAST_IMAGE_MODEL_PRIMARY", "sensenova-u1-fast") or "sensenova-u1-fast"
-    ).strip()
-    retries = max(1, int(getattr(cfg, "YOUTUBE_PODCAST_IMAGE_MODEL_RETRIES", 3) or 3))
-
-    target_size_map = {"720p": (1280, 720), "1080p": (1920, 1080), "1440p": (2560, 1440), "4k": (3840, 2160)}
-    target_res = target_size_map.get(str(resolution).lower(), (1920, 1080))
-
-    attempts_log = []
-    for attempt_index in range(retries):
-        try:
-            log.info(
-                "🔄 [Sensenova Fallback] 使用 %s 生成 2K 封面图 (%s)...",
-                model_name,
-                size_str,
-            )
-            response = client.images.generate(
-                model=model_name,
-                prompt=draw_prompt,
-                size=size_str,
-                n=1,
-            )
-            image_url = str(response.data[0].url or "").strip()
-            if not image_url:
-                raise ValueError("Sensenova 图片接口未返回可下载的 URL。")
-
-            tmp_path = output_path + ".sensenova_tmp"
-            if not download_file(image_url, tmp_path):
-                raise ValueError("Sensenova 图片下载失败。")
-
-            try:
-                with PILImage.open(tmp_path) as img:
-                    tw, th = target_res
-                    src_w, src_h = img.size
-                    src_ratio = src_w / src_h
-                    target_ratio = tw / th
-
-                    if src_ratio > target_ratio:
-                        new_w = int(src_h * target_ratio)
-                        offset = (src_w - new_w) // 2
-                        crop = img.crop((offset, 0, offset + new_w, src_h))
-                    else:
-                        new_h = int(src_w / target_ratio)
-                        offset = (src_h - new_h) // 2
-                        crop = img.crop((0, offset, src_w, offset + new_h))
-
-                    resized = crop.resize(target_res, PILImage.LANCZOS)
-                    resized.convert("RGB").save(output_path, format="JPEG", quality=85)
-                    log.info("✅ Sensenova 原始图片已压缩为 %dx%d JPEG（quality=85）", tw, th)
-            except Exception as pil_err:
-                log.warning("⚠️ Sensenova 图片 PIL 压缩失败，回退使用原始文件: %s", pil_err)
-                if os.path.exists(tmp_path):
-                    os.replace(tmp_path, output_path)
-            finally:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-
-            if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-                log.info(
-                    "🎉 [Sensenova Fallback] 封面图生成成功：%s (原始尺寸: %s, 约 %.1f MB)",
-                    os.path.basename(output_path),
-                    size_str,
-                    os.path.getsize(output_path) / 1024 / 1024,
-                )
-                return True
-
-            raise ValueError("Sensenova 生成的文件为空。")
-        except Exception as e:
-            # 非网络/API 类错误（如 TypeError）立即终止
-            if isinstance(e, (TypeError, ImportError, AttributeError, ModuleNotFoundError)):
-                tb_str = ''.join(_tb.format_exception(type(e), e, e.__traceback__))
-                log.error(
-                    "❌ [Sensenova Fallback] 遇到非 API 类错误，立即终止：\n%s\n完整堆栈:\n%s",
-                    e,
-                    tb_str,
-                )
-                return False
-
-            err_text = _podcast_error_text(e)
-            attempts_log.append(f"attempt {attempt_index + 1}: {err_text}")
-            log.warning(
-                "⚠️ [Sensenova Fallback] 第 %d/%d 次失败：%s",
-                attempt_index + 1,
-                retries,
-                err_text,
-            )
-            if attempt_index < retries - 1:
-                sleep_sec = _podcast_ai_retry_sleep_seconds(attempt_index)
-                time.sleep(sleep_sec)
-
-    log.error(
-        "❌ [Sensenova Fallback] 全部 %d 次重试均失败。错误：%s",
-        retries,
-        " ; ".join(attempts_log),
-    )
-    return False
+        if text:
+            return {"text": text, "model": ai_client.get_ai_text_model(), "error": ""}
+        raise ai_client.AIClientError("AI 返回空文本")
+    except Exception as e:
+        log.warning("⚠️ [Podcast AI] 文本生成失败（%s）: %s", purpose, e)
+        return {"text": fallback_text, "model": "fallback", "error": str(e)}
 
 
-def _call_sensenova_for_draw_prompt(book_name, book_desc):
-    """当 ModelScope 所有文本 token 触发 429 限流时，使用 Sensenova (Podcast AI) 生成封面绘图提示词。"""
-    import traceback as _tb
-    try:
-        client = OpenAI(
-            base_url=str(getattr(cfg, "SENSENOVA_BASE_URL", "https://token.sensenova.cn/v1") or "").strip(),
-            api_key=str(getattr(cfg, "SENSENOVA_API_KEY", "") or "").strip(),
-        )
-    except TypeError as e:
-        tb_str = ''.join(_tb.format_exception(type(e), e, e.__traceback__))
-        log.error(
-            "❌ [Sensenova Text] 创建 OpenAI 客户端失败（库版本不兼容？）：\n%s\n完整堆栈:\n%s",
-            e,
-            tb_str,
-        )
-        return ""
-    model_name = str(
-        getattr(cfg, "YOUTUBE_PODCAST_TEXT_MODEL_PRIMARY", "qwen-plus") or "qwen-plus"
-    ).strip()
-    retries = max(1, int(getattr(cfg, "YOUTUBE_PODCAST_TEXT_MODEL_RETRIES", 3) or 3))
-
-    system_prompt = """角色设定：你是一位顶级 YouTube 封面设计师和 AI 绘图提示词专家。你的任务是根据我提供的书名和简介，输出一段可直接用于高质量文生图模型的英文提示词。
-
-设计原则：
-1. 主体必须直接体现书的内容和情绪，适合 YouTube thumbnail 的高点击构图。
-2. 书名对应的中文大字必须作为画面的核心视觉元素，要求醒目、可读、对比强烈。
-3. 允许补充一个极短的中文副标题增强点击欲。
-4. 输出必须强调高对比、高饱和、戏剧光影、电影感和 16:9 横版构图。
-
-最后约束：
-1. 只输出纯英文提示词本身，必须去掉行首的 "Prompt:"、"prompt:" 等前缀。
-2. 不要输出任何多余的汉字解释、不需要英文引导词、不需要 Markdown 块标记。
-3. 提示词长度请控制在 60-120 个英文单词之间。"""
-
-    user_prompt = f"书名：[{book_name}]\n简介：[{book_desc}]"
-
-    for attempt_index in range(retries):
-        try:
-            log.info(
-                "🔄 [Sensenova Fallback Text] 使用 %s 生成封面绘图提示词 (第 %d/%d 次)...",
-                model_name,
-                attempt_index + 1,
-                retries,
-            )
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            )
-            result = _podcast_extract_chat_text(response)
-            if result:
-                log.info("✅ [Sensenova Fallback Text] 封面绘图提示词生成成功。")
-                return result
-            raise ValueError("Sensenova 返回的文本内容为空。")
-        except Exception as e:
-            # 非网络/API 类错误（如 TypeError）立即终止
-            if isinstance(e, (TypeError, ImportError, AttributeError, ModuleNotFoundError)):
-                tb_str = ''.join(_tb.format_exception(type(e), e, e.__traceback__))
-                log.error(
-                    "❌ [Sensenova Fallback Text] 遇到非 API 类错误，立即终止：\n%s\n完整堆栈:\n%s",
-                    e,
-                    tb_str,
-                )
-                return ""
-
-            err_text = _podcast_error_text(e)
-            log.warning(
-                "⚠️ [Sensenova Fallback Text] 第 %d/%d 次失败：%s",
-                attempt_index + 1,
-                retries,
-                err_text,
-            )
-            if attempt_index < retries - 1:
-                sleep_sec = _podcast_ai_retry_sleep_seconds(attempt_index)
-                time.sleep(sleep_sec)
-
-    log.error("❌ [Sensenova Fallback Text] 全部 %d 次重试均失败。", retries)
-    return ""
-
-
-def _call_sensenova_for_seo_text(book_name, book_desc):
-    """使用 Sensenova (Podcast AI) 生成 SEO 文案（title/Description/label JSON）。"""
-    import traceback as _tb
-    try:
-        client = OpenAI(
-            base_url=str(getattr(cfg, "SENSENOVA_BASE_URL", "https://token.sensenova.cn/v1") or "").strip(),
-            api_key=str(getattr(cfg, "SENSENOVA_API_KEY", "") or "").strip(),
-        )
-    except TypeError as e:
-        log.error("❌ [Sensenova SEO] 创建 OpenAI 客户端失败: %s", e)
-        return None
-
-    model_name = str(
-        getattr(cfg, "YOUTUBE_PODCAST_TEXT_MODEL_PRIMARY", "qwen-plus") or "qwen-plus"
-    ).strip()
-    retries = max(1, int(getattr(cfg, "YOUTUBE_PODCAST_TEXT_MODEL_RETRIES", 3) or 3))
-
-    system_prompt = """角色设定：
-你现在是一位千万粉丝级别的 YouTube 运营专员与 SEO 大师。
-你的任务是根据提供的【书名】和【内容简介】，为有声书视频精心打造一套高点击率（CTR）视频标题、引人入胜的描述、以及利于算法推荐的 #标签。
-
-输出格式约束（必须严格遵守的铁律）：
-你必须且只能返回一个合法的 JSON 格式对象字符串，绝对禁止输出任何多余的汉字解释、前言或者 Markdown 代码块标识！不要加上 ```json 这三个字！
-JSON 必须严格有且只有以下三个 key：
-{
-  "title": "你设计的高吸引力长标题",
-  "Description": "用Emoji点缀的带悬念和痛点的高转换率介绍词，长度大约 200 字。",
-  "label": "#有声书 #个人成长 #认知刷新 等至少20个长短尾热门标签组"
-}"""
-
-    user_prompt = f"书名：[{book_name}]\n简介：[{book_desc}]"
-
-    for attempt_index in range(retries):
-        try:
-            log.info(
-                "🔄 [Sensenova SEO] 使用 %s 生成 SEO 文案 (第 %d/%d 次)...",
-                model_name,
-                attempt_index + 1,
-                retries,
-            )
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            )
-            result = _podcast_extract_chat_text(response)
-            if result:
-                import json as _json
-                from .cover import _strip_markdown_code_fences
-                cleaned = _strip_markdown_code_fences(result)
-                seo_dict = _json.loads(cleaned)
-                if isinstance(seo_dict, dict):
-                    log.info("✅ [Sensenova SEO] SEO 文案生成成功。")
-                    return seo_dict
-            raise ValueError("Sensenova 返回的文本内容为空或非 JSON。")
-        except Exception as e:
-            if isinstance(e, (TypeError, ImportError, AttributeError, ModuleNotFoundError)):
-                tb_str = ''.join(_tb.format_exception(type(e), e, e.__traceback__))
-                log.error("❌ [Sensenova SEO] 遇到非 API 类错误:\n%s\n完整堆栈:\n%s", e, tb_str)
-                return None
-            err_text = _podcast_error_text(e)
-            log.warning("⚠️ [Sensenova SEO] 第 %d/%d 次失败: %s", attempt_index + 1, retries, err_text)
-            if attempt_index < retries - 1:
-                time.sleep(_podcast_ai_retry_sleep_seconds(attempt_index))
-
-    log.error("❌ [Sensenova SEO] 全部 %d 次重试均失败。", retries)
-    return None
-
-
-def _call_sensenova_for_combined_text(book_name, book_desc):
-    """使用 Sensenova 一次生成封面绘图提示词 + SEO 文案。
-
-    返回 (draw_prompt, seo_dict)。失败返回 ("", None)。
-    """
-    import traceback as _tb
-    try:
-        client = OpenAI(
-            base_url=str(getattr(cfg, "SENSENOVA_BASE_URL", "https://token.sensenova.cn/v1") or "").strip(),
-            api_key=str(getattr(cfg, "SENSENOVA_API_KEY", "") or "").strip(),
-        )
-    except TypeError as e:
-        log.error("❌ [Sensenova Combined] 创建 OpenAI 客户端失败: %s", e)
-        return "", None
-
-    model_name = str(
-        getattr(cfg, "YOUTUBE_PODCAST_TEXT_MODEL_PRIMARY", "qwen-plus") or "qwen-plus"
-    ).strip()
-    retries = max(1, int(getattr(cfg, "YOUTUBE_PODCAST_TEXT_MODEL_RETRIES", 3) or 3))
-
-    system_prompt = """你同时是顶级 YouTube 封面设计师和 SEO 大师。根据书名和简介，返回 JSON：
-{
-  "draw_prompt": "可直接用于文生图模型的英文提示词，60-120词，必须包含 --ar 16:9，强调高对比、高饱和、戏剧光影、电影感、16:9横版构图，书名中文大字作为核心视觉元素",
-  "title": "高吸引力长标题",
-  "Description": "用Emoji点缀的带悬念和痛点的高转换率介绍词，约200字",
-  "label": "#有声书 #个人成长 #认知刷新 等至少20个长短尾热门标签"
-}
-只返回 JSON，不要其他文字、解释或 Markdown 标记。"""
-
-    user_prompt = f"书名：[{book_name}]\n简介：[{book_desc}]"
-
-    for attempt_index in range(retries):
-        try:
-            log.info("🔄 [Sensenova Combined] 使用 %s 生成合并文本 (第 %d/%d 次)...",
-                     model_name, attempt_index + 1, retries)
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            )
-            result = _podcast_extract_chat_text(response)
-            if result:
-                import json as _json
-                from .cover import _strip_markdown_code_fences
-                cleaned = _strip_markdown_code_fences(result)
-                combined = _json.loads(cleaned)
-                if isinstance(combined, dict):
-                    draw_prompt = str(combined.get("draw_prompt", "") or "").strip()
-                    seo_dict = {k: combined.get(k, "") for k in ("title", "Description", "label")}
-                    if draw_prompt and seo_dict.get("title"):
-                        log.info("✅ [Sensenova Combined] 合并文本生成成功。")
-                        return draw_prompt, seo_dict
-            raise ValueError("Sensenova 返回的内容为空或非 JSON。")
-        except Exception as e:
-            if isinstance(e, (TypeError, ImportError, AttributeError, ModuleNotFoundError)):
-                tb_str = ''.join(_tb.format_exception(type(e), e, e.__traceback__))
-                log.error("❌ [Sensenova Combined] 遇到非 API 类错误:\n%s\n完整堆栈:\n%s", e, tb_str)
-                return "", None
-            err_text = _podcast_error_text(e)
-            log.warning("⚠️ [Sensenova Combined] 第 %d/%d 次失败: %s", attempt_index + 1, retries, err_text)
-            if attempt_index < retries - 1:
-                time.sleep(_podcast_ai_retry_sleep_seconds(attempt_index))
-
-    log.error("❌ [Sensenova Combined] 全部 %d 次重试均失败。", retries)
-    return "", None
-
-
-# ---- 图片 URL 下载（被 _sensenova_generate_cover_fallback 使用）----
-
-
-
-
-PILImage = Image  # alias for local use in _sensenova_generate_cover_fallback
 
 
 # ============================================================================
@@ -1450,44 +976,53 @@ def _podcast_generate_named_cover_image(
 ):
     output_dir = Path.cwd() / str(subdir or _PODCAST_PLAYLIST_ASSET_DIR)
     output_path = str(output_dir / _sanitize_filename_component(filename))
-    client = _podcast_create_sensenova_client()
     prompt_in_use = str(cover_prompt or "").strip()
     attempts_log = []
-    retries = max(1, int(getattr(cfg, "YOUTUBE_PODCAST_IMAGE_MODEL_RETRIES", 3) or 3))
-    model_name = str(getattr(cfg, "YOUTUBE_PODCAST_IMAGE_MODEL_PRIMARY", "sensenova-u1-fast") or "sensenova-u1-fast").strip()
+    retries = max(1, int(getattr(cfg, "AI_MAX_RETRIES", 3) or 3))
+    model_name = ai_client.get_ai_image_model()
 
     for attempt_index in range(retries):
+        raw_path = f"{output_path}.ai_raw"
         try:
-            response = client.images.generate(
-                model=model_name,
+            result = ai_client.ai_generate_image(
                 prompt=prompt_in_use,
-                size=f"{_podcast_image_size()}x{_podcast_image_size()}",
-                n=1,
+                output_path=raw_path,
+                model=model_name,
+                max_retries=1,
             )
-            image_url = str(response.data[0].url or "").strip()
-            if not image_url:
-                raise RuntimeError("图片接口没有返回可下载的 URL。")
-            image_bytes = _podcast_download_bytes(image_url)
-            final_path = _podcast_save_square_cover_image(image_bytes, output_path)
-            return {
-                "path": final_path,
-                "url": image_url,
-                "source": f"ai:{model_name}",
-                "error": " ; ".join(attempts_log),
-            }
+            if result.get("success") and _is_nonempty_local_file(raw_path):
+                image_bytes = Path(raw_path).read_bytes()
+                final_path = _podcast_save_square_cover_image(image_bytes, output_path)
+                try:
+                    os.remove(raw_path)
+                except Exception:
+                    pass
+                return {
+                    "path": final_path,
+                    "url": result.get("url") or "",
+                    "source": f"ai:{model_name}",
+                    "error": " ; ".join(attempts_log),
+                }
+            err = result.get("error") or "图片生成失败"
+            attempts_log.append(f"{model_name} attempt {attempt_index + 1}: {err}")
+            if result.get("policy_rejected"):
+                prompt_in_use = _podcast_build_safe_retry_cover_prompt(cover_title or filename, cover_subtitle)
+                _podcast_progress(
+                    f"Image generation hit content policy, retrying with a safer prompt ({attempt_index + 1}/{retries})"
+                )
         except Exception as e:
             err = _podcast_error_text(e)
             attempts_log.append(f"{model_name} attempt {attempt_index + 1}: {err}")
-            if _podcast_is_security_rejection_error(err):
-                prompt_in_use = _podcast_build_safe_retry_cover_prompt(cover_title or filename, cover_subtitle)
-                _podcast_progress(
-                    f"Image generation hit security filter, retrying with a safer prompt ({attempt_index + 1}/{retries})"
-                )
-            if attempt_index < retries - 1:
-                sleep_seconds = _podcast_ai_retry_sleep_seconds(attempt_index)
-                _podcast_progress(f"Image generation retrying in {sleep_seconds:.0f}s")
-                time.sleep(sleep_seconds)
-                continue
+        finally:
+            try:
+                if os.path.exists(raw_path):
+                    os.remove(raw_path)
+            except Exception:
+                pass
+        if attempt_index < retries - 1:
+            sleep_seconds = _podcast_ai_retry_sleep_seconds(attempt_index)
+            _podcast_progress(f"Image generation retrying in {sleep_seconds:.0f}s")
+            time.sleep(sleep_seconds)
 
     if str(thumbnail_fallback_url or "").strip():
         _podcast_progress("AI image generation exhausted retries, switching to original playlist thumbnail crop")

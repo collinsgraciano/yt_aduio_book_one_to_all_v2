@@ -5,13 +5,10 @@
 - get_public_table_identifier（行 141-145）
 - execute_postgres_fetchone / fetchall / execute / fetchval（行 148-188）
 - get_book_state_table_name（行 1426-1427）
-- get_modelscope_token_table_name（行 1430-1431）
 - get_cloud_runtime_settings_table_name（行 1434-1435）
 - get_shared_cloud_runtime_scope_key（行 1438-1439）
-- load/save/delete modelscope_token_from_supabase（行 1442-1536）
 - load/save/delete cloud_runtime_setting_from_supabase（行 1538-1643）
 - resolve_cloud_text_setting（行 1645-1672）
-- resolve_modelscope_token（行 1675-1719）
 - apply_cloud_runtime_overrides（行 2615-2644）
 - _podcast_load_channel_setting / _podcast_save_channel_setting（行 8373-8430）
 - _fetch_books_page_from_database / _update_book_status_* / _delete_book_*（行 7971-8009）
@@ -179,116 +176,12 @@ def get_book_state_table_name():
     return str(getattr(cfg, "BOOK_STATE_TABLE", "") or "book_processing_states").strip() or "book_processing_states"
 
 
-def get_modelscope_token_table_name():
-    return str(getattr(cfg, "MODELSCOPE_TOKEN_TABLE", "") or "modelscope_tokens").strip() or "modelscope_tokens"
-
-
 def get_cloud_runtime_settings_table_name():
     return str(getattr(cfg, "CLOUD_RUNTIME_SETTINGS_TABLE", "") or "channel_runtime_settings").strip() or "channel_runtime_settings"
 
 
 def get_shared_cloud_runtime_scope_key():
     return "__shared__"
-
-
-# ============================================================================
-# ModelScope Token 读写（原文件行 1442-1536）
-# ============================================================================
-
-def load_modelscope_token_from_supabase(channel_name=None):
-    table_name = get_modelscope_token_table_name()
-    shared_scope = get_shared_cloud_runtime_scope_key()
-    channel = str(channel_name or getattr(cfg, "YOUTUBE_CHANNEL_NAME", "") or "").strip()
-    table_sql = get_public_table_identifier(table_name)
-
-    try:
-        shared_row = execute_postgres_fetchone(
-            sql.SQL(
-                """
-                SELECT token_text
-                FROM {}
-                WHERE channel_name = %s
-                LIMIT 1
-                """
-            ).format(table_sql),
-            (shared_scope,),
-        )
-        if shared_row:
-            return str(shared_row.get("token_text") or "").strip()
-
-        if channel:
-            legacy_row = execute_postgres_fetchone(
-                sql.SQL(
-                    """
-                    SELECT token_text
-                    FROM {}
-                    WHERE channel_name = %s
-                    LIMIT 1
-                    """
-                ).format(table_sql),
-                (channel,),
-            )
-            if legacy_row:
-                return str(legacy_row.get("token_text") or "").strip()
-
-        fallback_row = execute_postgres_fetchone(
-            sql.SQL(
-                """
-                SELECT token_text
-                FROM {}
-                ORDER BY updated_at DESC
-                LIMIT 1
-                """
-            ).format(table_sql),
-        )
-        if fallback_row:
-            return str(fallback_row.get("token_text") or "").strip()
-        return ""
-    except Exception as e:
-        raise RuntimeError(f"从数据库读取 ModelScope Token 失败，请检查表 {table_name}: {e}")
-
-
-def save_modelscope_token_to_supabase(channel_name, token_text):
-    token_value = str(token_text or "").strip()
-    table_name = get_modelscope_token_table_name()
-    shared_scope = get_shared_cloud_runtime_scope_key()
-    table_sql = get_public_table_identifier(table_name)
-
-    if not token_value:
-        raise RuntimeError("MODELSCOPE_TOKEN 为空，无法写入数据库")
-
-    try:
-        execute_postgres(
-            sql.SQL(
-                """
-                INSERT INTO {} (channel_name, token_text, updated_at)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (channel_name)
-                DO UPDATE SET
-                  token_text = EXCLUDED.token_text,
-                  updated_at = EXCLUDED.updated_at
-                """
-            ).format(table_sql),
-            (shared_scope, token_value, dt_module.datetime.now().isoformat()),
-        )
-    except Exception as e:
-        raise RuntimeError(f"写入数据库 ModelScope Token 失败，请检查表 {table_name}: {e}")
-
-    return f"postgres:{table_name}:{shared_scope}"
-
-
-def delete_modelscope_token_from_supabase(channel_name):
-    table_name = get_modelscope_token_table_name()
-    shared_scope = get_shared_cloud_runtime_scope_key()
-    table_sql = get_public_table_identifier(table_name)
-    try:
-        execute_postgres(
-            sql.SQL("DELETE FROM {} WHERE channel_name = %s").format(table_sql),
-            (shared_scope,),
-        )
-        return True
-    except Exception as e:
-        raise RuntimeError(f"删除数据库 ModelScope Token 失败，请检查表 {table_name}: {e}")
 
 
 # ============================================================================
@@ -434,18 +327,6 @@ def resolve_cloud_text_setting(setting_key, local_value="", source="database", c
         return local_text
 
     return local_text
-
-
-def resolve_modelscope_token(channel_name=None):
-    """获取 ModelScope Token — 直接从全局配置读取（来源：global_settings 表）。"""
-    local_token = str(getattr(cfg, "MODELSCOPE_TOKEN", "") or "").strip()
-
-    if not local_token:
-        raise RuntimeError(
-            "MODELSCOPE_TOKEN 为空，无法继续 AI 生成；"
-            "请在 Web 管理面板 → 全局设置 中配置"
-        )
-    return local_token
 
 
 

@@ -38,12 +38,16 @@ DEFAULT_RUNTIME_CONFIG = {
     "DOWNLOAD_WORKERS": 2,
     "REQUEST_DELAY": 0.3,
     "REQUEST_TIMEOUT": 300,
-    "MODELSCOPE_IMAGE_CONNECT_TIMEOUT": 300,
-    "MODELSCOPE_IMAGE_READ_TIMEOUT": 300,
-    "MODELSCOPE_IMAGE_POLL_CONNECT_TIMEOUT": 300,
-    "MODELSCOPE_IMAGE_POLL_READ_TIMEOUT": 300,
-    "MODELSCOPE_TOKEN_SWITCH_DELAY_SECONDS": 30,
-    "API_PRIORITY_ORDER": "modelscope,sensenova",
+    # ── 统一 AI 服务（文本 + 图片都走这一套） ──
+    "AI_API_BASE_URL": "http://45.13.214.22:3000/v1",
+    "AI_API_KEY": "25459c7763f9d1970de1050b7f9b1fde5b9f91e02b7b8bb6",
+    "AI_TEXT_MODEL": "gpt-6-mini",
+    "AI_TEXT_MODEL_FALLBACK": "gpt-6",
+    "AI_IMAGE_MODEL": "gpt-image-2.6",
+    "AI_CONNECT_TIMEOUT": 30,
+    "AI_TEXT_TIMEOUT": 120,
+    "AI_IMAGE_TIMEOUT": 300,
+    "AI_MAX_RETRIES": 3,
     "MAX_RETRIES": 3,
     "AUDIO_DOWNLOAD_CONNECT_TIMEOUT": 20,
     "AUDIO_DOWNLOAD_READ_TIMEOUT": 90,
@@ -64,8 +68,6 @@ DEFAULT_RUNTIME_CONFIG = {
     "DEEPFILTER_WORKERS": 1,
     "ENABLE_COVER_GENERATION": True,
     "CLOUD_RUNTIME_SETTINGS_TABLE": "channel_runtime_settings",
-    "MODELSCOPE_TOKEN_TABLE": "modelscope_tokens",
-    "MODELSCOPE_TOKEN": "",
     "ENABLE_SEO_GENERATION": True,
     "ENABLE_YOUTUBE_UPLOAD": True,
     "YOUTUBE_PRIVACY_STATUS": "schedule",
@@ -170,12 +172,15 @@ TARGET_CATEGORY = "文学小说"
 DOWNLOAD_WORKERS = 2
 REQUEST_DELAY = 0.3
 REQUEST_TIMEOUT = 300
-MODELSCOPE_IMAGE_CONNECT_TIMEOUT = 300
-MODELSCOPE_IMAGE_READ_TIMEOUT = 300
-MODELSCOPE_IMAGE_POLL_CONNECT_TIMEOUT = 300
-MODELSCOPE_IMAGE_POLL_READ_TIMEOUT = 300
-MODELSCOPE_TOKEN_SWITCH_DELAY_SECONDS = 30
-API_PRIORITY_ORDER = "modelscope,sensenova"
+AI_API_BASE_URL = "http://45.13.214.22:3000/v1"
+AI_API_KEY = "25459c7763f9d1970de1050b7f9b1fde5b9f91e02b7b8bb6"
+AI_TEXT_MODEL = "gpt-6-mini"
+AI_TEXT_MODEL_FALLBACK = "gpt-6"
+AI_IMAGE_MODEL = "gpt-image-2.6"
+AI_CONNECT_TIMEOUT = 30
+AI_TEXT_TIMEOUT = 120
+AI_IMAGE_TIMEOUT = 300
+AI_MAX_RETRIES = 3
 MAX_RETRIES = 3
 AUDIO_DOWNLOAD_CONNECT_TIMEOUT = 20
 AUDIO_DOWNLOAD_READ_TIMEOUT = 90
@@ -196,8 +201,6 @@ segment_duration_minutes = 60
 DEEPFILTER_WORKERS = 1
 ENABLE_COVER_GENERATION = True
 CLOUD_RUNTIME_SETTINGS_TABLE = "channel_runtime_settings"
-MODELSCOPE_TOKEN_TABLE = "modelscope_tokens"
-MODELSCOPE_TOKEN = ""
 ENABLE_SEO_GENERATION = True
 ENABLE_YOUTUBE_UPLOAD = True
 YOUTUBE_PRIVACY_STATUS = "schedule"
@@ -255,13 +258,6 @@ YOUTUBE_PODCAST_SHOW_TITLE_TEMPLATE = "{channel_name}｜长篇有声书全集"
 YOUTUBE_PODCAST_IMAGE_SIZE = 2048
 YOUTUBE_PODCAST_IMAGE_MAX_BYTES = 2097152
 YOUTUBE_PODCAST_SHOW_PLAYLIST_SETTING_KEY = "podcast_longform_show_playlist_id"
-SENSENOVA_BASE_URL = "https://token.sensenova.cn/v1"
-SENSENOVA_API_KEY = "sk-8Tr86c17YvA5jBEoem2uYYAQGXGzmpDU"
-YOUTUBE_PODCAST_TEXT_MODEL_PRIMARY = "deepseek-v4-flash"
-YOUTUBE_PODCAST_TEXT_MODEL_FALLBACK = "sensenova-6.7-flash-lite"
-YOUTUBE_PODCAST_IMAGE_MODEL_PRIMARY = "sensenova-u1-fast"
-YOUTUBE_PODCAST_TEXT_MODEL_RETRIES = 2
-YOUTUBE_PODCAST_IMAGE_MODEL_RETRIES = 3
 YOUTUBE_PODCAST_AI_RETRY_BASE_SECONDS = 30.0
 YOUTUBE_PODCAST_YT_RETRIES = 5
 YOUTUBE_PODCAST_YT_RETRY_BASE_SECONDS = 3.0
@@ -313,12 +309,15 @@ def collect_runtime_config_snapshot():
         "music_dir": getattr(sys.modules[__name__], "MUSIC_DIR", "/data/music"),
         "enable_cover_generation": getattr(sys.modules[__name__], "ENABLE_COVER_GENERATION", True),
         "cloud_runtime_settings_table": getattr(sys.modules[__name__], "CLOUD_RUNTIME_SETTINGS_TABLE", "channel_runtime_settings"),
-        "modelscope_token_table": getattr(sys.modules[__name__], "MODELSCOPE_TOKEN_TABLE", "modelscope_tokens"),
-        "modelscope_image_connect_timeout": getattr(sys.modules[__name__], "MODELSCOPE_IMAGE_CONNECT_TIMEOUT", 300),
-        "modelscope_image_read_timeout": getattr(sys.modules[__name__], "MODELSCOPE_IMAGE_READ_TIMEOUT", 300),
-        "modelscope_image_poll_connect_timeout": getattr(sys.modules[__name__], "MODELSCOPE_IMAGE_POLL_CONNECT_TIMEOUT", 300),
-        "modelscope_image_poll_read_timeout": getattr(sys.modules[__name__], "MODELSCOPE_IMAGE_POLL_READ_TIMEOUT", 300),
-        "modelscope_token_switch_delay_seconds": getattr(sys.modules[__name__], "MODELSCOPE_TOKEN_SWITCH_DELAY_SECONDS", 30),
+        "ai_api_base_url": getattr(sys.modules[__name__], "AI_API_BASE_URL", "http://45.13.214.22:3000/v1"),
+        "ai_api_key_configured": bool(str(getattr(sys.modules[__name__], "AI_API_KEY", "") or "").strip()),
+        "ai_text_model": getattr(sys.modules[__name__], "AI_TEXT_MODEL", "gpt-6-mini"),
+        "ai_text_model_fallback": getattr(sys.modules[__name__], "AI_TEXT_MODEL_FALLBACK", "gpt-6"),
+        "ai_image_model": getattr(sys.modules[__name__], "AI_IMAGE_MODEL", "gpt-image-2.6"),
+        "ai_connect_timeout": getattr(sys.modules[__name__], "AI_CONNECT_TIMEOUT", 30),
+        "ai_text_timeout": getattr(sys.modules[__name__], "AI_TEXT_TIMEOUT", 120),
+        "ai_image_timeout": getattr(sys.modules[__name__], "AI_IMAGE_TIMEOUT", 300),
+        "ai_max_retries": getattr(sys.modules[__name__], "AI_MAX_RETRIES", 3),
         "enable_seo_generation": getattr(sys.modules[__name__], "ENABLE_SEO_GENERATION", True),
         "enable_video_generation": getattr(sys.modules[__name__], "ENABLE_VIDEO_GENERATION", True),
         "enable_youtube_upload": getattr(sys.modules[__name__], "ENABLE_YOUTUBE_UPLOAD", True),
@@ -341,7 +340,7 @@ def validate_runtime_config():
     warnings = []
     ai_features_enabled = bool(getattr(sys.modules[__name__], "ENABLE_COVER_GENERATION", True)
                                or getattr(sys.modules[__name__], "ENABLE_SEO_GENERATION", True))
-    local_modelscope_token = str(getattr(sys.modules[__name__], "MODELSCOPE_TOKEN", "") or "").strip()
+    ai_api_key = str(getattr(sys.modules[__name__], "AI_API_KEY", "") or "").strip()
 
     if not str(getattr(sys.modules[__name__], "POSTGRES_DSN", "") or "").strip():
         errors.append("POSTGRES_DSN 为空")
@@ -390,21 +389,21 @@ def validate_runtime_config():
     except Exception:
         audio_stuck_log_interval = 0
     try:
-        modelscope_image_connect_timeout = int(getattr(sys.modules[__name__], "MODELSCOPE_IMAGE_CONNECT_TIMEOUT", 0) or 0)
+        ai_connect_timeout = int(getattr(sys.modules[__name__], "AI_CONNECT_TIMEOUT", 0) or 0)
     except Exception:
-        modelscope_image_connect_timeout = 0
+        ai_connect_timeout = 0
     try:
-        modelscope_image_read_timeout = int(getattr(sys.modules[__name__], "MODELSCOPE_IMAGE_READ_TIMEOUT", 0) or 0)
+        ai_text_timeout = int(getattr(sys.modules[__name__], "AI_TEXT_TIMEOUT", 0) or 0)
     except Exception:
-        modelscope_image_read_timeout = 0
+        ai_text_timeout = 0
     try:
-        modelscope_image_poll_connect_timeout = int(getattr(sys.modules[__name__], "MODELSCOPE_IMAGE_POLL_CONNECT_TIMEOUT", 0) or 0)
+        ai_image_timeout = int(getattr(sys.modules[__name__], "AI_IMAGE_TIMEOUT", 0) or 0)
     except Exception:
-        modelscope_image_poll_connect_timeout = 0
+        ai_image_timeout = 0
     try:
-        modelscope_image_poll_read_timeout = int(getattr(sys.modules[__name__], "MODELSCOPE_IMAGE_POLL_READ_TIMEOUT", 0) or 0)
+        ai_max_retries = int(getattr(sys.modules[__name__], "AI_MAX_RETRIES", 0) or 0)
     except Exception:
-        modelscope_image_poll_read_timeout = 0
+        ai_max_retries = 0
     if audio_connect_timeout <= 0:
         errors.append("AUDIO_DOWNLOAD_CONNECT_TIMEOUT 必须大于 0")
     if audio_read_timeout <= 0:
@@ -415,14 +414,14 @@ def validate_runtime_config():
         errors.append("AUDIO_DOWNLOAD_MAX_TOTAL_SECONDS 必须大于 0")
     if audio_stuck_log_interval <= 0:
         errors.append("AUDIO_DOWNLOAD_STUCK_LOG_INTERVAL_SECONDS 必须大于 0")
-    if modelscope_image_connect_timeout <= 0:
-        errors.append("MODELSCOPE_IMAGE_CONNECT_TIMEOUT 必须大于 0")
-    if modelscope_image_read_timeout <= 0:
-        errors.append("MODELSCOPE_IMAGE_READ_TIMEOUT 必须大于 0")
-    if modelscope_image_poll_connect_timeout <= 0:
-        errors.append("MODELSCOPE_IMAGE_POLL_CONNECT_TIMEOUT 必须大于 0")
-    if modelscope_image_poll_read_timeout <= 0:
-        errors.append("MODELSCOPE_IMAGE_POLL_READ_TIMEOUT 必须大于 0")
+    if ai_connect_timeout <= 0:
+        errors.append("AI_CONNECT_TIMEOUT 必须大于 0")
+    if ai_text_timeout <= 0:
+        errors.append("AI_TEXT_TIMEOUT 必须大于 0")
+    if ai_image_timeout <= 0:
+        errors.append("AI_IMAGE_TIMEOUT 必须大于 0")
+    if ai_max_retries <= 0:
+        errors.append("AI_MAX_RETRIES 必须大于 0")
     # 音乐下载已移至部署脚本 + entrypoint.sh，不再需要 pipeline 验证
     import os as _vos
     if bool(getattr(sys.modules[__name__], "ENABLE_BGM_MIX", True)):
@@ -430,15 +429,10 @@ def validate_runtime_config():
         if not music_dir or not _vos.path.exists(music_dir):
             warnings.append("已开启 BGM 混音，但本地 MUSIC_DIR 不存在；混音阶段会跳过")
     if ai_features_enabled:
-        
-        if not str(getattr(sys.modules[__name__], "MODELSCOPE_TOKEN_TABLE", "")).strip():
-            errors.append("启用 AI 生成时，MODELSCOPE_TOKEN_TABLE 不能为空")
-        
-        if not local_modelscope_token:
-            warnings.append(
-                "MODELSCOPE_TOKEN 为空，AI 封面/SEO 生成将无法进行；"
-                "请在 Web 管理面板 → 全局设置 中配置"
-            )
+        if not ai_api_key:
+            errors.append("启用 AI 生成时，AI_API_KEY 不能为空（统一 AI 服务认证密钥）")
+        if not str(getattr(sys.modules[__name__], "AI_API_BASE_URL", "") or "").strip():
+            errors.append("启用 AI 生成时，AI_API_BASE_URL 不能为空（统一 AI 服务地址）")
     if str(getattr(sys.modules[__name__], "YOUTUBE_PRIVACY_STATUS", "")).strip().lower() == "schedule":
         try:
             hours = int(getattr(sys.modules[__name__], "YOUTUBE_SCHEDULE_AFTER_HOURS", 0) or 0)

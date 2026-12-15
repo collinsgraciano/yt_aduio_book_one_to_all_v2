@@ -46,7 +46,6 @@ CORE_TABLES=(
     "books"
     "book_processing_states"
     "youtube_credentials"
-    "modelscope_tokens"
     "channel_runtime_settings"
     "task_queue"
 )
@@ -183,7 +182,7 @@ else
 fi
 echo ""
 echo "  下一步:"
-echo "    1. 在 Web 界面配置全局设置（MODELSCOPE_TOKEN、TG_BOT_TOKEN 等）"
+echo "    1. 在 Web 界面配置全局设置（AI_API_BASE_URL、AI_API_KEY、TG_BOT_TOKEN 等）"
 echo "    2. 添加频道并完成 OAuth 授权"
 echo "    3. 验证 YouTube 凭证可用"
 echo "    4. 重启 Web 服务: docker-compose restart web"

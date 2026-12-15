@@ -38,7 +38,6 @@ POSTGRES_DSN = os.environ.get("POSTGRES_DSN", "")
 WORKER_URLS = [
     u.strip() for u in os.environ.get("WORKER_URLS", "").split(",") if u.strip()
 ]
-TEST_MODELSCOPE_TOKEN = os.environ.get("TEST_MODELSCOPE_TOKEN", "")
 WEB_PORT = int(os.environ.get("WEB_PORT", "38080"))
 WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "")
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "15"))
@@ -52,7 +51,6 @@ _runtime_config_lock = threading.Lock()
 _runtime_config: dict = {
     # ── 中继自身配置 ──
     "worker_urls": WORKER_URLS,
-    "test_modelscope_token": TEST_MODELSCOPE_TOKEN,
     "scheduler_running": False,
     "check_interval": CHECK_INTERVAL,
     "stuck_timeout_m": STUCK_TIMEOUT_M,
@@ -1094,7 +1092,7 @@ def _yt_relay_playlist_sync(youtube, channel):
 def pipeline_config():
     """分发流水线运行配置（HF Worker 拉取）。
 
-    HF Worker 启动/认领任务前调用，获取 TG_BOT_TOKEN / MODELSCOPE_TOKEN 等。
+    HF Worker 启动/认领任务前调用，获取 TG_BOT_TOKEN / AI_API_KEY 等。
     凭证不存储在 HF Space，动态拉取。
     """
     channel = request.args.get("channel", "")
@@ -1127,14 +1125,12 @@ def pipeline_config():
         "BGM_BASE_GAIN_DB", "BGM_DUCK_THRESHOLD_DB", "BGM_DUCK_THRESHOLD_OFFSET_DB",
         "BGM_DUCK_RATIO", "BGM_DUCK_ATTACK_MS", "BGM_DUCK_RELEASE_MS",
         "BGM_INTRO_OUTRO_SECONDS", "SEGMENT_DURATION_MINUTES",
-        "MODELSCOPE_TOKEN_SWITCH_DELAY_SECONDS", "MODELSCOPE_IMAGE_CONNECT_TIMEOUT",
-        "MODELSCOPE_IMAGE_READ_TIMEOUT", "MODELSCOPE_IMAGE_POLL_CONNECT_TIMEOUT",
-        "MODELSCOPE_IMAGE_POLL_READ_TIMEOUT", "AUDIO_DOWNLOAD_CONNECT_TIMEOUT",
+        "AI_CONNECT_TIMEOUT", "AI_TEXT_TIMEOUT", "AI_IMAGE_TIMEOUT", "AI_MAX_RETRIES",
+        "AUDIO_DOWNLOAD_CONNECT_TIMEOUT",
         "AUDIO_DOWNLOAD_READ_TIMEOUT", "AUDIO_DOWNLOAD_MAX_RETRY_ATTEMPTS",
         "AUDIO_DOWNLOAD_MAX_TOTAL_SECONDS", "AUDIO_DOWNLOAD_STUCK_LOG_INTERVAL_SECONDS",
         "MIN_BOOK_DURATION_SECONDS", "YOUTUBE_PODCAST_IMAGE_SIZE",
-        "YOUTUBE_PODCAST_IMAGE_MAX_BYTES", "YOUTUBE_PODCAST_TEXT_MODEL_RETRIES",
-        "YOUTUBE_PODCAST_IMAGE_MODEL_RETRIES", "YOUTUBE_PODCAST_YT_RETRIES",
+        "YOUTUBE_PODCAST_IMAGE_MAX_BYTES", "YOUTUBE_PODCAST_YT_RETRIES",
         "YOUTUBE_DAILY_PUBLISH_LIMIT", "YOUTUBE_SCHEDULE_AFTER_HOURS",
         "TG_DOWNLOAD_INTERVAL_SECONDS",
     })
@@ -1211,7 +1207,15 @@ def test_config():
         "TELEGRAM_API_BASE": f"{relay_base}/tg-api",
         "YOUTUBE_OAUTH_BASE": f"{relay_base}/yt-api",
         "TG_BOT_TOKEN": _fetch_global_setting("TG_BOT_TOKEN"),
-        "MODELSCOPE_TOKEN": _cfg("test_modelscope_token") or _fetch_global_setting("MODELSCOPE_TOKEN"),
+        "AI_API_BASE_URL": _fetch_global_setting("AI_API_BASE_URL"),
+        "AI_API_KEY": _fetch_global_setting("AI_API_KEY"),
+        "AI_TEXT_MODEL": _fetch_global_setting("AI_TEXT_MODEL"),
+        "AI_TEXT_MODEL_FALLBACK": _fetch_global_setting("AI_TEXT_MODEL_FALLBACK"),
+        "AI_IMAGE_MODEL": _fetch_global_setting("AI_IMAGE_MODEL"),
+        "AI_CONNECT_TIMEOUT": _fetch_global_setting("AI_CONNECT_TIMEOUT"),
+        "AI_TEXT_TIMEOUT": _fetch_global_setting("AI_TEXT_TIMEOUT"),
+        "AI_IMAGE_TIMEOUT": _fetch_global_setting("AI_IMAGE_TIMEOUT"),
+        "AI_MAX_RETRIES": _fetch_global_setting("AI_MAX_RETRIES"),
         "POSTGRES_DSN": POSTGRES_DSN,
     })
 
@@ -1516,7 +1520,7 @@ def api_status():
 
 
 # 敏感字段列表（GET 时脱敏，POST 时仅当不含 *** 时才更新）
-_SENSITIVE_KEYS = {"test_modelscope_token", "web_password"}
+_SENSITIVE_KEYS = {"web_password"}
 
 # 布尔类型字段列表
 _BOOL_KEYS = {
@@ -2042,10 +2046,6 @@ th{background:#252836;color:#8b8dff}
       <textarea id="cfg-worker-urls" placeholder="https://user-worker-1.hf.space,https://user-worker-2.hf.space"></textarea>
     </div>
     <div class="cfg-row">
-      <label>测试 ModelScope Token</label>
-      <input type="password" id="cfg-test-modelscope-token" placeholder="留空使用全局设置">
-    </div>
-    <div class="cfg-row">
       <label>Web 面板密码</label>
       <input type="password" id="cfg-web-password" placeholder="留空则无密码">
     </div>
@@ -2321,7 +2321,6 @@ async function loadConfig(){
     const urls = Array.isArray(d.worker_urls) ? d.worker_urls.join(',\\n') : (d.worker_urls||'');
     document.getElementById('cfg-worker-urls').value = urls;
     // 敏感字段
-    document.getElementById('cfg-test-modelscope-token').value = d.test_modelscope_token || '';
     document.getElementById('cfg-web-password').value = d.web_password || '';
     // 数值字段
     document.getElementById('cfg-check-interval').value = d.check_interval ?? 15;
@@ -2353,7 +2352,6 @@ function getToggle(id){
 async function saveConfig(){
   const data = {
     worker_urls: document.getElementById('cfg-worker-urls').value,
-    test_modelscope_token: document.getElementById('cfg-test-modelscope-token').value,
     web_password: document.getElementById('cfg-web-password').value,
     check_interval: parseInt(document.getElementById('cfg-check-interval').value) || 15,
     stuck_timeout_m: parseInt(document.getElementById('cfg-stuck-timeout-m').value) || 1440,

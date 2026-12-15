@@ -342,6 +342,51 @@ def reset_stuck():
         return {"ok": False, "error": str(e)}
 
 
+@router.delete("/jobs/{job_id}")
+def delete_hf_job(job_id: int):
+    """单项删除 HF 外包任务（直接操作 hf_jobs 表，VPS 调度器读取同一数据库）。"""
+    try:
+        row = fetch_one(
+            sql.SQL("SELECT job_id, status, job_type, book_id FROM public.hf_jobs WHERE job_id = %s"),
+            (job_id,),
+        )
+        if not row:
+            return {"ok": False, "error": f"任务 #{job_id} 不存在"}
+        deleted = db_execute(
+            sql.SQL("DELETE FROM public.hf_jobs WHERE job_id = %s"),
+            (job_id,),
+        )
+        if not deleted:
+            return {"ok": False, "error": f"任务 #{job_id} 删除失败"}
+        logger.info("[HF外包] 已单项删除任务 #%s status=%s book_id=%s", job_id, row.get("status"), row.get("book_id"))
+        return {"ok": True, "deleted": deleted, "job_id": job_id}
+    except Exception as e:
+        logger.error("[HF外包] 单项删除任务 #%s 失败: %s", job_id, e)
+        return {"ok": False, "error": str(e)}
+
+
+@router.post("/clear-jobs")
+def clear_hf_jobs(status: str = ""):
+    """一键清空 HF 外包任务。
+
+    status 为空：清空 hf_jobs 全部任务；
+    status 非空（如 pending/done/failed）：仅清空该状态的任务。
+    """
+    try:
+        if status:
+            deleted = db_execute(
+                sql.SQL("DELETE FROM public.hf_jobs WHERE status = %s"),
+                (status,),
+            )
+        else:
+            deleted = db_execute(sql.SQL("DELETE FROM public.hf_jobs"))
+        logger.info("[HF外包] 一键清空任务完成: status=%s deleted=%s", status or "(all)", deleted)
+        return {"ok": True, "deleted": deleted or 0, "status": status}
+    except Exception as e:
+        logger.error("[HF外包] 一键清空任务失败: %s", e)
+        return {"ok": False, "error": str(e)}
+
+
 @router.post("/delete-pending")
 def delete_pending(channel_name: str = ""):
     """删除所有待处理（pending）的 HF 外包任务。

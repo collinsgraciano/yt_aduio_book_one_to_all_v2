@@ -167,8 +167,6 @@ from .cover import (
     auto_create_youtube_cover,
     CoverGenerationPolicyRejectedError,
     _is_nonempty_local_file,
-    _persist_cover_fallback_image,
-    build_modelscope_token_pool_bundle,
 )
 from .seo import auto_create_youtube_seo
 from .youtube import (
@@ -278,47 +276,35 @@ class BookResult:
 # 封面 & SEO 准备（原文件行 6654-6749）
 # ---------------------------------------------------------------------------
 def prepare_book_cover_and_seo(result, book_data, book_dir, safe_name, book_name):
+    """生成 AI 封面与 SEO 标题/文案。
+
+    流程要求：必须先生成成功图片与 SEO，才能进入后续音频处理；
+    任一生成失败直接抛出 RuntimeError，由调用方设置 result.error 并终止后续流程。
+    """
     ai_cover_target_path = os.path.join(book_dir, f"{safe_name}_cover.jpg")
     seo_path_ai = os.path.join(book_dir, f"{safe_name}_seo_description.json")
     ai_cover_ready = bool(
         result.cover_image_path
-        and os.path.exists(result.cover_image_path)
-        and os.path.getsize(result.cover_image_path) > 0
+        and _is_nonempty_local_file(result.cover_image_path)
         and os.path.abspath(result.cover_image_path) == os.path.abspath(ai_cover_target_path)
     )
     seo_ready = bool(
         result.seo_text_path
-        and os.path.exists(result.seo_text_path)
-        and os.path.getsize(result.seo_text_path) > 0
+        and _is_nonempty_local_file(result.seo_text_path)
     )
-    cover_ready = _is_nonempty_local_file(result.cover_image_path)
-    fallback_cover_path = result.cover_image_path if cover_ready and not ai_cover_ready else ""
-
-    pic_url = book_data.get("picUrl", "")
-    if pic_url:
-        ext = pic_url.split("?")[0].rsplit(".", 1)[-1] or "jpg"
-        cover_path = os.path.join(book_dir, f"cover.{ext}")
-        if download_file(pic_url, cover_path):
-            fallback_cover_path = cover_path
-            if not ai_cover_ready:
-                result.cover_image_path = cover_path
-                cover_ready = True
-            log.info("原始封面已准备完成：%s", os.path.basename(cover_path))
 
     enable_cover = bool(getattr(cfg, "ENABLE_COVER_GENERATION", True))
+    enable_seo = bool(getattr(cfg, "ENABLE_SEO_GENERATION", True))
     skip_existing = bool(getattr(cfg, "SKIP_EXISTING", True))
 
-    if enable_cover and not ai_cover_ready and skip_existing and os.path.exists(ai_cover_target_path) and os.path.getsize(ai_cover_target_path) > 0:
+    if enable_cover and not ai_cover_ready and skip_existing and _is_nonempty_local_file(ai_cover_target_path):
         result.cover_image_path = ai_cover_target_path
         ai_cover_ready = True
-        cover_ready = True
         log.info("[%s] 复用已生成的 AI 封面。", book_name)
 
-    enable_seo = bool(getattr(cfg, "ENABLE_SEO_GENERATION", True))
-
-    if enable_seo and not seo_ready and skip_existing and os.path.exists(seo_path_ai) and os.path.getsize(seo_path_ai) > 0:
+    if enable_seo and not seo_ready and skip_existing and _is_nonempty_local_file(seo_path_ai):
         seo_dict = read_json_file(seo_path_ai, default={}) or {}
-        if isinstance(seo_dict, dict):
+        if isinstance(seo_dict, dict) and str(seo_dict.get("title") or "").strip():
             result.seo_text_path = seo_path_ai
             result.seo_title = seo_dict.get("title", "")
             result.seo_description = seo_dict.get("Description", "")
@@ -326,34 +312,23 @@ def prepare_book_cover_and_seo(result, book_data, book_dir, safe_name, book_name
             seo_ready = True
             log.info("[%s] 复用已生成的 SEO 文案。", book_name)
 
-    needs_modelscope_token = (enable_cover and not ai_cover_ready) or (enable_seo and not seo_ready)
-    token_pool = {}
-    if needs_modelscope_token:
-        from .db import resolve_modelscope_token
+    book_desc_text = str(book_data.get("keyWord", "")) + " " + str(book_data.get("bookDescription", ""))
+    video_res = getattr(cfg, "VIDEO_RESOLUTION", "1080p")
 
-        resolved_modelscope_token = resolve_modelscope_token(str(getattr(cfg, "YOUTUBE_CHANNEL_NAME", "")).strip())
-        token_pool = build_modelscope_token_pool_bundle(resolved_modelscope_token, shuffle_once=True)
-        if not any(token_pool.values()):
-            raise RuntimeError("未能解析出可用的 ModelScope Token，无法继续 AI 生成。")
+    need_cover = enable_cover and not ai_cover_ready
+    need_seo = enable_seo and not seo_ready
 
-    # ── 合并路径：同时需要封面+SEO 时，用单次 API 调用生成两者 ──
-    _combined_used = False
-    if enable_cover and not ai_cover_ready and enable_seo and not seo_ready:
-        from .cover import _dispatch_combined_text, _dispatch_cover_image, _get_modelscope_usage_token_pool, _parse_api_priority_order
-        book_desc_text = str(book_data.get("keyWord", "")) + " " + str(book_data.get("bookDescription", ""))
-        text_token_pool = _get_modelscope_usage_token_pool(token_pool, "text") if "modelscope" in _parse_api_priority_order() else None
+    # ── 合并路径：同时需要封面 + SEO 时，用单次文本调用生成两者 ──
+    if need_cover and need_seo:
+        from .cover import _dispatch_combined_text, _dispatch_cover_image
 
-        log.info("[%s] 合并生成封面提示词 + SEO 文案（单次 API 调用）...", book_name)
+        log.info("[%s] 合并生成封面提示词 + SEO 文案（单次 AI 调用）...", book_name)
         draw_prompt, seo_dict, combined_errors = _dispatch_combined_text(
             book_name=book_name,
             book_desc=book_desc_text,
-            text_token_pool=text_token_pool,
             attempt=1,
         )
-
         if draw_prompt and seo_dict:
-            _combined_used = True
-            # 写入 SEO 文件
             import json as _json
             with open(seo_path_ai, "w", encoding="utf-8") as f:
                 _json.dump(seo_dict, f, ensure_ascii=False, indent=2)
@@ -364,86 +339,54 @@ def prepare_book_cover_and_seo(result, book_data, book_dir, safe_name, book_name
             seo_ready = True
             log.info("[%s] ✅ 合并文本生成成功，SEO 文案已保存。", book_name)
 
-            # 用合并返回的 draw_prompt 直接生成封面图片
-            image_token_pool = _get_modelscope_usage_token_pool(token_pool, "image") if "modelscope" in _parse_api_priority_order() else None
-            video_res = getattr(cfg, "VIDEO_RESOLUTION", "1080p")
-            try:
-                ok_cover = _dispatch_cover_image(
-                    output_path=ai_cover_target_path,
-                    draw_prompt=draw_prompt,
-                    resolution=video_res,
-                    image_token_pool=image_token_pool,
+            ok_cover, image_errors = _dispatch_cover_image(
+                output_path=ai_cover_target_path,
+                draw_prompt=draw_prompt,
+                resolution=video_res,
+            )
+            if not ok_cover or not _is_nonempty_local_file(ai_cover_target_path):
+                raise RuntimeError(
+                    "AI 封面图片生成失败，已终止后续音频处理："
+                    + (" | ".join(image_errors or []) or "未生成有效图片")
                 )
-            except CoverGenerationPolicyRejectedError as e:
-                if not _is_nonempty_local_file(fallback_cover_path):
-                    raise RuntimeError(
-                        "AI 封面命中提供商审核拒绝，且 books 数据中没有可用封面可回退，停止后续处理。"
-                    ) from e
-                result.cover_image_path = _persist_cover_fallback_image(fallback_cover_path, ai_cover_target_path)
-                cover_ready = _is_nonempty_local_file(result.cover_image_path)
-                ai_cover_ready = (
-                    os.path.abspath(result.cover_image_path) == os.path.abspath(ai_cover_target_path) and cover_ready
-                )
-                ok_cover = True
-            if ok_cover and _is_nonempty_local_file(ai_cover_target_path):
-                result.cover_image_path = ai_cover_target_path
-                ai_cover_ready = True
-                cover_ready = True
-            else:
-                raise RuntimeError("合并路径：封面图片生成未成功，停止后续处理。")
+            result.cover_image_path = ai_cover_target_path
+            ai_cover_ready = True
         else:
-            log.warning("[%s] 合并文本生成失败，回退到分别生成模式。错误: %s",
-                        book_name, " | ".join(combined_errors[-5:]) if combined_errors else "无")
+            log.warning(
+                "[%s] 合并文本生成失败，回退到分别生成模式。错误: %s",
+                book_name,
+                " | ".join(combined_errors[-5:]) if combined_errors else "无",
+            )
 
-    # ── 分离路径：只需要封面或只需要 SEO，或合并失败时回退 ──
-    if not _combined_used:
-        if enable_cover and not ai_cover_ready:
-            book_desc_text = str(book_data.get("keyWord", "")) + " " + str(book_data.get("bookDescription", ""))
-            video_res = getattr(cfg, "VIDEO_RESOLUTION", "1080p")
-            try:
-                ok_cover = auto_create_youtube_cover(book_name, book_desc_text, ai_cover_target_path, token_pool, video_res)
-            except CoverGenerationPolicyRejectedError as e:
-                if not _is_nonempty_local_file(fallback_cover_path):
-                    raise RuntimeError(
-                        "AI 封面命中提供商审核拒绝，且 books 数据中没有可用封面可回退，停止后续处理。"
-                    ) from e
+    # ── 分离路径：只需要封面 / 只需要 SEO / 合并失败回退 ──
+    if need_cover and not ai_cover_ready:
+        try:
+            ok_cover = auto_create_youtube_cover(book_name, book_desc_text, ai_cover_target_path, None, video_res)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"AI 封面图片生成失败，已终止后续音频处理：{exc}") from exc
+        if not ok_cover or not _is_nonempty_local_file(ai_cover_target_path):
+            raise RuntimeError("AI 封面图片生成失败，已终止后续音频处理。")
+        result.cover_image_path = ai_cover_target_path
+        ai_cover_ready = True
 
-                result.cover_image_path = _persist_cover_fallback_image(fallback_cover_path, ai_cover_target_path)
-                cover_ready = _is_nonempty_local_file(result.cover_image_path)
-                ai_cover_ready = (
-                    os.path.abspath(result.cover_image_path) == os.path.abspath(ai_cover_target_path) and cover_ready
-                )
-                log.warning(
-                    "[%s] AI 封面命中提供商审核拒绝，已停止继续重试并改用 books 数据封面：%s | %s",
-                    book_name,
-                    os.path.basename(result.cover_image_path),
-                    e,
-                )
-                ok_cover = True
-            if not ok_cover:
-                raise RuntimeError("AI 封面生成未成功，停止后续处理。")
-            if _is_nonempty_local_file(ai_cover_target_path):
-                result.cover_image_path = ai_cover_target_path
-                ai_cover_ready = True
-                cover_ready = True
+    if need_seo and not seo_ready:
+        try:
+            ok_seo, seo_dict = auto_create_youtube_seo(book_name, book_desc_text, seo_path_ai, None)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"SEO 标题/文案生成失败，已终止后续音频处理：{exc}") from exc
+        if not ok_seo or not isinstance(seo_dict, dict) or not str(seo_dict.get("title") or "").strip():
+            raise RuntimeError("SEO 标题/文案生成失败，已终止后续音频处理。")
+        result.seo_text_path = seo_path_ai
+        result.seo_title = seo_dict.get("title", "")
+        result.seo_description = seo_dict.get("Description", "")
+        result.seo_tags = seo_dict.get("label", "")
+        seo_ready = True
 
-        if enable_seo and not seo_ready:
-            book_desc_text = str(book_data.get("keyWord", "")) + " " + str(book_data.get("bookDescription", ""))
-            ok_seo, seo_dict = auto_create_youtube_seo(book_name, book_desc_text, seo_path_ai, token_pool)
-            if not ok_seo or not isinstance(seo_dict, dict):
-                raise RuntimeError("SEO 文案生成未成功，停止后续处理。")
-            result.seo_text_path = seo_path_ai
-            result.seo_title = seo_dict.get("title", "")
-            result.seo_description = seo_dict.get("Description", "")
-            result.seo_tags = seo_dict.get("label", "")
-            seo_ready = True
-
-    cover_ready = _is_nonempty_local_file(result.cover_image_path)
-    if enable_cover and not cover_ready:
-        raise RuntimeError("已开启 AI 封面生成，但封面既未生成成功，也没有可用的 books 封面可回退，停止后续处理。")
+    if enable_cover and not _is_nonempty_local_file(result.cover_image_path):
+        raise RuntimeError("已开启 AI 封面生成，但封面未生成成功，已终止后续音频处理。")
 
     if enable_seo and not seo_ready:
-        raise RuntimeError("已开启 SEO 生成，但文案未生成成功，停止后续处理。")
+        raise RuntimeError("已开启 SEO 生成，但文案未生成成功，已终止后续音频处理。")
 
     return result
 
@@ -468,6 +411,22 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
     merged_path = os.path.join(book_dir, f"{safe_name}.mp3")
     mixed_path = os.path.join(book_dir, f"{safe_name}_mixed.mp3")
     final_path = mixed_path if enable_bgm else merged_path
+
+    # 🔒 流程要求：必须先成功生成图片（封面）+ SEO 标题/文案，再开始音频处理；
+    # 生成失败立即终止后续音频处理，避免浪费时间。
+    try:
+        prepare_standard_book_cover_and_seo_with_state(
+            result,
+            book_record,
+            book_data,
+            book_dir,
+            safe_name,
+            book_name,
+        )
+    except Exception as e:
+        result.error = f"AI 封面/SEO 生成失败，已终止后续音频处理: {e}"
+        log.error("[%s] %s", book_name, result.error)
+        return result
 
     reuse_existing_audio = skip_existing and os.path.exists(final_path) and os.path.getsize(final_path) > 0
     if reuse_existing_audio:
@@ -561,15 +520,6 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
         result.audio_ready = True
     else:
         result.success_count = result.chapter_count
-
-    prepare_standard_book_cover_and_seo_with_state(
-        result,
-        book_record,
-        book_data,
-        book_dir,
-        safe_name,
-        book_name,
-    )
 
     enable_video = bool(getattr(cfg, "ENABLE_VIDEO_GENERATION", True))
     if enable_video:
@@ -1105,7 +1055,13 @@ def process_split_book(result, book_record, book_data, chapters_sorted, book_dir
     )
 
     restore_split_shared_assets_from_state(result, state, book_dir, safe_name, book_name)
-    prepare_book_cover_and_seo(result, book_data, book_dir, safe_name, book_name)
+    # 🔒 流程要求：必须先成功生成图片（封面）+ SEO，再开始任一分片的音频处理
+    try:
+        prepare_book_cover_and_seo(result, book_data, book_dir, safe_name, book_name)
+    except Exception as e:
+        result.error = f"AI 封面/SEO 生成失败，已终止后续音频处理: {e}"
+        log.error("[%s] %s", book_name, result.error)
+        return result
     state_ref = persist_split_shared_assets_to_state(book_record, state, result, book_dir, safe_name, book_name)
     result.state_path = state_ref
 
@@ -1761,16 +1717,21 @@ def process_book(book_record: dict, run_started_at=None) -> BookResult:
     if not chapters_sorted:
         final_path = os.path.join(book_dir, f"{safe_name}_mixed.mp3" if enable_bgm else f"{safe_name}.mp3")
         if skip_existing and os.path.exists(final_path) and os.path.getsize(final_path) > 0:
+            try:
+                prepare_standard_book_cover_and_seo_with_state(
+                    result,
+                    book_record,
+                    book_data,
+                    book_dir,
+                    safe_name,
+                    book_name,
+                )
+            except Exception as e:
+                result.error = f"AI 封面/SEO 生成失败，已终止后续音频处理: {e}"
+                log.error("[%s] %s", book_name, result.error)
+                return finish()
             result.merged_audio_path = final_path
             result.audio_ready = True
-            prepare_standard_book_cover_and_seo_with_state(
-                result,
-                book_record,
-                book_data,
-                book_dir,
-                safe_name,
-                book_name,
-            )
         else:
             result.error = "chapters_data 为空或无效，且不存在可复用的成品音频"
         return finish()

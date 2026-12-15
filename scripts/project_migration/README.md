@@ -249,7 +249,7 @@ docker-compose down
 - [ ] **HF 中继面板可访问**：浏览器打开 `http://NEW_VPS_IP:38080`
 - [ ] **数据库表行数一致**：导入脚本输出的表行数与源 VPS 一致
 - [ ] **YouTube 频道 OAuth 状态正常**：在 Web 界面「频道管理」中检查授权状态
-- [ ] **全局设置完整**：在 Web 界面「设置」中检查 `TG_BOT_TOKEN`、`MODELSCOPE_TOKEN` 等
+- [ ] **全局设置完整**：在 Web 界面「设置」中检查 `TG_BOT_TOKEN`、`AI_API_BASE_URL`、`AI_API_KEY` 等
 - [ ] **HF 中继 Worker 配置**：检查中继面板的 Worker URL 配置是否正确
 - [ ] **测试运行任务**：选择一本书，运行完整流水线，确认各环节正常
 

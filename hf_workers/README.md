@@ -292,7 +292,7 @@ HF Worker → GET VPS:38080/yt-api/<channel>/token
 |------|------|--------|------|
 | `POSTGRES_DSN` | ✅ | 自动配置 | PostgreSQL 连接串（容器内 `postgres:5432`） |
 | `WORKER_URLS` | ✅ | - | HF 统一 Worker 地址（逗号分隔，可在面板修改） |
-| `TEST_MODELSCOPE_TOKEN` | - | - | 测试用 ModelScope Token（可在面板修改） |
+| `AI_API_BASE_URL` / `AI_API_KEY` 等 | - | 自动配置 | 由主项目 `global_settings` 的 `AI_*` 配置经 `/api/test-config` 下发，无需在此单独设置 |
 | `WEB_PORT` | - | 38080 | 管理面板端口 |
 | `WEB_PASSWORD` | - | - | 管理面板密码（空=无密码，可在面板修改） |
 | `CHECK_INTERVAL` | - | 15 | 调度器检查间隔（秒，可在面板修改） |

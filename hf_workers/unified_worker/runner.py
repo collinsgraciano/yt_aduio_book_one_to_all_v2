@@ -43,7 +43,7 @@ def _ensure_pipeline_importable():
 # ═══════════════════════════════════════════════════════════
 
 def run_ai_test(params: dict, config: dict) -> dict:
-    """AI 生成测试（SEO 文案 / 封面图片）。
+    """AI 生成测试（SEO 文案 / 封面图片），统一走 pipeline.ai_client。
 
     params:
       book_name, book_desc, test_type (seo|cover|both), resolution
@@ -68,61 +68,16 @@ def run_ai_test(params: dict, config: dict) -> dict:
             if test_type in ("seo", "both"):
                 print("[测试] → 开始 SEO 文案测试...", flush=True)
                 try:
-                    from pipeline.cover import (
-                        _get_modelscope_usage_token_pool,
-                        _run_text_task_with_model_fallback,
-                        _get_modelscope_text_model_sequence,
-                        _create_modelscope_openai_client,
-                        _extract_modelscope_chat_content,
-                        _strip_markdown_code_fences,
-                    )
+                    from pipeline.cover import generate_seo_dict
 
-                    token_pool = _get_modelscope_usage_token_pool(
-                        config.get("MODELSCOPE_TOKEN", ""), "text"
-                    )
-                    if not token_pool:
-                        results["seo"] = {
-                            "success": False,
-                            "error": "MODELSCOPE_TOKEN 未配置",
-                        }
-                        errors.append("SEO: MODELSCOPE_TOKEN 未配置")
+                    seo_dict = generate_seo_dict(book_name, book_desc, attempt=1)
+                    if seo_dict and seo_dict.get("title"):
+                        print("[测试] ✓ SEO 文案生成成功", flush=True)
+                        results["seo"] = {"success": True, "content": seo_dict}
                     else:
-                        print(f"[测试] ✓ Token 池就绪（{len(token_pool)} 个）", flush=True)
-
-                        def _seo_runner(current_token, text_model):
-                            client = _create_modelscope_openai_client(current_token)
-                            system_prompt = (
-                                "你是YouTube运营专家。根据书名和简介返回JSON，"
-                                '包含 title(标题)、Description(描述)、label(标签)。'
-                                "只返回JSON，不要其他文字。"
-                            )
-                            user_prompt = f"书名：[{book_name}]\n简介：[{book_desc}]"
-                            response = client.chat.completions.create(
-                                model=text_model,
-                                messages=[
-                                    {"role": "system", "content": system_prompt},
-                                    {"role": "user", "content": user_prompt},
-                                ],
-                            )
-                            reply = _strip_markdown_code_fences(
-                                _extract_modelscope_chat_content(response)
-                            )
-                            return json.loads(reply)
-
-                        seo_dict, gen_errors = _run_text_task_with_model_fallback(
-                            task_label="SEO测试",
-                            token_pool=token_pool,
-                            attempt=1,
-                            runner=_seo_runner,
-                            model_sequence=_get_modelscope_text_model_sequence(),
-                        )
-                        if seo_dict:
-                            print("[测试] ✓ SEO 文案生成成功", flush=True)
-                            results["seo"] = {"success": True, "content": seo_dict}
-                        else:
-                            err_summary = " | ".join(gen_errors[-5:]) if gen_errors else "未知错误"
-                            results["seo"] = {"success": False, "error": err_summary}
-                            errors.append(f"SEO: {err_summary}")
+                        err_summary = "SEO 文案为空或缺少 title"
+                        results["seo"] = {"success": False, "error": err_summary}
+                        errors.append(f"SEO: {err_summary}")
                 except Exception as e:
                     tb = traceback.format_exc()
                     results["seo"] = {
@@ -139,71 +94,57 @@ def run_ai_test(params: dict, config: dict) -> dict:
                     from pipeline.cover import (
                         _dispatch_cover_text,
                         _dispatch_cover_image,
-                        _get_modelscope_usage_token_pool,
                     )
 
-                    token = config.get("MODELSCOPE_TOKEN", "")
-                    text_pool = _get_modelscope_usage_token_pool(token, "text")
-                    image_pool = _get_modelscope_usage_token_pool(token, "image")
-
-                    if not text_pool and not image_pool:
-                        results["cover"] = {
-                            "success": False,
-                            "error": "MODELSCOPE_TOKEN 未配置",
-                        }
-                        errors.append("封面: MODELSCOPE_TOKEN 未配置")
+                    print("[测试] → 生成绘图提示词...", flush=True)
+                    draw_prompt, prompt_errors = _dispatch_cover_text(
+                        book_name=book_name,
+                        book_desc=book_desc,
+                        prompt_generation_attempt=1,
+                    )
+                    if not draw_prompt:
+                        err_summary = " | ".join(prompt_errors[-5:]) if prompt_errors else "提示词生成失败"
+                        results["cover"] = {"success": False, "error": err_summary}
+                        errors.append(f"封面提示词: {err_summary}")
                     else:
-                        print("[测试] → 生成绘图提示词...", flush=True)
-                        draw_prompt, prompt_errors = _dispatch_cover_text(
-                            book_name=book_name,
-                            book_desc=book_desc,
-                            text_token_pool=text_pool,
-                            prompt_generation_attempt=1,
-                        )
-                        if not draw_prompt:
-                            err_summary = " | ".join(prompt_errors[-5:]) if prompt_errors else "提示词生成失败"
-                            results["cover"] = {"success": False, "error": err_summary}
-                            errors.append(f"封面提示词: {err_summary}")
-                        else:
-                            print(f"[测试] ✓ 提示词生成成功，开始生成图片（{resolution}）...", flush=True)
-                            results["cover"] = {"draw_prompt": draw_prompt}
+                        print(f"[测试] ✓ 提示词生成成功，开始生成图片（{resolution}）...", flush=True)
+                        results["cover"] = {"draw_prompt": draw_prompt}
 
-                            cover_path = os.path.join(
-                                tempfile.gettempdir(),
-                                f"test_cover_{int(time.time())}.jpg",
-                            )
-                            image_ok, image_errors = _dispatch_cover_image(
-                                output_path=cover_path,
-                                draw_prompt=draw_prompt,
-                                resolution=resolution,
-                                image_token_pool=image_pool,
-                            )
-                            if image_ok and os.path.exists(cover_path):
-                                size = os.path.getsize(cover_path)
-                                print(f"[测试] ✓ 封面图片生成成功（{size // 1024} KB）", flush=True)
-                                preview = ""
-                                try:
-                                    from PIL import Image
-                                    with Image.open(cover_path) as img:
-                                        img.thumbnail((400, 400))
-                                        buf = io.BytesIO()
-                                        img.convert("RGB").save(buf, format="JPEG", quality=70)
-                                        preview = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
-                                except Exception:
-                                    pass
-                                results["cover"].update({
-                                    "success": True,
-                                    "size": size,
-                                    "preview": preview,
-                                })
-                                try:
-                                    os.remove(cover_path)
-                                except Exception:
-                                    pass
-                            else:
-                                err_summary = " | ".join(image_errors[-5:]) if image_errors else "图片生成失败"
-                                results["cover"].update({"success": False, "error": err_summary})
-                                errors.append(f"封面图片: {err_summary}")
+                        cover_path = os.path.join(
+                            tempfile.gettempdir(),
+                            f"test_cover_{int(time.time())}.jpg",
+                        )
+                        image_ok, image_errors = _dispatch_cover_image(
+                            output_path=cover_path,
+                            draw_prompt=draw_prompt,
+                            resolution=resolution,
+                        )
+                        if image_ok and os.path.exists(cover_path):
+                            size = os.path.getsize(cover_path)
+                            print(f"[测试] ✓ 封面图片生成成功（{size // 1024} KB）", flush=True)
+                            preview = ""
+                            try:
+                                from PIL import Image
+                                with Image.open(cover_path) as img:
+                                    img.thumbnail((400, 400))
+                                    buf = io.BytesIO()
+                                    img.convert("RGB").save(buf, format="JPEG", quality=70)
+                                    preview = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+                            except Exception:
+                                pass
+                            results["cover"].update({
+                                "success": True,
+                                "size": size,
+                                "preview": preview,
+                            })
+                            try:
+                                os.remove(cover_path)
+                            except Exception:
+                                pass
+                        else:
+                            err_summary = " | ".join(image_errors[-5:]) if image_errors else "图片生成失败"
+                            results["cover"].update({"success": False, "error": err_summary})
+                            errors.append(f"封面图片: {err_summary}")
                 except Exception as e:
                     tb = traceback.format_exc()
                     results["cover"] = {

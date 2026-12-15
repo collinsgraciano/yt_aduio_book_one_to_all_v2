@@ -26,7 +26,6 @@
 | `books` | 书籍库（含 book_data JSON） |
 | `book_processing_states` | 断点续跑状态 |
 | `youtube_credentials` | YouTube OAuth Token |
-| `modelscopes_tokens` | AI 生图 Token |
 | `channel_runtime_settings` | 频道运行时配置 |
 | `task_queue` | 原始任务队列 |
 
@@ -66,7 +65,7 @@ bash scripts/data_migration/migrate_data.sh
 
 以下内容需在 Web 界面中重新配置：
 
-1. **全局设置**：`MODELSCOPE_TOKEN`、`TG_BOT_TOKEN` 等
+1. **全局设置**：`AI_API_BASE_URL`、`AI_API_KEY`、`TG_BOT_TOKEN` 等
 2. **频道注册**：添加频道 + 上传 OAuth `client_secret.json` + 授权
 3. **频道运行配置**：95+ 参数
 

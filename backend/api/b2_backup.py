@@ -119,7 +119,7 @@ _BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 _SCHEDULE_FILE = _BACKUP_DIR / "b2_schedule.json"
 
 # ═══════════════════════════════════════════════════
-# 脚本执行状态（模块级单例，同 system_tools.py 模式）
+# 脚本执行状态（模块级单例）
 # ═══════════════════════════════════════════════════
 
 _script_lock = threading.Lock()
@@ -173,7 +173,7 @@ def _mask_secret(val: str) -> str:
 
 
 # ============================================================
-# 日志 & 任务执行（同 system_tools.py 模式）
+# 日志 & 任务执行
 # ============================================================
 
 def _log(msg: str) -> None:

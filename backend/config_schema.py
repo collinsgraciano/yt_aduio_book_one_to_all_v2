@@ -22,17 +22,16 @@ CONFIG_SCHEMA: dict[str, dict] = {
         "type": "str", "category": "🔑 密钥与认证", "label": "PostgreSQL 连接串",
         "default": "", "description": "PostgreSQL 数据库连接串", "secret": True, "global": True,
     },
-    "MODELSCOPE_TOKEN": {
-        "type": "str", "category": "🔑 密钥与认证", "label": "本地ModelScope Token",
-        "default": "", "secret": True, "global": True,
+    "AI_API_BASE_URL": {
+        "type": "str", "category": "🔑 密钥与认证", "label": "统一 AI 服务地址",
+        "default": "http://45.13.214.22:3000/v1",
+        "description": "OpenAI 兼容 Base URL（文本与图片生成统一走该服务）",
+        "global": True,
     },
-    "SENSENOVA_API_KEY": {
-        "type": "str", "category": "🔑 密钥与认证", "label": "Sensenova API密钥",
-        "default": "", "secret": True, "global": True,
-    },
-    "SENSENOVA_BASE_URL": {
-        "type": "str", "category": "🔑 密钥与认证", "label": "Sensenova API地址",
-        "default": "https://token.sensenova.cn/v1",
+    "AI_API_KEY": {
+        "type": "str", "category": "🔑 密钥与认证", "label": "统一 AI 服务密钥",
+        "default": "25459c7763f9d1970de1050b7f9b1fde5b9f91e02b7b8bb6",
+        "description": "Bearer 认证密钥", "secret": True, "global": True,
     },
 
     # ═══ 🗄️ 数据库与表 ═══
@@ -43,10 +42,6 @@ CONFIG_SCHEMA: dict[str, dict] = {
     "CLOUD_RUNTIME_SETTINGS_TABLE": {
         "type": "str", "category": "🗄️ 数据库与表", "label": "云端设置表",
         "default": "channel_runtime_settings", "readonly": True,
-    },
-    "MODELSCOPE_TOKEN_TABLE": {
-        "type": "str", "category": "🗄️ 数据库与表", "label": "Token表名",
-        "default": "modelscope_tokens", "readonly": True,
     },
     "YOUTUBE_PODCAST_SHOW_PLAYLIST_SETTING_KEY": {
         "type": "str", "category": "🗄️ 数据库与表", "label": "Show Playlist键名",
@@ -263,31 +258,36 @@ CONFIG_SCHEMA: dict[str, dict] = {
         "type": "bool", "category": "🎨 AI 生成", "label": "启用SEO生成",
         "default": True,
     },
-    "API_PRIORITY_ORDER": {
-        "type": "enum", "category": "🎨 AI 生成", "label": "API优先级",
-        "default": "modelscope,sensenova",
-        "options": ["modelscope,sensenova", "sensenova,modelscope"],
-        "description": "modelscope,sensenova=ModelScope优先；sensenova,modelscope=Sensenova优先",
+    "AI_TEXT_MODEL": {
+        "type": "str", "category": "🎨 AI 生成", "label": "AI 文本模型",
+        "default": "gpt-6-mini",
+        "description": "统一 AI 服务文本模型（封面提示词 / SEO / Podcast 文案）",
     },
-    "MODELSCOPE_TOKEN_SWITCH_DELAY_SECONDS": {
-        "type": "int", "category": "🎨 AI 生成", "label": "Token切换间隔(秒)",
-        "default": 30, "min": 5, "max": 300,
+    "AI_TEXT_MODEL_FALLBACK": {
+        "type": "str", "category": "🎨 AI 生成", "label": "AI 文本备选模型",
+        "default": "gpt-6",
+        "description": "主文本模型失败时自动切换到该模型；留空则不启用备选",
     },
-    "MODELSCOPE_IMAGE_CONNECT_TIMEOUT": {
-        "type": "int", "category": "🎨 AI 生成", "label": "生图连接超时(秒)",
-        "default": 300, "min": 30, "max": 600,
+    "AI_IMAGE_MODEL": {
+        "type": "str", "category": "🎨 AI 生成", "label": "AI 生图模型",
+        "default": "gpt-image-2.6",
+        "description": "统一 AI 服务生图模型（book 封面与 Podcast 封面共用）",
     },
-    "MODELSCOPE_IMAGE_READ_TIMEOUT": {
-        "type": "int", "category": "🎨 AI 生成", "label": "生图读取超时(秒)",
-        "default": 300, "min": 30, "max": 600,
+    "AI_CONNECT_TIMEOUT": {
+        "type": "int", "category": "🎨 AI 生成", "label": "AI 连接超时(秒)",
+        "default": 30, "min": 5, "max": 120,
     },
-    "MODELSCOPE_IMAGE_POLL_CONNECT_TIMEOUT": {
-        "type": "int", "category": "🎨 AI 生成", "label": "轮询连接超时(秒)",
-        "default": 300, "min": 30, "max": 600,
+    "AI_TEXT_TIMEOUT": {
+        "type": "int", "category": "🎨 AI 生成", "label": "AI 文本读取超时(秒)",
+        "default": 120, "min": 10, "max": 600,
     },
-    "MODELSCOPE_IMAGE_POLL_READ_TIMEOUT": {
-        "type": "int", "category": "🎨 AI 生成", "label": "轮询读取超时(秒)",
-        "default": 300, "min": 30, "max": 600,
+    "AI_IMAGE_TIMEOUT": {
+        "type": "int", "category": "🎨 AI 生成", "label": "AI 生图读取超时(秒)",
+        "default": 300, "min": 30, "max": 900,
+    },
+    "AI_MAX_RETRIES": {
+        "type": "int", "category": "🎨 AI 生成", "label": "AI 最大重试次数",
+        "default": 3, "min": 1, "max": 10,
     },
 
     # ═══ 📺 YouTube 上传 ═══
@@ -429,26 +429,6 @@ CONFIG_SCHEMA: dict[str, dict] = {
     "YOUTUBE_PODCAST_IMAGE_MAX_BYTES": {
         "type": "int", "category": "📺 YouTube 上传", "label": "封面大小上限(字节)",
         "default": 2097152, "readonly": True,
-    },
-    "YOUTUBE_PODCAST_TEXT_MODEL_PRIMARY": {
-        "type": "str", "category": "📺 YouTube 上传", "label": "文本主模型",
-        "default": "deepseek-v4-flash",
-    },
-    "YOUTUBE_PODCAST_TEXT_MODEL_FALLBACK": {
-        "type": "str", "category": "📺 YouTube 上传", "label": "文本备选模型",
-        "default": "sensenova-6.7-flash-lite",
-    },
-    "YOUTUBE_PODCAST_IMAGE_MODEL_PRIMARY": {
-        "type": "str", "category": "📺 YouTube 上传", "label": "图片生成模型",
-        "default": "sensenova-u1-fast",
-    },
-    "YOUTUBE_PODCAST_TEXT_MODEL_RETRIES": {
-        "type": "int", "category": "📺 YouTube 上传", "label": "文本重试次数",
-        "default": 2, "min": 0, "max": 10,
-    },
-    "YOUTUBE_PODCAST_IMAGE_MODEL_RETRIES": {
-        "type": "int", "category": "📺 YouTube 上传", "label": "图片重试次数",
-        "default": 3, "min": 0, "max": 10,
     },
     "YOUTUBE_PODCAST_AI_RETRY_BASE_SECONDS": {
         "type": "float", "category": "📺 YouTube 上传", "label": "AI重试间隔(秒)",

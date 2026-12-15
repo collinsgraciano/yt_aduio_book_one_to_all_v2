@@ -220,11 +220,6 @@ def delete_channel(channel_name: str) -> bool:
         sql.SQL("DELETE FROM public.channel_runtime_settings WHERE channel_name = %s"),
         (channel_name,),
     )
-    # 清理 ModelScope token
-    execute(
-        sql.SQL("DELETE FROM public.modelscope_tokens WHERE channel_name = %s"),
-        (channel_name,),
-    )
     # 清理断点状态
     execute(
         sql.SQL("DELETE FROM public.book_processing_states WHERE project_flag = %s"),

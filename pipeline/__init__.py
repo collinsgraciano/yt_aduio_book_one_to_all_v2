@@ -9,7 +9,7 @@
   5.5 tg_audio   → Telegram 音频缓存下载
   6. deepfilter  → 模块级 if ENABLE_DEEPFILTER: setup_deep_filter()
   7. bgm         → 信号处理（numpy/scipy）
-  8. cover       → AI 封面（ModelScope token 池）
+  8. cover       → AI 封面（统一 AI 客户端 ai_client）
   9. seo         → SEO 文案
   10. youtube    → YouTube API / 上传 / 视频编码
   11. podcast    → 二次 apply_runtime_config + monkey-patch 覆盖

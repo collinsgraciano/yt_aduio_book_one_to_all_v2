@@ -56,15 +56,7 @@ CREATE TABLE IF NOT EXISTS public.youtube_credentials (
     updated_at   timestamptz NOT NULL DEFAULT now()
 );
 
--- 4. modelscope_tokens — AI 生图 Token
-CREATE TABLE IF NOT EXISTS public.modelscope_tokens (
-    channel_name text PRIMARY KEY,
-    token_text   text NOT NULL,
-    created_at   timestamptz NOT NULL DEFAULT now(),
-    updated_at   timestamptz NOT NULL DEFAULT now()
-);
-
--- 5. channel_runtime_settings — 频道级运行配置
+-- 4. channel_runtime_settings — 频道级运行配置
 CREATE TABLE IF NOT EXISTS public.channel_runtime_settings (
     channel_name  text NOT NULL,
     setting_key   text NOT NULL,
@@ -221,8 +213,8 @@ INSERT INTO public.global_settings (setting_key, setting_value, description, is_
     ('HF_TOKEN', '', 'Hugging Face API Token（用于下载音乐库）', true),
     ('HF_DATASET_ZIP_URLS', '', 'Hugging Face Datasets ZIP 下载链接', false),
     ('BUCKET_IDS', '', 'Hugging Face Bucket ID 列表', false),
-    ('SENSENOVA_API_KEY', '', 'Sensenova/DeepSeek API 密钥（用于Podcast文案和封面）', true),
-    ('MODELSCOPE_TOKEN', '', 'ModelScope API Token（用于AI封面生成，逗号分隔多Token）', true),
+    ('AI_API_BASE_URL', 'http://45.13.214.22:3000/v1', '统一 AI 服务 Base URL（文本与图片生成共用）', false),
+    ('AI_API_KEY', '25459c7763f9d1970de1050b7f9b1fde5b9f91e02b7b8bb6', '统一 AI 服务认证密钥', true),
     ('TG_BOT_TOKEN', '', 'Telegram Bot Token（用于从TG下载已降噪音频缓存，多个Token用英文逗号分隔以支持多Bot轮换下载）', true),
     ('TG_CHAT_ID', '', 'Telegram Chat ID（音频缓存所在的聊天/频道ID）', false)
 ON CONFLICT (setting_key) DO NOTHING;
