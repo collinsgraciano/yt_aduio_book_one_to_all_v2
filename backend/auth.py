@@ -29,6 +29,7 @@ COOKIE_MAX_AGE = 365 * 24 * 3600
 # 不需要认证的路径前缀
 PUBLIC_PATHS = (
     "/login",
+    "/static",
     "/api/oauth/callback",
     "/oauth/success",
     "/oauth/error",

@@ -76,41 +76,54 @@ def list_books(
     )
     total = count_row["cnt"] if count_row else 0
 
+    # 先对当前页书籍做分页，再只对当前页的 book_id 聚合章节统计。
+    # 避免每次都把 audiobook_chapters（数十万行）整表 GROUP BY 后再分页。
     rows = fetch_all(
         sql.SQL(f"""
-            SELECT b.book_id, b.book_name, b.author,
-                   b.category,
-                   b.total_chapters,
-                   b.tags, b.status, b.book_status, b.note, b.created_at, b.updated_at, b.book_data,
+            WITH page AS (
+                SELECT b.book_id, b.book_name, b.author, b.category, b.total_chapters,
+                       b.tags, b.status, b.book_status, b.note, b.created_at, b.updated_at
+                FROM public.books b
+                {where_clause}
+                ORDER BY b.created_at DESC
+                LIMIT %s OFFSET %s
+            )
+            SELECT p.book_id, p.book_name, p.author, p.category, p.total_chapters,
+                   p.tags, p.status, p.book_status, p.note, p.created_at, p.updated_at,
                    COALESCE(ch.ch_total, 0)       AS ch_total,
                    COALESCE(ch.ch_uploaded, 0)    AS ch_uploaded,
                    COALESCE(ch.ch_failed, 0)      AS ch_failed,
                    COALESCE(ch.ch_has_bot_uid, 0) AS ch_has_bot_uid
-            FROM public.books b
-            LEFT JOIN (
-                SELECT book_id,
-                       COUNT(*)                                          AS ch_total,
+            FROM page p
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*)                                          AS ch_total,
                        COUNT(*) FILTER (WHERE upload_status = 'uploaded') AS ch_uploaded,
                        COUNT(*) FILTER (WHERE upload_status = 'failed')   AS ch_failed,
                        COUNT(*) FILTER (WHERE telegram_bot_user_id IS NOT NULL) AS ch_has_bot_uid
-                FROM public.audiobook_chapters
-                GROUP BY book_id
-            ) ch ON ch.book_id = b.book_id
-            {where_clause}
-            ORDER BY b.created_at DESC
-            LIMIT %s OFFSET %s
+                FROM public.audiobook_chapters c
+                WHERE c.book_id = p.book_id
+            ) ch ON true
+            ORDER BY p.created_at DESC
         """),
         tuple(params) + (page_size, offset),
     )
-    # 对 total_chapters 为空的记录，从 book_data JSON 回退提取
-    for row in rows:
-        if not row.get("total_chapters"):
-            raw = row.get("book_data")
+    # 仅对 total_chapters 为空的当前页记录单独取 book_data 回退提取，
+    # 列表查询不再随行携带大 JSONB 字段。
+    missing_ids = [row["book_id"] for row in rows if not row.get("total_chapters")]
+    if missing_ids:
+        bd_rows = fetch_all(
+            sql.SQL("SELECT book_id, book_data FROM public.books WHERE book_id = ANY(%s)"),
+            (missing_ids,),
+        )
+        book_data_map = {r["book_id"]: r.get("book_data") for r in bd_rows}
+        for row in rows:
+            if row.get("total_chapters"):
+                continue
+            raw = book_data_map.get(row["book_id"])
             if raw:
                 bd = json.loads(raw) if isinstance(raw, str) else raw
                 if isinstance(bd, dict):
                     row["total_chapters"] = _count_chapters_from_book_data(bd)
-        row.pop("book_data", None)  # 不返回完整 book_data 到前端
     return {"books": rows, "total": total, "page": page, "page_size": page_size}
 
 

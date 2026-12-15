@@ -146,15 +146,14 @@ _scheduler_thread: threading.Thread | None = None
 # ============================================================
 
 def _load_b2_config() -> dict:
-    """从 global_settings 表读取 B2 备份配置。"""
+    """从 global_settings 表读取 B2 备份配置（一次查询批量读取）。"""
+    from ..services.config_service import get_global_settings_map
     config = dict(B2_DEFAULT_CONFIG)
+    settings_map = get_global_settings_map(B2_CONFIG_KEYS)
     for key in B2_CONFIG_KEYS:
-        row = fetch_one(
-            sql.SQL("SELECT setting_value FROM public.global_settings WHERE setting_key = %s"),
-            (key,),
-        )
-        if row and row["setting_value"]:
-            config[key] = row["setting_value"]
+        value = settings_map.get(key)
+        if value:
+            config[key] = value
     return config
 
 

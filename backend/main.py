@@ -8,7 +8,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Form
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from .settings import settings as app_settings
@@ -80,6 +82,9 @@ async def lifespan(app: FastAPI):
         db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_chapters_book_status ON public.audiobook_chapters(book_id, upload_status)"))
         db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_books_category ON public.books(category)"))
         db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_books_book_status ON public.books(book_status)"))
+        # 书籍列表按 created_at 排序分页；章节统计按 book_id 走覆盖索引（仅索引扫描）
+        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_books_created_at ON public.books(created_at DESC)"))
+        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_chapters_book_stats ON public.audiobook_chapters(book_id) INCLUDE (upload_status, telegram_bot_user_id)"))
         # 6. HF 外包任务队列（hf_workers/ 使用，幂等创建）
         db_execute(pg_sql.SQL("""
             CREATE TABLE IF NOT EXISTS public.hf_jobs (
@@ -208,6 +213,27 @@ app = FastAPI(
 
 # ─── 认证中间件 ───
 app.add_middleware(AuthMiddleware)
+
+# ─── 响应压缩（JSON/HTML/CSS/JS 超过 500 字节自动 gzip）───
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
+
+# ─── 本地静态资源（Bootstrap / Icons），不依赖外链 CDN ───
+class StaticCacheFiles(StaticFiles):
+    """静态文件服务：为浏览器增加长期缓存头。"""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            response.headers.setdefault("Cache-Control", "public, max-age=86400")
+        return response
+
+
+app.mount(
+    "/static",
+    StaticCacheFiles(directory=str(Path(__file__).parent / "static")),
+    name="static",
+)
 
 # ─── 注册 API 路由 ───
 app.include_router(channels.router)

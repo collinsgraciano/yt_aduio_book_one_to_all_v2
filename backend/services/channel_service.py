@@ -249,12 +249,14 @@ def get_channel_config(channel_name: str, merge_global: bool = True) -> Optional
     config = dict(row["config_json"]) if row["config_json"] else {}
 
     if merge_global:
-        # 合并全局设置：对于全局 Key，如果频道配置里没有，从 global_settings 补全
+        # 合并全局设置：对于缺失的全局 Key，从 global_settings 一次性批量补全（避免 N+1）
         from ..config_schema import GLOBAL_CONFIG_KEYS, CHANNEL_SPECIFIC_KEYS, DEFAULT_CONFIG
-        for key in GLOBAL_CONFIG_KEYS:
-            if key not in config:
-                from .config_service import get_global_setting
-                global_value = get_global_setting(key)
+        missing_global = [key for key in GLOBAL_CONFIG_KEYS if key not in config]
+        if missing_global:
+            from .config_service import get_global_settings_map
+            global_map = get_global_settings_map(missing_global)
+            for key in missing_global:
+                global_value = global_map.get(key, "")
                 if global_value:
                     config[key] = global_value
                 elif key in DEFAULT_CONFIG:

@@ -40,17 +40,44 @@
 <script>
 let currentPage = 1;
 let totalPages = 1;
+let loadAbortController = null;
+let loadRequestSeq = 0;
+let booksLoading = false;
+
+function updatePagerButtons() {
+    document.getElementById('prev-btn').disabled = booksLoading || currentPage <= 1;
+    document.getElementById('next-btn').disabled = booksLoading || currentPage >= (totalPages || 1);
+}
+
+function setBooksLoading(loading) {
+    booksLoading = loading;
+    if (loading) {
+        const tbody = document.getElementById('books-tbody');
+        if (!tbody.children.length) {
+            tbody.innerHTML = '<tr><td colspan="9" class="text-center text-muted py-3"><span class="spinner-border spinner-border-sm me-2"></span>加载中...</td></tr>';
+        }
+        document.getElementById('page-info').textContent = '加载中...';
+    }
+    updatePagerButtons();
+}
 
 async function loadBooks() {
     const search = document.getElementById('search-input').value.trim();
     const category = document.getElementById('filter-category').value;
     const bookStatus = document.getElementById('filter-book-status').value;
+    // 取消上一次尚未返回的请求，避免连续切换筛选/翻页时并发查询堆积
+    if (loadAbortController) loadAbortController.abort();
+    const controller = new AbortController();
+    loadAbortController = controller;
+    const seq = ++loadRequestSeq;
+    setBooksLoading(true);
     try {
         const params = new URLSearchParams({ page: currentPage, page_size: 20 });
         if (search) params.set('search', search);
         if (category) params.set('category', category);
         if (bookStatus) params.set('book_status', bookStatus);
-        const data = await api(`/api/books?${params}`);
+        const data = await api(`/api/books?${params}`, { signal: controller.signal });
+        if (seq !== loadRequestSeq) return;
         totalPages = Math.ceil(data.total / 20);
         const tbody = document.getElementById('books-tbody');
         tbody.innerHTML = (data.books || []).map(b => {
@@ -88,9 +115,21 @@ async function loadBooks() {
             </tr>`;
         }).join('') || '<tr><td colspan="9" class="text-center text-muted">暂无书籍</td></tr>';
         document.getElementById('page-info').textContent = `第 ${currentPage}/${totalPages || 1} 页，共 ${data.total} 条`;
-        document.getElementById('prev-btn').disabled = currentPage <= 1;
-        document.getElementById('next-btn').disabled = currentPage >= totalPages;
-    } catch (e) { showToast('加载失败: ' + e.message, 'danger'); }
+    } catch (e) {
+        if (e.name === 'AbortError' || seq !== loadRequestSeq) return;
+        showToast('加载失败: ' + e.message, 'danger');
+        const tbody = document.getElementById('books-tbody');
+        if (!tbody.children.length) {
+            tbody.innerHTML = '<tr><td colspan="9" class="text-center text-danger py-3">加载失败，请重试</td></tr>';
+        }
+        document.getElementById('page-info').textContent = `第 ${currentPage}/${totalPages || 1} 页，加载失败`;
+    } finally {
+        if (seq === loadRequestSeq) {
+            loadAbortController = null;
+            booksLoading = false;
+            updatePagerButtons();
+        }
+    }
 }
 
 async function loadCategories() {
@@ -104,7 +143,12 @@ async function loadCategories() {
 }
 
 function searchBooks() { currentPage = 1; loadBooks(); }
-function changePage(delta) { currentPage += delta; if (currentPage < 1) currentPage = 1; loadBooks(); }
+function changePage(delta) {
+    if (booksLoading) return;
+    currentPage += delta;
+    if (currentPage < 1) currentPage = 1;
+    loadBooks();
+}
 
 async function syncBookStatus() {
     if (!confirm('扫描所有书籍的章节上传状态。\n\n所有章节均已上传到 Telegram 的书将被标记为「已完成」(book_status=success)。\n此操作不会影响 status 列（项目处理标记）。'))

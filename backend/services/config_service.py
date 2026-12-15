@@ -54,6 +54,29 @@ def get_global_setting(key: str) -> str:
     return row["setting_value"] if row else ""
 
 
+def get_global_settings_map(keys: list[str] | None = None) -> dict[str, str]:
+    """一次性读取全局设置并返回 {key: value}，避免逐 key 查询的 N+1。
+
+    keys=None 读取全表；传入 keys 时只查询这些 key。
+    """
+    if keys is None:
+        rows = fetch_all(
+            sql.SQL("SELECT setting_key, setting_value FROM public.global_settings")
+        )
+    else:
+        key_list = [str(k) for k in keys if k]
+        if not key_list:
+            return {}
+        rows = fetch_all(
+            sql.SQL(
+                "SELECT setting_key, setting_value FROM public.global_settings "
+                "WHERE setting_key = ANY(%s)"
+            ),
+            (key_list,),
+        )
+    return {r["setting_key"]: (r.get("setting_value") or "") for r in rows}
+
+
 def save_global_setting(key: str, value: str, description: str = None,
                         is_secret: bool = None) -> dict:
     """保存全局设置（UPSERT）。
@@ -143,8 +166,9 @@ def build_runtime_config(channel_name: str, overrides: dict = None) -> dict:
     config = {}
 
     # 全局共享设置（唯一默认值来源，启动时已种子化所有 DEFAULT_CONFIG）
+    global_map = get_global_settings_map(list(GLOBAL_CONFIG_KEYS))
     for key in GLOBAL_CONFIG_KEYS:
-        global_value = get_global_setting(key)
+        global_value = global_map.get(key, "")
         if global_value:
             config[key] = coerce_value(key, global_value)
 
