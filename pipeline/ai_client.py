@@ -9,7 +9,7 @@
   AI_CONNECT_TIMEOUT       连接超时（秒）
   AI_TEXT_TIMEOUT          文本读取超时（秒）
   AI_IMAGE_TIMEOUT         生图读取超时（秒）
-  AI_MAX_RETRIES           单次调用最大重试次数
+  AI_MAX_RETRIES           单次调用最大尝试次数（仅一层重试，不再与内层叠加）
 
 对接说明（实测）：
   - 文本：POST /v1/chat/completions，读取 choices[0].message.content
@@ -142,40 +142,64 @@ def _is_policy_rejection(text) -> bool:
     return any(keyword in lowered for keyword in _POLICY_KEYWORDS)
 
 
-def ai_post(path: str, payload: dict, purpose: str = "text", timeout=None) -> dict:
-    """向统一 AI 服务发送 JSON POST 请求，带重试；非 2xx 抛出 AIClientError。"""
+class _NonRetryableAIClientError(AIClientError):
+    """参数/认证/响应格式类错误，重试无意义，直接抛出。"""
+
+
+def _ai_post_once(path: str, payload: dict, purpose: str = "text", timeout=None) -> dict:
+    """发送单次 JSON POST 请求（不做重试）；失败抛出 AIClientError。"""
     url = f"{get_ai_base_url()}{path}"
-    attempts = get_ai_max_retries()
     request_timeout = timeout or get_ai_timeout(purpose)
+    try:
+        resp = requests.post(url, headers=_headers(), json=payload, timeout=request_timeout)
+        status = resp.status_code
+        if status >= 400:
+            body_text = (resp.text or "")[:500]
+            err = AIClientError(f"AI 接口 {path} 返回 HTTP {status}: {body_text}")
+            if status in (400, 401, 402, 403, 404, 422):
+                # 认证/参数类错误重试无意义，立即抛出
+                raise _NonRetryableAIClientError(str(err))
+            raise err
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise _NonRetryableAIClientError(f"AI 接口 {path} 返回非 JSON 内容: {exc}") from exc
+        if isinstance(data, dict) and data.get("error"):
+            err_detail = data.get("error")
+            if not isinstance(err_detail, str):
+                err_detail = json.dumps(err_detail, ensure_ascii=False)
+            raise AIClientError(f"AI 接口 {path} 返回错误: {err_detail[:500]}")
+        return data if isinstance(data, dict) else {"data": data}
+    except requests.exceptions.RequestException as exc:
+        raise AIClientError(f"AI 接口 {path} 请求失败: {type(exc).__name__}: {exc}") from exc
+    except AIClientError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise AIClientError(f"AI 接口 {path} 调用异常: {type(exc).__name__}: {exc}") from exc
+
+
+def ai_post(
+    path: str,
+    payload: dict,
+    purpose: str = "text",
+    timeout=None,
+    max_retries: int | None = None,
+) -> dict:
+    """向统一 AI 服务发送 JSON POST 请求，带唯一一层重试；非 2xx 抛出 AIClientError。
+
+    尝试次数 = max_retries（默认 AI_MAX_RETRIES）。调用方（如生图外层循环）不要再叠加
+    自己的重试层，否则会变成 N×N 次请求。
+    """
+    attempts = get_ai_max_retries() if max_retries is None else max(1, int(max_retries))
     last_error: AIClientError | None = None
 
     for attempt in range(1, attempts + 1):
         try:
-            resp = requests.post(url, headers=_headers(), json=payload, timeout=request_timeout)
-            status = resp.status_code
-            if status >= 400:
-                body_text = (resp.text or "")[:500]
-                err = AIClientError(f"AI 接口 {path} 返回 HTTP {status}: {body_text}")
-                if status in (400, 401, 402, 403, 404, 422):
-                    # 认证/参数类错误重试无意义，立即抛出
-                    raise err
-                last_error = err
-            else:
-                try:
-                    data = resp.json()
-                except ValueError as exc:
-                    raise AIClientError(f"AI 接口 {path} 返回非 JSON 内容: {exc}") from exc
-                if isinstance(data, dict) and data.get("error"):
-                    err_detail = data.get("error")
-                    if not isinstance(err_detail, str):
-                        err_detail = json.dumps(err_detail, ensure_ascii=False)
-                    last_error = AIClientError(f"AI 接口 {path} 返回错误: {err_detail[:500]}")
-                else:
-                    return data if isinstance(data, dict) else {"data": data}
-        except requests.exceptions.RequestException as exc:
-            last_error = AIClientError(f"AI 接口 {path} 请求失败: {type(exc).__name__}: {exc}")
-        except AIClientError:
+            return _ai_post_once(path, payload, purpose=purpose, timeout=timeout)
+        except _NonRetryableAIClientError:
             raise
+        except AIClientError as exc:
+            last_error = exc
         except Exception as exc:  # noqa: BLE001
             last_error = AIClientError(f"AI 接口 {path} 调用异常: {type(exc).__name__}: {exc}")
 
@@ -333,26 +357,23 @@ def _save_image_bytes_to_jpeg(image_bytes: bytes, output_path: str) -> str:
 
 
 def _download_image_url(url: str, output_path: str, purpose: str = "image") -> str:
+    """单次下载图片（不做重试；失败由生图外层循环统一重试）。"""
     url = str(url or "").strip()
     if not url:
         raise AIClientError("图片下载地址为空")
     timeout = get_ai_timeout(purpose)
-    attempts = max(1, get_ai_max_retries())
-    last_error: Exception | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            resp = requests.get(
-                url,
-                headers={"Accept-Encoding": "identity"},
-                timeout=timeout,
-            )
-            resp.raise_for_status()
-            return _save_image_bytes_to_jpeg(resp.content, output_path)
-        except Exception as exc:  # noqa: BLE001
-            last_error = exc
-            if attempt < attempts:
-                time.sleep(min(8, 2 * attempt))
-    raise AIClientError(f"图片下载失败: {type(last_error).__name__}: {last_error}")
+    try:
+        resp = requests.get(
+            url,
+            headers={"Accept-Encoding": "identity"},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        return _save_image_bytes_to_jpeg(resp.content, output_path)
+    except AIClientError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise AIClientError(f"图片下载失败: {type(exc).__name__}: {exc}") from exc
 
 
 def _save_b64_image(b64_text: str, output_path: str) -> str:
@@ -380,7 +401,7 @@ def ai_generate_image(
     不抛异常（调用方根据 success/policy_rejected 决定后续处理）。
     """
     model_name = (model or get_ai_image_model()).strip() or DEFAULT_AI_IMAGE_MODEL
-    attempts = max(1, int(max_retries or get_ai_max_retries()))
+    attempts = get_ai_max_retries() if max_retries is None else max(1, int(max_retries))
     errors: list[str] = []
     policy_rejected = False
 
@@ -388,7 +409,7 @@ def ai_generate_image(
 
     for attempt in range(1, attempts + 1):
         try:
-            payload = ai_post(
+            payload = _ai_post_once(
                 "/chat/completions",
                 {
                     "model": model_name,
