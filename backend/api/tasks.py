@@ -33,6 +33,15 @@ def get_running_tasks():
     return {"tasks": tasks, "total": len(tasks)}
 
 
+@router.get("/stats")
+def get_task_stats():
+    """获取任务各状态数量（用于「清空已完成任务」确认弹窗与统计展示）。
+
+    注意：必须定义在 /{task_id} 之前，避免被路径参数捕获。
+    """
+    return task_service.get_task_status_counts()
+
+
 @router.post("")
 def create_task(body: TaskCreate):
     """创建并提交任务（支持多频道）。"""

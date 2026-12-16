@@ -376,6 +376,26 @@ def stop_task(task_id: str) -> dict:
     return {"task_id": task_id, "status": "stopping", "message": "停止请求已发送，等待 pipeline 优雅退出"}
 
 
+def get_task_status_counts() -> dict:
+    """统计 run_tasks 各状态数量（单条 GROUP BY 查询）。
+
+    deletable = 非 queued/running 的任务数，与 delete_all_tasks() 的删除范围一致；
+    active    = queued + running，这些任务不会被「清空已完成任务」删除。
+    """
+    rows = fetch_all(
+        sql.SQL("SELECT status, COUNT(*) AS cnt FROM public.run_tasks GROUP BY status")
+    )
+    by_status = {str(r["status"]): int(r["cnt"]) for r in rows}
+    total = sum(by_status.values())
+    active = by_status.get("queued", 0) + by_status.get("running", 0)
+    return {
+        "total": total,
+        "by_status": by_status,
+        "active": active,
+        "deletable": max(total - active, 0),
+    }
+
+
 def get_running_tasks() -> list[dict]:
     """获取当前运行中的任务（纯读路径，超时 stopping 清理由后台调度线程负责）。"""
     return fetch_all(

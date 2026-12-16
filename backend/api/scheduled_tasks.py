@@ -25,6 +25,44 @@ def get_server_time():
     }
 
 
+class PreviewCronRequest(BaseModel):
+    cron_expr: str
+    count: int = 3
+
+
+@router.post("/preview-cron")
+def preview_cron(body: PreviewCronRequest):
+    """校验 Cron 表达式并预览接下来 N 次执行时间（服务器本地时区）。
+
+    供创建/编辑表单实时校验使用；校验逻辑与调度器共用 croniter，避免前后端判断不一致。
+    """
+    expr = (body.cron_expr or "").strip()
+    if not expr:
+        return {"valid": False, "error": "请输入 Cron 表达式", "next_runs": []}
+    try:
+        if not scheduler_service._validate_cron(expr):
+            return {"valid": False, "error": f"无效的 Cron 表达式: {expr}", "next_runs": []}
+    except Exception as e:
+        return {"valid": False, "error": f"Cron 校验异常: {e}", "next_runs": []}
+
+    count = max(1, min(int(body.count or 3), 5))
+    try:
+        from croniter import croniter
+        it = croniter(expr, datetime.now(timezone.utc))
+        runs = []
+        for _ in range(count):
+            dt = it.get_next(datetime).astimezone()
+            runs.append({"iso": dt.isoformat(), "text": dt.strftime("%Y-%m-%d %H:%M")})
+        return {
+            "valid": True,
+            "next_runs": runs,
+            "server_now": datetime.now(timezone.utc).astimezone().isoformat(),
+            "timezone": datetime.now().astimezone().tzname(),
+        }
+    except Exception as e:
+        return {"valid": False, "error": f"Cron 解析失败: {e}", "next_runs": []}
+
+
 class CreateScheduledTaskRequest(BaseModel):
     channel_name: str
     cron_expr: str

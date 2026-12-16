@@ -385,6 +385,15 @@ async function loadChannels() {
         sel.innerHTML = '<option value="">全部频道</option>' + (data.channels || []).map(ch =>
             `<option value="${ch.channel_name}">${ch.display_name || ch.channel_name}</option>`
         ).join('');
+        // 支持从其它页面带 ?channel=xxx 跳转过来时预选频道筛选
+        const wanted = new URLSearchParams(location.search).get('channel') || '';
+        if (wanted) {
+            if ([...sel.options].some(o => o.value === wanted)) {
+                sel.value = wanted;
+            } else {
+                showToast(`未找到频道「${wanted}」，已显示全部频道的任务`, 'warning');
+            }
+        }
     } catch (e) {}
 }
 
@@ -401,8 +410,11 @@ function pollHfStatus() {
     loadRelayStatus();
 }
 
-loadChannels();
-loadAll();
+// 先加载频道下拉（并应用 ?channel= 参数），再加载任务列表，避免首屏按「全部频道」取数
+(async () => {
+    await loadChannels();
+    loadAll();
+})();
 setInterval(pollHfStatus, 10000);
 document.addEventListener('visibilitychange', () => {
     if (!document.hidden) pollHfStatus();

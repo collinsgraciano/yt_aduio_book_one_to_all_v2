@@ -7,6 +7,9 @@
     <h3><i class="bi bi-list-task"></i> 任务管理</h3>
 </div>
 
+<!-- 基础数据（频道/分类/分组）加载失败时的持久提示，避免静默空白 -->
+<div id="init-error-banner"></div>
+
 <!-- Nav tabs -->
 <ul class="nav nav-tabs mb-3" role="tablist">
     <li class="nav-item">
@@ -25,7 +28,7 @@
     <!-- ═══ Tab 1: 定时任务（默认展示） ═══ -->
     <div class="tab-pane fade show active" id="tab-scheduled" role="tabpanel">
         <!-- 创建定时任务 -->
-        <div class="card p-3 mb-3">
+        <div class="card p-3 mb-3" id="sched-create-card">
             <h5 class="mb-3"><i class="bi bi-plus-circle"></i> 新建定时任务</h5>
             <div class="row g-3 align-items-end">
                 <div class="col-md-4">
@@ -57,7 +60,7 @@
                 <div class="col-md-2">
                     <label class="form-label small text-muted">Cron 表达式</label>
                     <div class="input-group input-group-sm">
-                        <input type="text" class="form-control" id="sched-cron" value="0 3 * * *" placeholder="分 时 日 月 周">
+                        <input type="text" class="form-control" id="sched-cron" value="0 3 * * *" placeholder="分 时 日 月 周" oninput="scheduleCronPreview('sched-cron','sched-cron-preview')">
                         <button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown">预设</button>
                         <ul class="dropdown-menu dropdown-menu-end">
                             <li><a class="dropdown-item" onclick="setCron('0 3 * * *')">每天 3:00</a></li>
@@ -77,9 +80,13 @@
                     <datalist id="category-list"></datalist>
                 </div>
                 <div class="col-md-1 d-grid">
-                    <button class="btn btn-primary btn-sm" onclick="createScheduledTask()"><i class="bi bi-check-lg"></i> 创建</button>
+                    <button class="btn btn-primary btn-sm" id="btn-sched-create" onclick="createScheduledTask()"><i class="bi bi-check-lg"></i> 创建</button>
                 </div>
             </div>
+            <!-- Cron 实时校验与执行时间预览（服务器本地时区） -->
+            <div class="form-text small mt-1" id="sched-cron-preview" aria-live="polite"></div>
+            <!-- 批量创建结果明细（每个频道的成败与原因） -->
+            <div id="sched-create-result" class="mt-2"></div>
             <!-- 运行配置覆盖（可折叠） -->
             <div class="mt-2">
                 <a class="small text-muted text-decoration-none" data-bs-toggle="collapse" href="#overrides-collapse" role="button" onclick="onOverridesToggle()">
@@ -114,19 +121,21 @@
                         <i class="bi bi-clock"></i>
                         <span id="vps-time-text">--:--:--</span>
                     </span>
-                    <button class="btn btn-outline-primary btn-sm" onclick="loadScheduledTasks()"><i class="bi bi-arrow-clockwise"></i> 刷新</button>
+                    <button class="btn btn-outline-primary btn-sm" id="btn-sched-refresh" onclick="loadScheduledTasks()"><i class="bi bi-arrow-clockwise"></i> 刷新</button>
+                    <button class="btn btn-outline-danger btn-sm" id="btn-delete-all-sched" onclick="deleteAllScheduled()" title="删除所有定时任务（不受当前分组筛选影响）"><i class="bi bi-trash-fill"></i> 删除全部定时任务</button>
                 </div>
             </div>
-            <!-- 批量操作栏 -->
-            <div class="d-flex justify-content-between align-items-center mb-2" id="sched-batch-bar" style="display:none;">
+            <!-- 列表加载/刷新失败提示（保留旧数据，可重试） -->
+            <div class="alert alert-danger d-none py-2 px-3 small mb-2" id="sched-error" role="alert"></div>
+            <!-- 批量操作栏（仅选中任务后出现） -->
+            <div class="d-flex justify-content-between align-items-center mb-2 d-none" id="sched-batch-bar">
                 <div>
                     <span class="text-muted small me-3">已选择 <strong id="sched-selected-count">0</strong> 个任务</span>
                     <button class="btn btn-sm btn-danger me-1" onclick="batchDeleteScheduled()"><i class="bi bi-trash"></i> 删除选中</button>
                     <button class="btn btn-sm btn-outline-secondary" onclick="clearSchedSelection()">取消选择</button>
                 </div>
-                <button class="btn btn-sm btn-outline-danger" onclick="deleteAllScheduled()"><i class="bi bi-trash-fill"></i> 一键删除全部</button>
             </div>
-            <div class="table-responsive">
+            <div class="table-responsive" id="sched-table-wrap">
                 <table class="table table-hover align-middle">
                     <thead><tr>
                         <th style="width:40px;"><input type="checkbox" id="sched-select-all" onchange="toggleSelectAllSched(this)" title="全选/取消全选"></th>
@@ -140,32 +149,40 @@
 
     <!-- ═══ Tab 2: 任务列表 ═══ -->
     <div class="tab-pane fade" id="tab-tasks" role="tabpanel">
-        <div class="d-flex justify-content-end gap-2 mb-3">
-            <select class="form-select form-select-sm" id="filter-status" style="width:140px;" onchange="loadTasks()">
-                <option value="">全部状态</option>
-                <option value="running">运行中</option>
-                <option value="queued">排队中</option>
-                <option value="success">成功</option>
-                <option value="failed">失败</option>
-                <option value="cancelled">已取消</option>
-                <option value="stopping">停止中</option>
-            </select>
-            <select class="form-select form-select-sm" id="filter-channel" style="width:160px;" onchange="loadTasks()">
-                <option value="">全部频道</option>
-            </select>
+        <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+            <h5 class="mb-0"><i class="bi bi-list-task"></i> 运行任务
+                <span class="text-muted small fw-normal ms-1" id="tasks-auto-hint"></span>
+            </h5>
+            <div class="d-flex gap-2 align-items-center flex-wrap">
+                <select class="form-select form-select-sm" id="filter-status" style="width:140px;" onchange="onTaskFilterChange()">
+                    <option value="">全部状态</option>
+                    <option value="running">运行中</option>
+                    <option value="queued">排队中</option>
+                    <option value="success">成功</option>
+                    <option value="failed">失败</option>
+                    <option value="cancelled">已取消</option>
+                    <option value="stopping">停止中</option>
+                </select>
+                <select class="form-select form-select-sm" id="filter-channel" style="width:160px;" onchange="onTaskFilterChange()">
+                    <option value="">全部频道</option>
+                </select>
+                <button class="btn btn-outline-primary btn-sm" id="btn-tasks-refresh" onclick="loadTasks()"><i class="bi bi-arrow-clockwise"></i> 刷新</button>
+                <button class="btn btn-outline-danger btn-sm" id="btn-delete-all-tasks" onclick="deleteAllTasks()" title="删除所有非运行中任务（运行中/排队中不受影响）"><i class="bi bi-trash-fill"></i> 清空已完成任务</button>
+            </div>
         </div>
 
         <div class="card p-3">
-            <!-- 批量操作栏 -->
-            <div class="d-flex justify-content-between align-items-center mb-2" id="batch-bar" style="display:none;">
+            <!-- 列表加载/刷新失败提示（保留旧数据，可重试） -->
+            <div class="alert alert-danger d-none py-2 px-3 small mb-2" id="tasks-error" role="alert"></div>
+            <!-- 批量操作栏（仅选中任务后出现） -->
+            <div class="d-flex justify-content-between align-items-center mb-2 d-none" id="batch-bar">
                 <div>
                     <span class="text-muted small me-3">已选择 <strong id="selected-count">0</strong> 个任务</span>
                     <button class="btn btn-sm btn-danger me-1" onclick="batchDelete()"><i class="bi bi-trash"></i> 删除选中</button>
                     <button class="btn btn-sm btn-outline-secondary" onclick="clearSelection()">取消选择</button>
                 </div>
-                <button class="btn btn-sm btn-outline-danger" onclick="deleteAllTasks()"><i class="bi bi-trash-fill"></i> 一键删除全部已完成任务</button>
             </div>
-            <div class="table-responsive">
+            <div class="table-responsive" id="tasks-table-wrap">
                 <table class="table table-hover align-middle">
                     <thead><tr>
                         <th style="width:40px;"><input type="checkbox" id="select-all" onchange="toggleSelectAll(this)" title="全选/取消全选"></th>
@@ -210,13 +227,14 @@
                     </div>
                     <div class="col-md-4">
                         <label class="form-label small text-muted">Cron 表达式</label>
-                        <input type="text" class="form-control form-control-sm" id="edit-cron">
+                        <input type="text" class="form-control form-control-sm" id="edit-cron" oninput="scheduleCronPreview('edit-cron','edit-cron-preview')">
                     </div>
                     <div class="col-md-4">
                         <label class="form-label small text-muted">分类</label>
                         <input type="text" class="form-control form-control-sm" id="edit-category" list="category-list">
                     </div>
                 </div>
+                <div class="form-text small" id="edit-cron-preview" aria-live="polite"></div>
                 <!-- 运行配置覆盖 -->
                 <div class="mt-2">
                     <a class="small text-muted text-decoration-none" data-bs-toggle="collapse" href="#edit-overrides-collapse" role="button">
@@ -232,7 +250,30 @@
             </div>
             <div class="modal-footer">
                 <button class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
-                <button class="btn btn-primary" onclick="saveEditScheduledTask()"><i class="bi bi-save"></i> 保存</button>
+                <button class="btn btn-primary" id="btn-edit-save" onclick="saveEditScheduledTask()"><i class="bi bi-save"></i> 保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 危险操作二次确认弹窗（删除全部/批量删除） -->
+<div class="modal fade" id="dangerConfirmModal" tabindex="-1" data-bs-backdrop="static" data-bs-keyboard="false">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title text-danger" id="danger-confirm-title"><i class="bi bi-exclamation-triangle-fill"></i> 确认操作</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div id="danger-confirm-body" class="mb-2"></div>
+                <div id="danger-confirm-typing" class="d-none mt-3">
+                    <label class="form-label small text-muted mb-1">为防止误操作，请输入 <code id="danger-confirm-word"></code> 以确认</label>
+                    <input type="text" class="form-control form-control-sm" id="danger-confirm-input" autocomplete="off">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-danger" id="danger-confirm-ok">确认删除</button>
             </div>
         </div>
     </div>
@@ -249,12 +290,190 @@ let allChannels = [];
 let _categoriesLoaded = false;
 let _categoriesCache = [];
 
+// 页面级状态（H3 轮询保持选择 / H6 校验 / H7 空态与错误态）
+let activeTab = 'scheduled';          // 'scheduled' | 'tasks'
+let _schedLoaded = false;             // 定时任务列表是否已成功加载过（决定是否展示"加载中"占位）
+let _tasksLoaded = false;             // 运行任务列表是否已成功加载过
+let _schedTasksData = [];             // 最近一次定时任务列表（确认框计数/选择保持用）
+let _tasksData = [];                  // 最近一次任务列表
+let _tasksHasActive = false;          // 当前页是否存在 运行中/排队中/停止中 任务
+let _tasksTimer = null;               // 任务列表自动刷新定时器
+let _schedEditing = false;            // 编辑弹窗打开期间暂停定时任务轮询
+let _pendingSchedReload = false;      // 分组列表变化后需要重新拉取定时任务列表（当前请求完成时补发）
+const TASKS_POLL_MS = 10000;          // 有活跃任务时任务列表自动刷新间隔
+const TASKS_ACTIVE_STATUSES = ['queued', 'running', 'stopping'];
+const TASK_STATUS_LABEL = { queued: '排队中', running: '运行中', success: '成功', failed: '失败', cancelled: '已取消', stopping: '停止中' };
+
+// ═══════════════════════════════════════════
+// 通用 UI 辅助：错误条 / 加载态 / 危险确认
+// ═══════════════════════════════════════════
+
+function setTableLoading(wrapId, loading, tbodyId, colspan, hasRows) {
+    const wrap = document.getElementById(wrapId);
+    if (!wrap) return;
+    wrap.style.opacity = loading ? '0.55' : '';
+    if (loading && !hasRows && tbodyId) {
+        const tbody = document.getElementById(tbodyId);
+        if (tbody) {
+            tbody.innerHTML = `<tr><td colspan="${colspan}" class="text-center text-muted py-4"><span class="spinner-border spinner-border-sm me-2"></span>加载中…</td></tr>`;
+        }
+    }
+}
+
+function showTabError(tab, message, retryCall) {
+    const el = document.getElementById(tab === 'sched' ? 'sched-error' : 'tasks-error');
+    if (!el) return;
+    el.innerHTML = `<i class="bi bi-exclamation-triangle"></i> ${escapeHtml(message)}
+        <button class="btn btn-sm btn-outline-danger ms-2 py-0" onclick="${retryCall}"><i class="bi bi-arrow-clockwise"></i> 重试</button>`;
+    el.classList.remove('d-none');
+}
+
+function hideTabError(tab) {
+    const el = document.getElementById(tab === 'sched' ? 'sched-error' : 'tasks-error');
+    if (el) el.classList.add('d-none');
+}
+
+function setTableFailedPlaceholder(tbodyId, colspan) {
+    const tb = document.getElementById(tbodyId);
+    if (tb && !tb.querySelector('tr')) {
+        tb.innerHTML = `<tr><td colspan="${colspan}" class="text-center text-muted py-4">加载失败，请点击上方「重试」</td></tr>`;
+    }
+}
+
+// ── 基础数据（频道/分类/分组）加载失败：持久提示条 + 重试，不再静默吞错 ──
+const _initErrors = {};
+const _INIT_ERR_LABELS = { channels: '频道列表', categories: '图书分类', groups: '任务分组' };
+
+function setInitError(key, message) {
+    if (message) _initErrors[key] = message; else delete _initErrors[key];
+    renderInitErrorBanner();
+}
+
+function renderInitErrorBanner() {
+    const box = document.getElementById('init-error-banner');
+    if (!box) return;
+    const keys = Object.keys(_initErrors);
+    if (keys.length === 0) { box.innerHTML = ''; return; }
+    const items = keys.map(k =>
+        `<li><strong>${_INIT_ERR_LABELS[k] || k}</strong>加载失败：${escapeHtml(_initErrors[k])}</li>`
+    ).join('');
+    box.innerHTML = `<div class="alert alert-warning d-flex justify-content-between align-items-start py-2 px-3 small mb-3" role="alert">
+        <div><i class="bi bi-exclamation-triangle"></i> 部分基础数据加载失败，相关下拉选项可能不完整：
+            <ul class="mb-0 mt-1">${items}</ul>
+        </div>
+        <button class="btn btn-sm btn-outline-warning text-nowrap ms-2" onclick="retryInitData()"><i class="bi bi-arrow-clockwise"></i> 重试</button>
+    </div>`;
+}
+
+async function retryInitData() {
+    await Promise.all([loadChannels(), loadCategories(), loadGroups()]);
+    syncVpsTime();
+}
+
+// ── 危险操作二次确认弹窗（Promise<boolean>，可选输入确认词） ──
+function dangerConfirm(opts) {
+    return new Promise(resolve => {
+        const modalEl = document.getElementById('dangerConfirmModal');
+        const inputEl = document.getElementById('danger-confirm-input');
+        const okBtn = document.getElementById('danger-confirm-ok');
+        const typingEl = document.getElementById('danger-confirm-typing');
+        document.getElementById('danger-confirm-title').innerHTML =
+            `<i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(opts.title || '确认操作')}`;
+        document.getElementById('danger-confirm-body').innerHTML = opts.html || '';
+        okBtn.textContent = opts.confirmText || '确认删除';
+        inputEl.value = '';
+        inputEl.oninput = null;
+        if (opts.requireText) {
+            typingEl.classList.remove('d-none');
+            document.getElementById('danger-confirm-word').textContent = opts.requireText;
+            okBtn.disabled = true;
+            inputEl.oninput = () => { okBtn.disabled = inputEl.value.trim() !== opts.requireText; };
+        } else {
+            typingEl.classList.add('d-none');
+            okBtn.disabled = false;
+        }
+        let settled = false;
+        const onHidden = () => { if (settled) return; settled = true; resolve(false); };
+        okBtn.onclick = () => {
+            if (okBtn.disabled || settled) return;
+            settled = true;
+            modalEl.removeEventListener('hidden.bs.modal', onHidden);
+            const modal = bootstrap.Modal.getInstance(modalEl);
+            if (modal) modal.hide();
+            resolve(true);
+        };
+        modalEl.addEventListener('hidden.bs.modal', onHidden);
+        bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        if (opts.requireText) {
+            modalEl.addEventListener('shown.bs.modal', () => inputEl.focus(), { once: true });
+        }
+    });
+}
+
 // ═══════════════════════════════════════════
 // 定时任务
 // ═══════════════════════════════════════════
 
 function setCron(expr) {
     document.getElementById('sched-cron').value = expr;
+    scheduleCronPreview('sched-cron', 'sched-cron-preview');
+}
+
+// ── Cron 实时校验 + 接下来 3 次执行时间预览（与调度器共用 croniter，前后端判断一致） ──
+const _cronCheck = {}; // inputId -> { seq, timer, valid }
+
+function setCronPreviewState(inputId, previewId, state, html) {
+    const input = document.getElementById(inputId);
+    const preview = document.getElementById(previewId);
+    if (input) input.classList.toggle('is-invalid', state === false);
+    if (preview) {
+        preview.className = 'form-text small ' + (state === true ? 'text-success' : state === false ? 'text-danger' : 'text-muted');
+        preview.innerHTML = html;
+    }
+}
+
+function scheduleCronPreview(inputId, previewId, immediate) {
+    const input = document.getElementById(inputId);
+    if (!input) return;
+    const st = _cronCheck[inputId] = _cronCheck[inputId] || { seq: 0, timer: null, valid: null };
+    clearTimeout(st.timer);
+    const expr = input.value.trim();
+    const seq = ++st.seq;
+    if (!expr) {
+        st.valid = false;
+        setCronPreviewState(inputId, previewId, false, '请输入 Cron 表达式（格式：分 时 日 月 周，如 0 3 * * *）');
+        return;
+    }
+    setCronPreviewState(inputId, previewId, null, '<span class="spinner-border spinner-border-sm me-1" style="width:.7rem;height:.7rem;"></span>正在校验 Cron 表达式…');
+    st.timer = setTimeout(async () => {
+        let res;
+        try {
+            res = await api('/api/scheduled-tasks/preview-cron', {
+                method: 'POST',
+                body: JSON.stringify({ cron_expr: expr, count: 3 }),
+            });
+        } catch (e) {
+            if (st.seq !== seq) return;
+            st.valid = null; // 预检接口异常时放行，提交仍由服务器兜底校验
+            setCronPreviewState(inputId, previewId, null, `Cron 预检暂不可用（${escapeHtml(e.message)}），提交时仍会由服务器校验`);
+            return;
+        }
+        if (st.seq !== seq) return;
+        if (res.valid) {
+            st.valid = true;
+            const runs = (res.next_runs || []).map(r => escapeHtml(r.text || '')).join(' → ');
+            setCronPreviewState(inputId, previewId, true,
+                `<i class="bi bi-check-circle"></i> 接下来 ${(res.next_runs || []).length} 次执行（服务器时区${res.timezone ? ' ' + escapeHtml(res.timezone) : ''}）：${runs}`);
+        } else {
+            st.valid = false;
+            setCronPreviewState(inputId, previewId, false, `<i class="bi bi-x-circle"></i> ${escapeHtml(res.error || '无效的 Cron 表达式')}`);
+        }
+    }, immediate ? 0 : 350);
+}
+
+function isCronBlocked(inputId) {
+    const st = _cronCheck[inputId];
+    return !!(st && st.valid === false);
 }
 
 // ── 频道多选 ──
@@ -436,7 +655,41 @@ function pickOverridesCategory(btn, category) {
 
 // ── 创建定时任务 ──
 
+function renderSchedCreateResult(res) {
+    const box = document.getElementById('sched-create-result');
+    if (!box) return;
+    const results = res.results || [];
+    const okList = results.filter(r => r.ok).map(r => r.channel_name);
+    const failList = results.filter(r => !r.ok);
+    const cls = failList.length ? 'warning' : 'success';
+    const icon = failList.length ? 'exclamation-triangle' : 'check-circle';
+    let html = `<div class="alert alert-${cls} py-2 px-3 mb-0 small" role="alert">`;
+    html += `<div><i class="bi bi-${icon}"></i> 批量创建完成：成功 <strong>${okList.length}</strong> 个，失败 <strong>${failList.length}</strong> 个`;
+    if (okList.length) html += `<span class="text-muted ms-2">成功：${escapeHtml(okList.join('、'))}</span>`;
+    html += '</div>';
+    if (failList.length) {
+        html += '<ul class="mb-0 mt-1">' + failList.map(f =>
+            `<li><code>${escapeHtml(f.channel_name || '')}</code>：${escapeHtml(f.error || '未知错误')}</li>`
+        ).join('') + '</ul>';
+        html += '<div class="mt-1 text-muted">失败频道已保留勾选，修正后可直接再次提交；成功频道已自动取消勾选。</div>';
+    }
+    html += '</div>';
+    box.innerHTML = html;
+}
+
+function resetSchedForm() {
+    document.getElementById('sched-name').value = '';
+    document.querySelectorAll('.sched-channel-checkbox').forEach(cb => cb.checked = false);
+    document.getElementById('ch-select-all').checked = false;
+    _overridesEditorLoaded = false;
+    updateChannelLabel();
+    _overridesEditorLoaded = false;
+    const ed = document.getElementById('overrides-editor');
+    if (ed) ed.innerHTML = '';
+}
+
 async function createScheduledTask() {
+    const btn = document.getElementById('btn-sched-create');
     const selected = getSelectedChannels();
     const channelNames = selected.map(ch => ch.channel_name);
     const name = document.getElementById('sched-name').value.trim();
@@ -445,95 +698,189 @@ async function createScheduledTask() {
     const category = document.getElementById('sched-category').value.trim();
     if (channelNames.length === 0) { showToast('请至少选择一个频道', 'warning'); return; }
     if (!cron) { showToast('请输入 Cron 表达式', 'warning'); return; }
+    if (isCronBlocked('sched-cron')) {
+        showToast('Cron 表达式无效，请按下方红字提示修正后再创建', 'warning');
+        document.getElementById('sched-cron').focus();
+        return;
+    }
+    if (btn && btn.disabled) return;
 
     const configOverrides = collectConfigOverrides();
+    const resultBox = document.getElementById('sched-create-result');
+    if (resultBox) resultBox.innerHTML = '';
 
     try {
+        if (btn) btn.disabled = true;
         if (channelNames.length === 1) {
-            const res = await api('/api/scheduled-tasks', {
+            await api('/api/scheduled-tasks', {
                 method: 'POST',
                 body: JSON.stringify({ channel_name: channelNames[0], cron_expr: cron, name, category, group_name: groupName, config_overrides: configOverrides, is_enabled: true }),
             });
             showToast('定时任务创建成功');
+            resetSchedForm();
+            if (resultBox) {
+                resultBox.innerHTML = `<div class="alert alert-success py-2 px-3 mb-0 small"><i class="bi bi-check-circle"></i> 已为频道 <code>${escapeHtml(channelNames[0])}</code> 创建定时任务</div>`;
+            }
         } else {
             const res = await api('/api/scheduled-tasks/batch-create', {
                 method: 'POST',
                 body: JSON.stringify({ channel_names: channelNames, cron_expr: cron, name, category, group_name: groupName, config_overrides: configOverrides, is_enabled: true }),
             });
-            showToast(`批量创建完成: 成功 ${res.succeeded} 个${res.failed > 0 ? `，失败 ${res.failed} 个` : ''}`);
+            renderSchedCreateResult(res);
+            if ((res.failed || 0) === 0) {
+                showToast(`批量创建完成：成功 ${res.succeeded} 个`);
+                resetSchedForm();
+            } else {
+                // 部分失败：成功频道取消勾选，失败频道保留勾选便于修正后重试
+                (res.results || []).filter(r => r.ok).forEach(r => {
+                    const cb = document.getElementById(`ch-${r.channel_name}`);
+                    if (cb) cb.checked = false;
+                });
+                updateChannelLabel();
+                showToast(`批量创建完成：成功 ${res.succeeded} 个，失败 ${res.failed} 个（详见下方明细）`, 'warning');
+            }
         }
-        document.getElementById('sched-name').value = '';
-        // 重置频道选择
-        document.querySelectorAll('.sched-channel-checkbox').forEach(cb => cb.checked = false);
-        document.getElementById('ch-select-all').checked = false;
-        updateChannelLabel();
-        // 重置配置覆盖编辑器
-        _overridesEditorLoaded = false;
-        document.getElementById('overrides-editor').innerHTML = '';
         loadScheduledTasks();
         loadGroups();
-    } catch (e) { showToast('创建失败: ' + e.message, 'danger'); }
+    } catch (e) {
+        showToast('创建失败: ' + e.message, 'danger');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
 }
 
 // ── 定时任务列表 ──
 
 let scheduledTasksLoading = false;
 
-async function loadScheduledTasks() {
+function renderSchedEmptyState(groupFilter) {
+    if (groupFilter) {
+        return `<tr><td colspan="12"><div class="text-center text-muted py-4">
+            <div class="fs-4 mb-1"><i class="bi bi-funnel"></i></div>
+            <div>分组「${escapeHtml(groupFilter)}」下没有定时任务</div>
+            <button class="btn btn-sm btn-outline-secondary mt-2" onclick="clearSchedFilter()"><i class="bi bi-x-circle"></i> 清除分组筛选</button>
+        </div></td></tr>`;
+    }
+    return `<tr><td colspan="12"><div class="text-center text-muted py-4">
+        <div class="fs-4 mb-1"><i class="bi bi-clock-history"></i></div>
+        <div class="mb-1">还没有定时任务</div>
+        <div class="small mb-2">在上方选择频道、填写 Cron 表达式即可创建；到期后会自动投递 HF 外包任务。</div>
+        <button class="btn btn-sm btn-primary" onclick="focusSchedCreate()"><i class="bi bi-plus-circle"></i> 去创建定时任务</button>
+    </div></td></tr>`;
+}
+
+function clearSchedFilter() {
+    const sel = document.getElementById('filter-group');
+    if (sel) sel.value = '';
+    loadScheduledTasks();
+}
+
+function focusSchedCreate() {
+    const card = document.getElementById('sched-create-card');
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const btn = document.getElementById('sched-channel-btn');
+    if (btn) setTimeout(() => btn.focus(), 250);
+}
+
+async function loadScheduledTasks(opts = {}) {
+    const silent = !!opts.silent;
     if (scheduledTasksLoading) return;
     scheduledTasksLoading = true;
+    const refreshBtn = document.getElementById('btn-sched-refresh');
+    if (!silent) {
+        setTableLoading('sched-table-wrap', true, 'scheduled-tasks-tbody', 12, _schedLoaded);
+        if (refreshBtn) refreshBtn.disabled = true;
+    }
     try {
         const groupFilter = document.getElementById('filter-group')?.value || '';
         const params = new URLSearchParams();
         if (groupFilter) params.set('group_name', groupFilter);
         const data = await api(`/api/scheduled-tasks?${params}`);
+        const tasks = data.tasks || [];
+        _schedTasksData = tasks;
+        _schedLoaded = true;
+
+        // 保留仍然存在的勾选（轮询/刷新不再清空用户已选任务），剔除已删除的任务 ID
+        const validIds = new Set(tasks.map(t => t.schedule_id));
+        [...selectedSchedTasks].forEach(id => { if (!validIds.has(id)) selectedSchedTasks.delete(id); });
+
         const tbody = document.getElementById('scheduled-tasks-tbody');
-        selectedSchedTasks.clear();
+        if (tasks.length === 0) {
+            tbody.innerHTML = renderSchedEmptyState(groupFilter);
+        } else {
+            tbody.innerHTML = tasks.map(t => {
+                const enabled = t.is_enabled;
+                const statusBadge = enabled
+                    ? '<span class="badge bg-success">启用</span>'
+                    : '<span class="badge bg-secondary">禁用</span>';
+                let lastResult;
+                if (t.last_run_status === 'success' || t.last_run_status === 'failed') {
+                    const cls = t.last_run_status === 'success' ? 'bg-success' : 'bg-danger';
+                    const label = t.last_run_status === 'success' ? '成功' : '失败';
+                    const rawMsg = t.last_run_message || '';
+                    const shortMsg = rawMsg.length > 36 ? rawMsg.slice(0, 36) + '…' : rawMsg;
+                    const hfUrl = `/hf-jobs?channel=${encodeURIComponent(t.channel_name || '')}`;
+                    lastResult = `<a href="${hfUrl}" class="text-decoration-none" title="${escapeHtml(rawMsg || '查看该频道的 HF 外包任务')}（点击查看 HF 外包任务）">
+                        <span class="badge ${cls}">${label}</span>${shortMsg ? ` <small class="text-muted">${escapeHtml(shortMsg)}</small>` : ''} <i class="bi bi-box-arrow-up-right small text-muted"></i>
+                    </a>`;
+                } else {
+                    lastResult = '<span class="text-muted">-</span>';
+                }
+                return `
+                <tr>
+                    <td><input type="checkbox" class="sched-task-checkbox" value="${t.schedule_id}" onchange="onSchedCheckChange(this)"></td>
+                    <td><code>#${t.schedule_id}</code></td>
+                    <td>${escapeHtml(t.name || '-')}</td>
+                    <td>${t.group_name ? `<span class="badge bg-primary">${escapeHtml(t.group_name)}</span>` : '<span class="text-muted small">-</span>'}</td>
+                    <td>${escapeHtml(t.channel_display_name || t.channel_name)}</td>
+                    <td><code><small>${escapeHtml(t.cron_expr)}</small></code></td>
+                    <td>${statusBadge}</td>
+                    <td>${t.config_overrides ? (() => { const keys = Object.keys(t.config_overrides); return `<span class="badge bg-info" title="${escapeHtml(JSON.stringify(t.config_overrides))}"><i class="bi bi-sliders"></i> ${keys.length}项覆盖</span><br><small class="text-muted">${escapeHtml(keys.slice(0,3).join(', '))}${keys.length > 3 ? '...' : ''}</small>`; })() : '<span class="text-muted small">默认</span>'}</td>
+                    <td><small>${fmtTime(t.next_run_at)}</small>${t.next_run_at ? `<br><span class="badge bg-light text-dark border small" data-countdown="${t.next_run_at}">${calcCountdown(t.next_run_at)}</span>` : ''}</td>
+                    <td><small>${fmtTime(t.last_run_at)}</small></td>
+                    <td>${lastResult}</td>
+                    <td>
+                        <button class="btn btn-sm btn-outline-secondary" onclick="openEditModal(${t.schedule_id})" title="编辑">
+                            <i class="bi bi-pencil"></i>
+                        </button>
+                        <button class="btn btn-sm btn-outline-${enabled ? 'warning' : 'success'} ms-1" onclick="toggleScheduledTask(${t.schedule_id})" title="${enabled ? '禁用' : '启用'}">
+                            <i class="bi bi-${enabled ? 'pause-fill' : 'play-fill'}"></i>
+                        </button>
+                        <button class="btn btn-sm btn-outline-primary ms-1" onclick="runScheduledTaskNow(${t.schedule_id})" title="立即执行">
+                            <i class="bi bi-lightning"></i>
+                        </button>
+                        <button class="btn btn-sm btn-outline-danger ms-1" onclick="deleteScheduledTask(${t.schedule_id})" title="删除">
+                            <i class="bi bi-trash"></i>
+                        </button>
+                    </td>
+                </tr>`;
+            }).join('');
+        }
+        // 按已选集合回填勾选状态与全选
+        document.querySelectorAll('.sched-task-checkbox').forEach(cb => {
+            cb.checked = selectedSchedTasks.has(parseInt(cb.value));
+        });
+        const allBox = document.getElementById('sched-select-all');
+        if (allBox) allBox.checked = tasks.length > 0 && selectedSchedTasks.size === tasks.length;
         updateSchedBatchBar();
-        tbody.innerHTML = (data.tasks || []).map(t => {
-            const enabled = t.is_enabled;
-            const statusBadge = enabled
-                ? '<span class="badge bg-success">启用</span>'
-                : '<span class="badge bg-secondary">禁用</span>';
-            const lastStatusBadge = t.last_run_status === 'success'
-                ? '<span class="badge bg-success">成功</span>'
-                : t.last_run_status === 'failed'
-                ? '<span class="badge bg-danger">失败</span>'
-                : '<span class="text-muted">-</span>';
-            return `
-            <tr>
-                <td><input type="checkbox" class="sched-task-checkbox" value="${t.schedule_id}" onchange="onSchedCheckChange(this)"></td>
-                <td><code>#${t.schedule_id}</code></td>
-                <td>${escapeHtml(t.name || '-')}</td>
-                <td>${t.group_name ? `<span class="badge bg-primary">${escapeHtml(t.group_name)}</span>` : '<span class="text-muted small">-</span>'}</td>
-                <td>${t.channel_display_name || t.channel_name}</td>
-                <td><code><small>${escapeHtml(t.cron_expr)}</small></code></td>
-                <td>${statusBadge}</td>
-                <td>${t.config_overrides ? (() => { const keys = Object.keys(t.config_overrides); return `<span class="badge bg-info" title="${escapeHtml(JSON.stringify(t.config_overrides))}"><i class="bi bi-sliders"></i> ${keys.length}项覆盖</span><br><small class="text-muted">${escapeHtml(keys.slice(0,3).join(', '))}${keys.length > 3 ? '...' : ''}</small>`; })() : '<span class="text-muted small">默认</span>'}</td>
-                <td><small>${fmtTime(t.next_run_at)}</small>${t.next_run_at ? `<br><span class="badge bg-light text-dark border small" data-countdown="${t.next_run_at}">${calcCountdown(t.next_run_at)}</span>` : ''}</td>
-                <td><small>${fmtTime(t.last_run_at)}</small></td>
-                <td>${lastStatusBadge}${t.last_run_message ? ` <small class="text-muted">${escapeHtml(t.last_run_message)}</small>` : ''}</td>
-                <td>
-                    <button class="btn btn-sm btn-outline-secondary" onclick="openEditModal(${t.schedule_id})" title="编辑">
-                        <i class="bi bi-pencil"></i>
-                    </button>
-                    <button class="btn btn-sm btn-outline-${enabled ? 'warning' : 'success'} ms-1" onclick="toggleScheduledTask(${t.schedule_id})" title="${enabled ? '禁用' : '启用'}">
-                        <i class="bi bi-${enabled ? 'pause-fill' : 'play-fill'}"></i>
-                    </button>
-                    <button class="btn btn-sm btn-outline-primary ms-1" onclick="runScheduledTaskNow(${t.schedule_id})" title="立即执行">
-                        <i class="bi bi-lightning"></i>
-                    </button>
-                    <button class="btn btn-sm btn-outline-danger ms-1" onclick="deleteScheduledTask(${t.schedule_id})" title="删除">
-                        <i class="bi bi-trash"></i>
-                    </button>
-                </td>
-            </tr>`;
-        }).join('') || '<tr><td colspan="12" class="text-center text-muted">暂无定时任务</td></tr>';
-        document.getElementById('sched-select-all').checked = false;
+        hideTabError('sched');
     } catch (e) {
-        showToast('加载定时任务失败: ' + e.message, 'danger');
+        // 保留旧表格数据，在列表上方展示错误条并支持重试；轮询失败不弹 toast 避免每 30 秒打扰
+        showTabError('sched', (silent ? '自动刷新失败（数据可能不是最新）' : '加载定时任务失败') + '：' + e.message, 'loadScheduledTasks()');
+        if (!silent) {
+            showToast('加载定时任务失败: ' + e.message, 'danger');
+            if (!_schedLoaded) setTableFailedPlaceholder('scheduled-tasks-tbody', 12);
+        }
     } finally {
         scheduledTasksLoading = false;
+        if (!silent) {
+            setTableLoading('sched-table-wrap', false);
+            if (refreshBtn) refreshBtn.disabled = false;
+        }
+        if (_pendingSchedReload) {
+            _pendingSchedReload = false;
+            if (activeTab === 'scheduled') loadScheduledTasks();
+        }
     }
 }
 
@@ -563,7 +910,8 @@ function updateSchedBatchBar() {
     const bar = document.getElementById('sched-batch-bar');
     const count = selectedSchedTasks.size;
     document.getElementById('sched-selected-count').textContent = count;
-    bar.style.display = (count > 0) ? '' : 'none';
+    // 注意：不能依赖 style.display，Bootstrap 的 .d-flex 带 !important 会覆盖内联样式
+    bar.classList.toggle('d-none', count === 0);
 }
 
 async function toggleScheduledTask(id) {
@@ -593,25 +941,58 @@ async function deleteScheduledTask(id) {
 }
 
 async function batchDeleteScheduled() {
-    if (selectedSchedTasks.size === 0) return;
-    if (!confirm(`确认删除选中的 ${selectedSchedTasks.size} 个定时任务？此操作不可撤销。`)) return;
+    const ids = [...selectedSchedTasks];
+    if (ids.length === 0) return;
+    const selected = _schedTasksData.filter(t => selectedSchedTasks.has(t.schedule_id));
+    const enabled = selected.filter(t => t.is_enabled).length;
+    const ok = await dangerConfirm({
+        title: `删除选中的 ${ids.length} 个定时任务`,
+        html: `将永久删除选中的 <b>${ids.length}</b> 个定时任务（启用 ${enabled} 个 / 已禁用 ${ids.length - enabled} 个），删除后不再自动投递。<br>
+               <span class="text-danger">此操作不可恢复。</span>`,
+        confirmText: `删除 ${ids.length} 个`,
+    });
+    if (!ok) return;
     try {
         const result = await api('/api/scheduled-tasks/batch-delete', {
             method: 'POST',
-            body: JSON.stringify({ schedule_ids: [...selectedSchedTasks] }),
+            body: JSON.stringify({ schedule_ids: ids }),
         });
         showToast(`已删除 ${result.deleted} 个定时任务`);
         selectedSchedTasks.clear();
         loadScheduledTasks();
+        loadGroups();
     } catch (e) { showToast('批量删除失败: ' + e.message, 'danger'); }
 }
 
 async function deleteAllScheduled() {
-    if (!confirm('⚠️ 确认删除所有定时任务？此操作不可撤销。')) return;
+    // 先获取全量任务（不受当前分组筛选影响）用于展示精确数量与范围
+    let tasks;
+    try {
+        const d = await api('/api/scheduled-tasks');
+        tasks = d.tasks || [];
+    } catch (e) { showToast('获取定时任务列表失败: ' + e.message, 'danger'); return; }
+    if (tasks.length === 0) { showToast('当前没有定时任务', 'info'); return; }
+
+    const enabled = tasks.filter(t => t.is_enabled).length;
+    const disabled = tasks.length - enabled;
+    const groupFilter = document.getElementById('filter-group')?.value || '';
+    const ok = await dangerConfirm({
+        title: '删除全部定时任务',
+        html: `将永久删除全部 <b>${tasks.length}</b> 个定时任务（启用 <b>${enabled}</b> 个 / 已禁用 <b>${disabled}</b> 个）。
+               ${groupFilter ? '<br>注意：当前列表正按分组筛选，但此操作会删除<b>所有分组</b>的定时任务。' : ''}
+               <br>删除后这些规则不再自动投递；已投递到 HF 队列的任务不受影响。
+               <br><span class="text-danger">此操作不可恢复。</span>`,
+        confirmText: '确认删除全部',
+        requireText: '删除',
+    });
+    if (!ok) return;
     try {
         const result = await api('/api/scheduled-tasks/all', { method: 'DELETE' });
-        showToast(`已删除 ${result.deleted} 个定时任务`);
+        showToast(`已删除 ${result.deleted == null ? 0 : result.deleted} 个定时任务`);
+        selectedSchedTasks.clear();
+        updateSchedBatchBar();
         loadScheduledTasks();
+        loadGroups();
     } catch (e) { showToast('删除失败: ' + e.message, 'danger'); }
 }
 
@@ -643,7 +1024,9 @@ async function openEditModal(scheduleId) {
         // 加载配置覆盖编辑器（预填频道配置 + 已有覆盖）
         await loadEditOverridesEditor(task.channel_name, task.config_overrides);
 
-        new bootstrap.Modal(document.getElementById('editSchedModal')).show();
+        _schedEditing = true; // 编辑期间暂停 30s 轮询，避免覆盖表单
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('editSchedModal')).show();
+        scheduleCronPreview('edit-cron', 'edit-cron-preview', true);
     } catch (e) { showToast('加载失败: ' + e.message, 'danger'); }
 }
 
@@ -776,6 +1159,7 @@ function collectEditConfigOverrides() {
 }
 
 async function saveEditScheduledTask() {
+    const btn = document.getElementById('btn-edit-save');
     const scheduleId = parseInt(document.getElementById('edit-schedule-id').value);
     const channel = document.getElementById('edit-channel').value;
     const name = document.getElementById('edit-name').value.trim();
@@ -784,10 +1168,17 @@ async function saveEditScheduledTask() {
     const category = document.getElementById('edit-category').value.trim();
 
     if (!cron) { showToast('请输入 Cron 表达式', 'warning'); return; }
+    if (isCronBlocked('edit-cron')) {
+        showToast('Cron 表达式无效，请按红字提示修正后再保存', 'warning');
+        document.getElementById('edit-cron').focus();
+        return;
+    }
+    if (btn && btn.disabled) return;
 
     const configOverrides = collectEditConfigOverrides();
 
     try {
+        if (btn) btn.disabled = true;
         await api(`/api/scheduled-tasks/${scheduleId}`, {
             method: 'PUT',
             body: JSON.stringify({
@@ -800,58 +1191,168 @@ async function saveEditScheduledTask() {
             }),
         });
         showToast('定时任务已保存');
-        bootstrap.Modal.getInstance(document.getElementById('editSchedModal')).hide();
+        const modal = bootstrap.Modal.getInstance(document.getElementById('editSchedModal'));
+        if (modal) modal.hide();
         loadScheduledTasks();
         loadGroups();
     } catch (e) { showToast('保存失败: ' + e.message, 'danger'); }
+    finally { if (btn) btn.disabled = false; }
 }
 
 // ═══════════════════════════════════════════
 // 任务列表
 // ═══════════════════════════════════════════
 
-async function loadTasks() {
-    const status = document.getElementById('filter-status').value;
-    const channel = document.getElementById('filter-channel').value;
-    selectedTasks.clear();
-    updateBatchBar();
+let tasksLoading = false;
+
+function renderTasksEmptyState(status, channel) {
+    if (status || channel) {
+        return `<tr><td colspan="8"><div class="text-center text-muted py-4">
+            <div class="fs-4 mb-1"><i class="bi bi-funnel"></i></div>
+            <div>没有符合当前筛选条件的任务</div>
+            <button class="btn btn-sm btn-outline-secondary mt-2" onclick="clearTaskFilters()"><i class="bi bi-x-circle"></i> 清除筛选</button>
+        </div></td></tr>`;
+    }
+    return `<tr><td colspan="8"><div class="text-center text-muted py-4">
+        <div class="fs-4 mb-1"><i class="bi bi-inbox"></i></div>
+        <div class="mb-1">还没有运行任务</div>
+        <div class="small mb-2">本机任务从「频道管理 → 频道详情」发起运行；定时规则到期后也会自动投递 HF 外包任务。</div>
+        <a href="/channels" class="btn btn-sm btn-primary"><i class="bi bi-youtube"></i> 前往频道管理</a>
+    </div></td></tr>`;
+}
+
+function clearTaskFilters() {
+    document.getElementById('filter-status').value = '';
+    document.getElementById('filter-channel').value = '';
+    currentPage = 1;
+    loadTasks();
+}
+
+function onTaskFilterChange() {
+    currentPage = 1; // 切换筛选回到第一页
+    loadTasks();
+}
+
+function updateTasksAutoHint() {
+    const el = document.getElementById('tasks-auto-hint');
+    if (!el) return;
+    el.innerHTML = _tasksHasActive
+        ? '<span class="spinner-border spinner-border-sm me-1" style="width:.7rem;height:.7rem;"></span>有运行中/排队中任务，每 10 秒自动刷新'
+        : '';
+}
+
+function scheduleTasksAutoRefresh() {
+    clearTimeout(_tasksTimer);
+    _tasksTimer = null;
+    if (!_tasksHasActive || activeTab !== 'tasks') return;
+    _tasksTimer = setTimeout(() => {
+        if (document.hidden || activeTab !== 'tasks' || tasksLoading) {
+            scheduleTasksAutoRefresh(); // 不可见/已切走/上一次请求未完成：保留定时器，下一轮再判断
+            return;
+        }
+        loadTasks({ silent: true });
+    }, TASKS_POLL_MS);
+}
+
+async function loadTasks(opts = {}) {
+    const silent = !!opts.silent;
+    if (tasksLoading) return;
+    tasksLoading = true;
+    const refreshBtn = document.getElementById('btn-tasks-refresh');
+    if (!silent) {
+        setTableLoading('tasks-table-wrap', true, 'tasks-tbody', 8, _tasksLoaded);
+        if (refreshBtn) refreshBtn.disabled = true;
+        selectedTasks.clear();
+        updateBatchBar();
+    }
+    let needReload = false;
     try {
+        const status = document.getElementById('filter-status').value;
+        const channel = document.getElementById('filter-channel').value;
         const params = new URLSearchParams({ page: currentPage, page_size: 20 });
         if (status) params.set('status', status);
         if (channel) params.set('channel_name', channel);
         const data = await api(`/api/tasks?${params}`);
-        totalPages = Math.ceil(data.total / 20);
+        const tasks = data.tasks || [];
+        const total = data.total || 0;
+        totalPages = Math.max(1, Math.ceil(total / 20));
+        if (tasks.length === 0 && total > 0 && currentPage > totalPages) {
+            // 数据减少后当前页越界：回到最后一页重新取数
+            currentPage = totalPages;
+            needReload = true;
+            return;
+        }
+        _tasksLoaded = true;
+        _tasksData = tasks;
+
+        // 自动刷新时保留仍然存在的勾选，剔除已不在当前页的任务
+        const validIds = new Set(tasks.map(t => t.task_id));
+        [...selectedTasks].forEach(id => { if (!validIds.has(id)) selectedTasks.delete(id); });
+
         const tbody = document.getElementById('tasks-tbody');
-        tbody.innerHTML = (data.tasks || []).map(t => {
-            const canDelete = !['queued', 'running'].includes(t.status);
-            const canForceDelete = t.status === 'stopping';
-            return `
-            <tr>
-                <td><input type="checkbox" class="task-checkbox" value="${t.task_id}" ${!canDelete ? 'disabled' : ''} onchange="onCheckChange(this)"></td>
-                <td><small><code>${t.task_id.substring(0,8)}...</code></small></td>
-                <td>${t.channel_display_name || t.channel_name}</td>
-                <td><small>${t.task_type}</small></td>
-                <td>${statusBadge(t.status)}</td>
-                <td>${fmtTime(t.started_at)}</td>
-                <td>${fmtTime(t.finished_at)}</td>
-                <td>
-                    <a href="/tasks/${t.task_id}" class="btn btn-sm btn-outline-primary">详情</a>
-                    ${t.status === 'running' || t.status === 'queued' ? `<button class="btn btn-sm btn-outline-danger" onclick="stopTask('${t.task_id}')">停止</button>` : ''}
-                    ${canForceDelete ? `<button class="btn btn-sm btn-outline-warning ms-1" onclick="forceDeleteTask('${t.task_id}')" title="强制删除（停止中状态）"><i class="bi bi-trash-fill"></i> 强制删除</button>` : ''}
-                    ${canDelete && !canForceDelete ? `<button class="btn btn-sm btn-outline-danger ms-1" onclick="deleteTask('${t.task_id}')" title="删除"><i class="bi bi-trash"></i></button>` : ''}
-                </td>
-            </tr>`;
-        }).join('') || '<tr><td colspan="8" class="text-center text-muted">暂无任务</td></tr>';
-        document.getElementById('select-all').checked = false;
-        document.getElementById('page-info').textContent = `第 ${currentPage}/${totalPages || 1} 页，共 ${data.total} 条`;
+        if (tasks.length === 0) {
+            tbody.innerHTML = renderTasksEmptyState(status, channel);
+        } else {
+            tbody.innerHTML = tasks.map(t => {
+                const canDelete = !['queued', 'running'].includes(t.status);
+                const canForceDelete = t.status === 'stopping';
+                return `
+                <tr>
+                    <td><input type="checkbox" class="task-checkbox" value="${t.task_id}" ${!canDelete ? 'disabled' : ''} onchange="onCheckChange(this)"></td>
+                    <td><small><code>${t.task_id.substring(0,8)}...</code></small></td>
+                    <td>${escapeHtml(t.channel_display_name || t.channel_name)}</td>
+                    <td><small>${escapeHtml(t.task_type)}</small></td>
+                    <td>${statusBadge(t.status)}</td>
+                    <td>${fmtTime(t.started_at)}</td>
+                    <td>${fmtTime(t.finished_at)}</td>
+                    <td>
+                        <a href="/tasks/${t.task_id}" class="btn btn-sm btn-outline-primary">详情</a>
+                        ${t.status === 'running' || t.status === 'queued' ? `<button class="btn btn-sm btn-outline-danger ms-1" onclick="stopTask('${t.task_id}')">停止</button>` : ''}
+                        ${canForceDelete ? `<button class="btn btn-sm btn-outline-warning ms-1" onclick="forceDeleteTask('${t.task_id}')" title="强制删除（停止中状态）"><i class="bi bi-trash-fill"></i> 强制删除</button>` : ''}
+                        ${canDelete && !canForceDelete ? `<button class="btn btn-sm btn-outline-danger ms-1" onclick="deleteTask('${t.task_id}')" title="删除"><i class="bi bi-trash"></i></button>` : ''}
+                    </td>
+                </tr>`;
+            }).join('');
+        }
+        // 回填仍有效的勾选状态与全选
+        document.querySelectorAll('.task-checkbox').forEach(cb => {
+            cb.checked = !cb.disabled && selectedTasks.has(cb.value);
+        });
+        const allBox = document.getElementById('select-all');
+        const selectable = [...document.querySelectorAll('.task-checkbox:not(:disabled)')];
+        if (allBox) allBox.checked = selectable.length > 0 && selectable.every(cb => cb.checked);
+        updateBatchBar();
+
+        document.getElementById('page-info').textContent = `第 ${currentPage}/${totalPages} 页，共 ${total} 条`;
         document.getElementById('prev-btn').disabled = currentPage <= 1;
         document.getElementById('next-btn').disabled = currentPage >= totalPages;
-    } catch (e) { showToast('加载失败: ' + e.message, 'danger'); }
+
+        // 存在 运行中/排队中/停止中 任务时自动刷新，全部进入终态后自动停止
+        _tasksHasActive = tasks.some(t => TASKS_ACTIVE_STATUSES.includes(t.status));
+        updateTasksAutoHint();
+        scheduleTasksAutoRefresh();
+        hideTabError('tasks');
+    } catch (e) {
+        showTabError('tasks', (silent ? '自动刷新失败（数据可能不是最新）' : '加载任务列表失败') + '：' + e.message, 'loadTasks()');
+        if (!silent) {
+            showToast('加载任务列表失败: ' + e.message, 'danger');
+            if (!_tasksLoaded) setTableFailedPlaceholder('tasks-tbody', 8);
+        }
+    } finally {
+        tasksLoading = false;
+        if (!silent) {
+            setTableLoading('tasks-table-wrap', false);
+            if (refreshBtn) refreshBtn.disabled = false;
+        }
+        if (silent && _tasksHasActive) scheduleTasksAutoRefresh(); // 静默刷新失败也要续期，避免自动刷新停摆
+        if (needReload) loadTasks(opts);
+    }
 }
 
 function changePage(delta) {
     currentPage += delta;
     if (currentPage < 1) currentPage = 1;
+    if (currentPage > totalPages) currentPage = totalPages;
     loadTasks();
 }
 
@@ -881,7 +1382,8 @@ function updateBatchBar() {
     const bar = document.getElementById('batch-bar');
     const count = selectedTasks.size;
     document.getElementById('selected-count').textContent = count;
-    bar.style.display = (count > 0) ? '' : 'none';
+    // 注意：不能依赖 style.display，Bootstrap 的 .d-flex 带 !important 会覆盖内联样式
+    bar.classList.toggle('d-none', count === 0);
 }
 
 async function stopTask(taskId) {
@@ -912,12 +1414,22 @@ async function forceDeleteTask(taskId) {
 }
 
 async function batchDelete() {
-    if (selectedTasks.size === 0) return;
-    if (!confirm(`确认删除选中的 ${selectedTasks.size} 个任务？此操作不可撤销。`)) return;
+    const ids = [...selectedTasks];
+    if (ids.length === 0) return;
+    const selected = _tasksData.filter(t => selectedTasks.has(t.task_id));
+    const stopping = selected.filter(t => t.status === 'stopping').length;
+    const ok = await dangerConfirm({
+        title: `删除选中的 ${ids.length} 个任务`,
+        html: `将永久删除选中的 <b>${ids.length}</b> 个任务及其关联日志。` +
+            (stopping > 0 ? `<br>其中 <b>${stopping}</b> 个处于「停止中」状态，pipeline 线程可能仍在运行，强制删除后其状态上报将失效。` : '') +
+            `<br><span class="text-danger">此操作不可恢复。</span>`,
+        confirmText: `删除 ${ids.length} 个`,
+    });
+    if (!ok) return;
     try {
         const result = await api('/api/tasks/batch-delete?force=true', {
             method: 'POST',
-            body: JSON.stringify({ task_ids: [...selectedTasks] }),
+            body: JSON.stringify({ task_ids: ids }),
         });
         showToast(`已删除 ${result.deleted} 个任务${result.skipped > 0 ? `，跳过 ${result.skipped} 个运行中任务` : ''}`);
         selectedTasks.clear();
@@ -926,10 +1438,33 @@ async function batchDelete() {
 }
 
 async function deleteAllTasks() {
-    if (!confirm('⚠️ 确认删除所有已完成的任务？运行中/排队中的任务不会被删除。此操作不可撤销。')) return;
+    // 先取各状态数量，在确认框中明确"会删多少、删的是哪些状态、哪些不会被删"
+    let stats;
+    try { stats = await api('/api/tasks/stats'); }
+    catch (e) { showToast('获取任务统计失败: ' + e.message, 'danger'); return; }
+    const by = stats.by_status || {};
+    const parts = [];
+    ['success', 'failed', 'cancelled', 'stopping'].forEach(k => { if (by[k]) parts.push(`${TASK_STATUS_LABEL[k] || k} ${by[k]}`); });
+    if (stats.deletable === 0) {
+        showToast(stats.active > 0
+            ? `没有可删除的已完成任务（${stats.active} 个运行中/排队中任务不受影响）`
+            : '当前没有任何任务记录', 'info');
+        return;
+    }
+    const ok = await dangerConfirm({
+        title: '清空已完成任务',
+        html: `将永久删除 <b>${stats.deletable}</b> 个非运行中任务${parts.length ? `（${escapeHtml(parts.join(' / '))}）` : ''}及其关联日志。` +
+            (stats.active > 0 ? `<br>运行中/排队中的 <b>${stats.active}</b> 个任务<b>不会</b>被删除。` : '') +
+            `<br><span class="text-danger">此操作不可恢复，且不受当前筛选条件限制（影响全部非运行中任务）。</span>`,
+        confirmText: '确认清空',
+        requireText: '删除',
+    });
+    if (!ok) return;
     try {
         const result = await api('/api/tasks/all', { method: 'DELETE' });
-        showToast(result.message);
+        showToast(result.message || `已删除 ${result.deleted == null ? 0 : result.deleted} 个任务`);
+        selectedTasks.clear();
+        currentPage = 1;
         loadTasks();
     } catch (e) { showToast('删除失败: ' + e.message, 'danger'); }
 }
@@ -941,14 +1476,23 @@ async function deleteAllTasks() {
 let _vpsTimeOffset = 0; // VPS 时间与本地时间的偏移（ms）
 
 async function syncVpsTime() {
+    const badge = document.getElementById('vps-time-display');
     try {
         const data = await api('/api/scheduled-tasks/server-time');
         const vpsTime = new Date(data.local);
         _vpsTimeOffset = vpsTime.getTime() - Date.now();
+        if (badge) {
+            badge.classList.remove('border-warning');
+            badge.title = 'VPS 服务器当前时间' + (data.timezone ? `（${data.timezone}）` : '');
+        }
         updateVpsTimeDisplay();
     } catch (e) {
-        // 回退：使用浏览器本地时间
+        // 回退：使用浏览器本地时间，并在角标上明确提示是本地时间而非静默降级
         _vpsTimeOffset = 0;
+        if (badge) {
+            badge.classList.add('border-warning');
+            badge.title = `与服务器时间同步失败（${e.message}），当前显示的是本机时间`;
+        }
         updateVpsTimeDisplay();
     }
 }
@@ -998,22 +1542,30 @@ async function loadChannels() {
     try {
         const data = await api('/api/channels');
         allChannels = data.channels || [];
-        // 任务列表筛选
+        // 任务列表筛选（重建选项时保留已选频道）
         const sel = document.getElementById('filter-channel');
-        sel.innerHTML = '<option value="">全部频道</option>' + allChannels.map(ch =>
-            `<option value="${ch.channel_name}">${ch.display_name || ch.channel_name}</option>`
-        ).join('');
-        // 定时任务表单 — 多选复选框
+        const prevFilter = sel ? sel.value : '';
+        if (sel) {
+            sel.innerHTML = '<option value="">全部频道</option>' + allChannels.map(ch =>
+                `<option value="${escapeHtml(ch.channel_name)}">${escapeHtml(ch.display_name || ch.channel_name)}</option>`
+            ).join('');
+            if (prevFilter && allChannels.some(ch => ch.channel_name === prevFilter)) sel.value = prevFilter;
+        }
+        // 定时任务表单 — 多选复选框（重建时保留已勾选频道）
         const list = document.getElementById('sched-channel-list');
         if (list) {
+            const checked = new Set(getSelectedChannels().map(ch => ch.channel_name));
             list.innerHTML = allChannels.map(ch =>
                 `<div class="form-check mb-1">
-                    <input type="checkbox" class="form-check-input sched-channel-checkbox" id="ch-${ch.channel_name}" value="${ch.channel_name}" onchange="updateChannelLabel()">
-                    <label class="form-check-label small" for="ch-${ch.channel_name}">${ch.display_name || ch.channel_name}</label>
+                    <input type="checkbox" class="form-check-input sched-channel-checkbox" id="ch-${escapeHtml(ch.channel_name)}" value="${escapeHtml(ch.channel_name)}" ${checked.has(ch.channel_name) ? 'checked' : ''} onchange="updateChannelLabel()">
+                    <label class="form-check-label small" for="ch-${escapeHtml(ch.channel_name)}">${escapeHtml(ch.display_name || ch.channel_name)}</label>
                 </div>`
             ).join('');
         }
-    } catch (e) {}
+        setInitError('channels', null);
+    } catch (e) {
+        setInitError('channels', e.message);
+    }
 }
 
 async function loadCategories() {
@@ -1025,7 +1577,10 @@ async function loadCategories() {
                 `<option value="${escapeHtml(c.category)}">${c.count} 本</option>`
             ).join('');
         }
-    } catch (e) {}
+        setInitError('categories', null);
+    } catch (e) {
+        setInitError('categories', e.message);
+    }
 }
 
 async function loadGroups() {
@@ -1039,6 +1594,14 @@ async function loadGroups() {
             filterSel.innerHTML = '<option value="">全部分组</option>' + groups.map(g =>
                 `<option value="${escapeHtml(g.group_name)}" ${current === g.group_name ? 'selected' : ''}>${escapeHtml(g.group_name)} (${g.task_count})</option>`
             ).join('');
+            // 之前选中的分组已不存在（任务被删/改名）：回到"全部分组"，避免下拉显示与列表内容不一致
+            if (current && !groups.some(g => g.group_name === current)) {
+                filterSel.value = '';
+                if (activeTab === 'scheduled' && _schedLoaded) {
+                    if (scheduledTasksLoading) _pendingSchedReload = true;
+                    else loadScheduledTasks();
+                }
+            }
         }
         // 创建表单 datalist
         const datalist = document.getElementById('group-list');
@@ -1047,7 +1610,55 @@ async function loadGroups() {
                 `<option value="${escapeHtml(g.group_name)}">${g.task_count} 个任务</option>`
             ).join('');
         }
-    } catch (e) {}
+        setInitError('groups', null);
+    } catch (e) {
+        setInitError('groups', e.message);
+    }
+}
+
+// ── Tab 切换 ──
+function onTabShown(tab) {
+    activeTab = tab;
+    if (tab === 'tasks') {
+        if (_tasksHasActive) loadTasks({ silent: true }); // 切回任务页立即刷新一次
+        scheduleTasksAutoRefresh();
+    } else {
+        clearTimeout(_tasksTimer); // 离开任务页停止自动刷新定时器
+        _tasksTimer = null;
+    }
+}
+
+// ── 首次加载与轮询 ──
+let _schedPollTimer = null;
+function pollScheduledTasks() {
+    if (document.hidden || scheduledTasksLoading) return;
+    if (activeTab !== 'scheduled') return;  // 只在定时任务 Tab 可见时轮询，避免任务页/切走时白白轮询
+    if (_schedEditing) return;              // 编辑弹窗打开期间暂停，避免刷新与表单冲突
+    loadScheduledTasks({ silent: true });
+}
+
+function bindPageEvents() {
+    // 定时任务轮询 30s（首次加载由下方立即调用）
+    _schedPollTimer = setInterval(pollScheduledTasks, 30000);
+    // 页面回到前台：按当前 Tab 立即刷新一次
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        if (activeTab === 'scheduled') pollScheduledTasks();
+        else if (_tasksHasActive) loadTasks({ silent: true });
+    });
+    // 编辑弹窗关闭后恢复轮询
+    const editModalEl = document.getElementById('editSchedModal');
+    if (editModalEl) {
+        editModalEl.addEventListener('hidden.bs.modal', () => {
+            _schedEditing = false;
+            _overridesEditorLoaded = false;
+        });
+    }
+    // Bootstrap Tab 切换事件
+    const tabSched = document.querySelector('a[href="#tab-scheduled"]');
+    const tabTasks = document.querySelector('a[href="#tab-tasks"]');
+    if (tabSched) tabSched.addEventListener('shown.bs.tab', () => onTabShown('scheduled'));
+    if (tabTasks) tabTasks.addEventListener('shown.bs.tab', () => onTabShown('tasks'));
 }
 
 loadChannels();
@@ -1055,18 +1666,12 @@ loadCategories();
 loadGroups();
 syncVpsTime();
 loadScheduledTasks();
+bindPageEvents();
+// 创建表单默认 Cron 立即校验一次并显示接下来 3 次执行时间
+scheduleCronPreview('sched-cron', 'sched-cron-preview', true);
 // VPS 时间每秒刷新
 setInterval(updateVpsTimeDisplay, 1000);
 // 倒计时每秒刷新
 setInterval(refreshAllCountdowns, 1000);
-// 定时任务列表每 30s 刷新一次（页面不可见或上一次未完成时跳过）
-function pollScheduledTasks() {
-    if (document.hidden || scheduledTasksLoading) return;
-    loadScheduledTasks();
-}
-setInterval(pollScheduledTasks, 30000);
-document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) pollScheduledTasks();
-});
 </script>
 {% endblock %}

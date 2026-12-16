@@ -78,25 +78,62 @@
 <script src="/static/vendor/bootstrap/bootstrap.bundle.min.js?v=5.3.2"></script>
 <script>
 // 通用 API 工具
-async function api(url, options = {}) {
-    const res = await fetch(url, {
-        headers: { 'Content-Type': 'application/json', ...options.headers },
-        ...options,
-    });
-    if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || '请求失败');
+function _escHtml(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+// 统一格式化后端错误：FastAPI 422 的 detail 可能是数组，避免弹出 [object Object]
+function formatApiError(detail, fallback) {
+    if (detail == null || detail === '') return fallback || '请求失败';
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail)) {
+        const msgs = detail.map(d => {
+            if (typeof d === 'string') return d;
+            if (!d || typeof d !== 'object') return String(d);
+            const loc = Array.isArray(d.loc)
+                ? d.loc.filter(x => !['body', 'query', 'path'].includes(String(x))).join('.')
+                : '';
+            return (loc ? `参数 ${loc}: ` : '') + (d.msg || JSON.stringify(d));
+        });
+        return msgs.join('；') || fallback || '请求参数错误';
     }
+    if (typeof detail === 'object') return detail.message || JSON.stringify(detail);
+    return String(detail);
+}
+
+async function api(url, options = {}) {
+    let res;
+    try {
+        res = await fetch(url, {
+            headers: { 'Content-Type': 'application/json', ...options.headers },
+            ...options,
+        });
+    } catch (e) {
+        throw new Error('网络错误：无法连接服务器，请检查网络或服务状态');
+    }
+    if (res.status === 401) {
+        // 登录过期：页面请求由服务端重定向，API 请求在这里统一跳转登录页
+        if (url.startsWith('/api/')) {
+            location.href = '/login';
+        }
+        throw new Error('未登录或登录已过期，正在跳转登录页');
+    }
+    if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        throw new Error(formatApiError(err && err.detail, res.statusText || `HTTP ${res.status}`));
+    }
+    if (res.status === 204) return {};
     return res.json();
 }
 
 function showToast(message, type = 'success') {
     const toast = document.createElement('div');
+    const delay = (type === 'danger' || type === 'warning') ? 6000 : 3000;
     toast.className = `toast align-items-center text-bg-${type} border-0 position-fixed top-0 end-0 m-3`;
     toast.style.zIndex = '9999';
-    toast.innerHTML = `<div class="d-flex"><div class="toast-body">${message}</div><button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button></div>`;
+    toast.innerHTML = `<div class="d-flex"><div class="toast-body">${_escHtml(message)}</div><button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button></div>`;
     document.body.appendChild(toast);
-    new bootstrap.Toast(toast, { delay: 3000 }).show();
+    new bootstrap.Toast(toast, { delay }).show();
     toast.addEventListener('hidden.bs.toast', () => toast.remove());
 }
 
