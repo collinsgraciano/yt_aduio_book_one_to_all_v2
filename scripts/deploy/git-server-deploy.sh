@@ -217,14 +217,20 @@ for i in $(seq 1 15); do
     sleep 2
 done
 
-# VPS 中继健康检查
+# VPS 中继健康检查（中继启用了 X-Relay-Key 鉴权，需带密钥请求）
+RELAY_KEY="$(grep -E '^RELAY_API_KEY=' .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r"'"'" || true)"
 for i in $(seq 1 10); do
-    if curl -sf http://localhost:38080/api/status >/dev/null 2>&1; then
+    if [ -n "$RELAY_KEY" ]; then
+        RELAY_OK=$(curl -s -o /dev/null -w '%{http_code}' -H "X-Relay-Key: ${RELAY_KEY}" http://localhost:38080/api/status || true)
+    else
+        RELAY_OK=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:38080/api/status || true)
+    fi
+    if [ "$RELAY_OK" = "200" ]; then
         echo "  ✓ HF 中继调度器就绪"
         break
     fi
     if [ $i -eq 10 ]; then
-        echo "  [!] HF 中继调度器未就绪，查看日志:"
+        echo "  [!] HF 中继调度器未就绪（HTTP ${RELAY_OK}），查看日志:"
         echo "      $DC logs --tail 20 vps-relay"
     fi
     sleep 2
