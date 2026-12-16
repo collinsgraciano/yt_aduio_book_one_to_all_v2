@@ -116,3 +116,12 @@
 | `backend/migrations.py` + `migrations/001_baseline.sql` | 版本化迁移 |
 | `supabase_backup/ops.py` | B2 备份/校验/还原核心实现（Web 与 CLI 共用） |
 | `tests/` | pytest 单元测试 |
+
+
+## 整站冷恢复 + 中继配置纳入备份（2026-12-16 晚）
+
+- `supabase_backup/ops.py`：B2 备份新增 `relay_config.json`（`relay-data` 卷内 `/data/relay_config.json`，优先 `docker exec` 读取、回退卷目录），写入 `manifest.json` 的 `config_files`；还原时写回运行中的中继容器（`docker cp` + `docker restart`），容器不存在则写入/创建 `relay-data` 卷（首次启动自动加载）。
+- `supabase_backup/common.py`：新增可选配置 `VPS_RELAY_CONTAINER`（默认 `hf-vps-relay`）、`VPS_RELAY_CONFIG_PATH`（默认 `/data/relay_config.json`）。
+- 新增 `scripts/disaster_recovery/cold_restore.sh` + `README.md`：新 VPS 上从 B2 一键冷恢复（预检 → venv 依赖 → `supabase_backup/.env` → 取最新备份 `.env` → 启动 PostgreSQL → 恢复数据库+配置 → 写入新 `BASE_URL` → 部署 → 同步 `global_settings.VPS_HOST/VPS_PASS` → 健康验收）。
+- `scripts/deploy/git-server-deploy.sh`：源码变更检测纳入 `supabase_backup/` 与 `scripts/`。
+- 实测：新备份 `20261216_142558` 含 `relay_config.json`（796 B）；`/api/b2-backup/verify` 9 项检查全 OK；`_restore_relay_config` 实测 `docker cp`+重启中继后 `scheduler_running=true`、worker_urls=t1/t2/t3、`/api/status` 200；卷路径映射 `audiobook_relay-data/_data/relay_config.json` 校验一致。

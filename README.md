@@ -58,6 +58,7 @@ docker-compose -f docker-compose.yml -f docker-compose.dev.yml up
 - [部署指南.md](部署指南.md) — 完整部署教程（首次部署、日常更新、HF 外包、OAuth 配置、常见问题）
 - [hf_workers/README.md](hf_workers/README.md) — HF 外包架构详细说明（架构设计、API 参考、故障排查）
 - [数据库备份恢复迁移指南.md](数据库备份恢复迁移指南.md) — 备份、恢复、从旧项目迁移
+- [scripts/disaster_recovery/README.md](scripts/disaster_recovery/README.md) — 整站冷恢复（VPS 全毁后从 B2 一键重建）
 - [CHANGES.md](CHANGES.md) — v2 重构变更记录
 
 ## 目录结构
