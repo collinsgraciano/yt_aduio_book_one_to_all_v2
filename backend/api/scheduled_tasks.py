@@ -26,24 +26,53 @@ def get_server_time():
 
 
 class PreviewCronRequest(BaseModel):
-    cron_expr: str
+    cron_expr: str = ""
     count: int = 3
+    # 调度方式：cron（固定 Cron）/ daily_random（每天在 random_start~random_end 窗口内随机一个时间点）
+    schedule_mode: str = "cron"
+    random_start: str = ""
+    random_end: str = ""
 
 
 @router.post("/preview-cron")
 def preview_cron(body: PreviewCronRequest):
-    """校验 Cron 表达式并预览接下来 N 次执行时间（服务器本地时区）。
+    """校验调度规则并预览（服务器本地时区）。
 
-    供创建/编辑表单实时校验使用；校验逻辑与调度器共用 croniter，避免前后端判断不一致。
+    - cron 模式：校验 Cron 表达式并返回接下来 N 次执行时间（与调度器共用 croniter）；
+    - daily_random 模式：校验随机窗口，返回下一次随机窗口的最早/最晚可选时间（实际执行时间在创建/上次执行后随机确定）。
     """
+    try:
+        mode = scheduler_service.normalize_schedule_mode(body.schedule_mode)
+    except ValueError as e:
+        return {"valid": False, "error": str(e), "next_runs": []}
+
+    if mode == scheduler_service.SCHEDULE_MODE_DAILY_RANDOM:
+        try:
+            sm, em = scheduler_service.validate_random_window(body.random_start, body.random_end)
+            earliest, latest = scheduler_service.random_window_slots(body.random_start, body.random_end)
+        except ValueError as e:
+            return {"valid": False, "mode": mode, "error": str(e), "next_runs": []}
+        return {
+            "valid": True,
+            "mode": mode,
+            "random_start": scheduler_service._format_hhmm(sm),
+            "random_end": scheduler_service._format_hhmm(em),
+            "next_window": {
+                "earliest": {"iso": earliest.isoformat(), "text": earliest.strftime("%Y-%m-%d %H:%M")},
+                "latest": {"iso": latest.isoformat(), "text": latest.strftime("%Y-%m-%d %H:%M")},
+            },
+            "server_now": datetime.now(timezone.utc).astimezone().isoformat(),
+            "timezone": datetime.now().astimezone().tzname(),
+        }
+
     expr = (body.cron_expr or "").strip()
     if not expr:
-        return {"valid": False, "error": "请输入 Cron 表达式", "next_runs": []}
+        return {"valid": False, "mode": mode, "error": "请输入 Cron 表达式", "next_runs": []}
     try:
         if not scheduler_service._validate_cron(expr):
-            return {"valid": False, "error": f"无效的 Cron 表达式: {expr}", "next_runs": []}
+            return {"valid": False, "mode": mode, "error": f"无效的 Cron 表达式: {expr}", "next_runs": []}
     except Exception as e:
-        return {"valid": False, "error": f"Cron 校验异常: {e}", "next_runs": []}
+        return {"valid": False, "mode": mode, "error": f"Cron 校验异常: {e}", "next_runs": []}
 
     count = max(1, min(int(body.count or 3), 5))
     try:
@@ -55,36 +84,57 @@ def preview_cron(body: PreviewCronRequest):
             runs.append({"iso": dt.isoformat(), "text": dt.strftime("%Y-%m-%d %H:%M")})
         return {
             "valid": True,
+            "mode": mode,
             "next_runs": runs,
             "server_now": datetime.now(timezone.utc).astimezone().isoformat(),
             "timezone": datetime.now().astimezone().tzname(),
         }
     except Exception as e:
-        return {"valid": False, "error": f"Cron 解析失败: {e}", "next_runs": []}
+        return {"valid": False, "mode": mode, "error": f"Cron 解析失败: {e}", "next_runs": []}
 
 
 class CreateScheduledTaskRequest(BaseModel):
     channel_name: str
-    cron_expr: str
+    cron_expr: str = ""
     name: str = ""
     category: str = ""
     group_name: str = ""
     config_overrides: dict | None = None
     is_enabled: bool = True
+    schedule_mode: str = "cron"
+    random_start: str = ""
+    random_end: str = ""
 
 
 class BatchCreateScheduledTaskRequest(BaseModel):
     channel_names: list[str]
-    cron_expr: str
+    cron_expr: str = ""
     name: str = ""
     category: str = ""
     group_name: str = ""
     config_overrides: dict | None = None
     is_enabled: bool = True
+    schedule_mode: str = "cron"
+    random_start: str = ""
+    random_end: str = ""
 
 
 class BatchDeleteScheduledTaskRequest(BaseModel):
     schedule_ids: list[int]
+
+
+class BatchScheduledIdsRequest(BaseModel):
+    schedule_ids: list[int]
+
+
+class BatchToggleScheduledTaskRequest(BaseModel):
+    schedule_ids: list[int]
+    enabled: bool
+
+
+class BatchSetGroupRequest(BaseModel):
+    schedule_ids: list[int]
+    group_name: str = ""
 
 
 class UpdateScheduledTaskRequest(BaseModel):
@@ -94,6 +144,9 @@ class UpdateScheduledTaskRequest(BaseModel):
     category: str | None = None
     group_name: str | None = None
     config_overrides: dict | None = None
+    schedule_mode: str | None = None
+    random_start: str | None = None
+    random_end: str | None = None
 
 
 @router.get("")
@@ -122,6 +175,9 @@ def create_scheduled_task(body: CreateScheduledTaskRequest):
             group_name=body.group_name,
             config_overrides=body.config_overrides,
             is_enabled=body.is_enabled,
+            schedule_mode=body.schedule_mode,
+            random_start=body.random_start,
+            random_end=body.random_end,
         )
         return {"ok": True, "task": task}
     except ValueError as e:
@@ -141,6 +197,9 @@ def batch_create_scheduled_tasks(body: BatchCreateScheduledTaskRequest):
         group_name=body.group_name,
         config_overrides=body.config_overrides,
         is_enabled=body.is_enabled,
+        schedule_mode=body.schedule_mode,
+        random_start=body.random_start,
+        random_end=body.random_end,
     )
     succeeded = sum(1 for r in results if r["ok"])
     return {"ok": True, "results": results, "succeeded": succeeded, "failed": len(results) - succeeded}
@@ -158,6 +217,9 @@ def update_scheduled_task(schedule_id: int, body: UpdateScheduledTaskRequest):
             category=body.category,
             group_name=body.group_name,
             config_overrides=body.config_overrides,
+            schedule_mode=body.schedule_mode,
+            random_start=body.random_start,
+            random_end=body.random_end,
         )
         return {"ok": True, "task": task}
     except ValueError as e:
@@ -207,3 +269,46 @@ def run_scheduled_task_now(schedule_id: int):
         return {"ok": True, "result": result}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+# ═══════════════════════════════════════════
+# 批量操作（M1）
+# ═══════════════════════════════════════════
+
+def _require_ids(schedule_ids: list[int]) -> list[int]:
+    if not schedule_ids:
+        raise HTTPException(status_code=400, detail="请先选择至少一个定时任务")
+    # 去重且保持顺序
+    return list(dict.fromkeys(schedule_ids))
+
+
+@router.post("/batch-toggle")
+def batch_toggle_scheduled_tasks(body: BatchToggleScheduledTaskRequest):
+    """批量启用/禁用定时任务；状态已一致的任务计入 skipped（不重算下次时间）。"""
+    ids = _require_ids(body.schedule_ids)
+    result = scheduler_service.batch_set_scheduled_tasks_enabled(ids, body.enabled)
+    return {"ok": True, **result}
+
+
+@router.post("/batch-set-group")
+def batch_set_scheduled_tasks_group(body: BatchSetGroupRequest):
+    """批量修改定时任务分组（留空 = 清除分组）。"""
+    ids = _require_ids(body.schedule_ids)
+    result = scheduler_service.batch_set_scheduled_tasks_group(ids, body.group_name)
+    return {"ok": True, **result}
+
+
+@router.post("/batch-run-now")
+def batch_run_scheduled_tasks_now(body: BatchScheduledIdsRequest):
+    """批量立即执行定时任务（单次最多 20 个）。"""
+    ids = _require_ids(body.schedule_ids)
+    result = scheduler_service.batch_run_scheduled_tasks_now(ids)
+    return {"ok": True, **result}
+
+
+@router.post("/batch-clone")
+def batch_clone_scheduled_tasks(body: BatchScheduledIdsRequest):
+    """批量克隆定时任务（副本默认禁用，单次最多 20 个）。"""
+    ids = _require_ids(body.schedule_ids)
+    result = scheduler_service.clone_scheduled_tasks(ids)
+    return {"ok": True, **result}

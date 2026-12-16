@@ -31,7 +31,7 @@
         <div class="card p-3 mb-3" id="sched-create-card">
             <h5 class="mb-3"><i class="bi bi-plus-circle"></i> 新建定时任务</h5>
             <div class="row g-3 align-items-end">
-                <div class="col-md-4">
+                <div class="col-md-3">
                     <label class="form-label small text-muted">频道（可多选）</label>
                     <div class="dropdown">
                         <button class="form-select form-select-sm text-start d-flex justify-content-between align-items-center" type="button" data-bs-toggle="dropdown" id="sched-channel-btn">
@@ -52,27 +52,10 @@
                     <label class="form-label small text-muted">名称（可选）</label>
                     <input type="text" class="form-control form-control-sm" id="sched-name" placeholder="如：每日定时投递">
                 </div>
-                <div class="col-md-1">
+                <div class="col-md-2">
                     <label class="form-label small text-muted">分组</label>
                     <input type="text" class="form-control form-control-sm" id="sched-group" list="group-list" placeholder="如：A组">
                     <datalist id="group-list"></datalist>
-                </div>
-                <div class="col-md-2">
-                    <label class="form-label small text-muted">Cron 表达式</label>
-                    <div class="input-group input-group-sm">
-                        <input type="text" class="form-control" id="sched-cron" value="0 3 * * *" placeholder="分 时 日 月 周" oninput="scheduleCronPreview('sched-cron','sched-cron-preview')">
-                        <button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown">预设</button>
-                        <ul class="dropdown-menu dropdown-menu-end">
-                            <li><a class="dropdown-item" onclick="setCron('0 3 * * *')">每天 3:00</a></li>
-                            <li><a class="dropdown-item" onclick="setCron('0 6 * * *')">每天 6:00</a></li>
-                            <li><a class="dropdown-item" onclick="setCron('0 0 * * *')">每天 0:00</a></li>
-                            <li><a class="dropdown-item" onclick="setCron('0 */6 * * *')">每 6 小时</a></li>
-                            <li><a class="dropdown-item" onclick="setCron('0 */12 * * *')">每 12 小时</a></li>
-                            <li><a class="dropdown-item" onclick="setCron('0 3 * * 1-5')">工作日 3:00</a></li>
-                            <li><hr class="dropdown-divider"></li>
-                            <li><a class="dropdown-item text-muted" onclick="setCron('*/30 * * * *')">每 30 分钟（测试用）</a></li>
-                        </ul>
-                    </div>
                 </div>
                 <div class="col-md-2">
                     <label class="form-label small text-muted">分类（可选）</label>
@@ -83,7 +66,46 @@
                     <button class="btn btn-primary btn-sm" id="btn-sched-create" onclick="createScheduledTask()"><i class="bi bi-check-lg"></i> 创建</button>
                 </div>
             </div>
-            <!-- Cron 实时校验与执行时间预览（服务器本地时区） -->
+            <div class="row g-3 align-items-end mt-1">
+                <div class="col-md-2">
+                    <label class="form-label small text-muted">执行方式</label>
+                    <select class="form-select form-select-sm" id="sched-mode" onchange="onScheduleModeChange('sched')">
+                        <option value="cron">固定 Cron 表达式</option>
+                        <option value="daily_random">每天随机时间点</option>
+                    </select>
+                </div>
+                <div class="col-md-6">
+                    <div id="sched-cron-group">
+                        <label class="form-label small text-muted">Cron 表达式</label>
+                        <div class="input-group input-group-sm">
+                            <input type="text" class="form-control" id="sched-cron" value="0 3 * * *" placeholder="分 时 日 月 周" oninput="scheduleRulePreview('sched')">
+                            <button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown">预设</button>
+                            <ul class="dropdown-menu dropdown-menu-end">
+                                <li><a class="dropdown-item" onclick="setCron('0 3 * * *')">每天 3:00</a></li>
+                                <li><a class="dropdown-item" onclick="setCron('0 6 * * *')">每天 6:00</a></li>
+                                <li><a class="dropdown-item" onclick="setCron('0 0 * * *')">每天 0:00</a></li>
+                                <li><a class="dropdown-item" onclick="setCron('0 */6 * * *')">每 6 小时</a></li>
+                                <li><a class="dropdown-item" onclick="setCron('0 */12 * * *')">每 12 小时</a></li>
+                                <li><a class="dropdown-item" onclick="setCron('0 3 * * 1-5')">工作日 3:00</a></li>
+                                <li><hr class="dropdown-divider"></li>
+                                <li><a class="dropdown-item text-muted" onclick="setCron('*/30 * * * *')">每 30 分钟（测试用）</a></li>
+                            </ul>
+                        </div>
+                    </div>
+                    <div id="sched-random-group" class="d-none">
+                        <label class="form-label small text-muted">随机时间段（每天在此时段内随机一个时间点）</label>
+                        <div class="d-flex align-items-center gap-2 flex-wrap">
+                            <input type="time" class="form-control form-control-sm" id="sched-random-start" value="03:00" step="60" style="max-width:130px;" oninput="scheduleRulePreview('sched')" onchange="scheduleRulePreview('sched')">
+                            <span class="text-muted small">至</span>
+                            <input type="time" class="form-control form-control-sm" id="sched-random-end" value="04:00" step="60" style="max-width:130px;" oninput="scheduleRulePreview('sched')" onchange="scheduleRulePreview('sched')">
+                        </div>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="form-text small" id="sched-mode-note"></div>
+                </div>
+            </div>
+            <!-- 调度规则实时校验与时间预览（服务器本地时区） -->
             <div class="form-text small mt-1" id="sched-cron-preview" aria-live="polite"></div>
             <!-- 批量创建结果明细（每个频道的成败与原因） -->
             <div id="sched-create-result" class="mt-2"></div>
@@ -102,8 +124,9 @@
                 </div>
             </div>
             <div class="form-text small mt-2">
-                Cron 格式：<code>分 时 日 月 周</code>（如 <code>0 3 * * *</code> = 每天 3:00，时区为服务器本地时区）。
-                可多选频道，为每个频道创建相同的定时任务。定时任务到期时自动投递 HF 外包任务，VPS 中继调度器会自动派发给 Worker。
+                <strong>固定 Cron</strong>：格式 <code>分 时 日 月 周</code>（如 <code>0 3 * * *</code> = 每天 3:00，时区为服务器本地时区）。
+                <strong>每天随机时间点</strong>：在指定时间段内随机选一个时间执行（分钟粒度），每个任务独立随机、每次执行后重新随机下一天的时间，适合把同一批频道的投递打散，避免集中扎堆。
+                可多选频道，为每个频道创建相同的定时任务；到期时自动投递 HF 外包任务，VPS 中继调度器会自动派发给 Worker。
             </div>
         </div>
 
@@ -127,11 +150,18 @@
             </div>
             <!-- 列表加载/刷新失败提示（保留旧数据，可重试） -->
             <div class="alert alert-danger d-none py-2 px-3 small mb-2" id="sched-error" role="alert"></div>
+            <!-- 批量操作结果明细（立即执行成败、克隆/改分组结果等） -->
+            <div id="sched-batch-result"></div>
             <!-- 批量操作栏（仅选中任务后出现） -->
             <div class="d-flex justify-content-between align-items-center mb-2 d-none" id="sched-batch-bar">
-                <div>
-                    <span class="text-muted small me-3">已选择 <strong id="sched-selected-count">0</strong> 个任务</span>
-                    <button class="btn btn-sm btn-danger me-1" onclick="batchDeleteScheduled()"><i class="bi bi-trash"></i> 删除选中</button>
+                <div class="d-flex align-items-center flex-wrap gap-1">
+                    <span class="text-muted small me-2">已选择 <strong id="sched-selected-count">0</strong> 个任务</span>
+                    <button class="btn btn-sm btn-outline-success" id="btn-sched-batch-enable" onclick="batchToggleScheduled(true)" title="启用选中任务（已启用的跳过，不重算下次时间）"><i class="bi bi-play-fill"></i> 启用</button>
+                    <button class="btn btn-sm btn-outline-warning" id="btn-sched-batch-disable" onclick="batchToggleScheduled(false)" title="禁用选中任务（已禁用的跳过）"><i class="bi bi-pause-fill"></i> 禁用</button>
+                    <button class="btn btn-sm btn-outline-primary" id="btn-sched-batch-run" onclick="batchRunScheduledNow()" title="立即投递一次（不影响各任务下次调度时间）"><i class="bi bi-lightning"></i> 立即执行</button>
+                    <button class="btn btn-sm btn-outline-secondary" id="btn-sched-batch-clone" onclick="batchCloneScheduled()" title="复制选中任务（副本默认禁用）"><i class="bi bi-copy"></i> 克隆</button>
+                    <button class="btn btn-sm btn-outline-secondary" id="btn-sched-batch-group" onclick="openBatchGroupModal()" title="批量修改分组"><i class="bi bi-tags"></i> 改分组</button>
+                    <button class="btn btn-sm btn-danger" onclick="batchDeleteScheduled()"><i class="bi bi-trash"></i> 删除选中</button>
                     <button class="btn btn-sm btn-outline-secondary" onclick="clearSchedSelection()">取消选择</button>
                 </div>
             </div>
@@ -139,7 +169,7 @@
                 <table class="table table-hover align-middle">
                     <thead><tr>
                         <th style="width:40px;"><input type="checkbox" id="sched-select-all" onchange="toggleSelectAllSched(this)" title="全选/取消全选"></th>
-                        <th>ID</th><th>名称</th><th>分组</th><th>频道</th><th>Cron</th><th>状态</th><th>配置</th><th>下次执行</th><th>上次执行</th><th>上次结果</th><th>操作</th>
+                        <th>ID</th><th>名称</th><th>分组</th><th>频道</th><th>调度规则</th><th>状态</th><th>配置</th><th>下次执行</th><th>上次执行</th><th>上次结果</th><th>操作</th>
                     </tr></thead>
                     <tbody id="scheduled-tasks-tbody"></tbody>
                 </table>
@@ -176,9 +206,10 @@
             <div class="alert alert-danger d-none py-2 px-3 small mb-2" id="tasks-error" role="alert"></div>
             <!-- 批量操作栏（仅选中任务后出现） -->
             <div class="d-flex justify-content-between align-items-center mb-2 d-none" id="batch-bar">
-                <div>
-                    <span class="text-muted small me-3">已选择 <strong id="selected-count">0</strong> 个任务</span>
-                    <button class="btn btn-sm btn-danger me-1" onclick="batchDelete()"><i class="bi bi-trash"></i> 删除选中</button>
+                <div class="d-flex align-items-center flex-wrap gap-1">
+                    <span class="text-muted small me-2">已选择 <strong id="selected-count">0</strong> 个任务</span>
+                    <button class="btn btn-sm btn-outline-warning d-none" id="btn-batch-stop" onclick="batchStopTasks()" title="停止选中的 运行中/排队中 任务"><i class="bi bi-stop-circle"></i> <span id="batch-stop-label">停止选中</span></button>
+                    <button class="btn btn-sm btn-danger" onclick="batchDelete()"><i class="bi bi-trash"></i> 删除选中</button>
                     <button class="btn btn-sm btn-outline-secondary" onclick="clearSelection()">取消选择</button>
                 </div>
             </div>
@@ -226,12 +257,30 @@
                         <input type="text" class="form-control form-control-sm" id="edit-group" list="group-list">
                     </div>
                     <div class="col-md-4">
-                        <label class="form-label small text-muted">Cron 表达式</label>
-                        <input type="text" class="form-control form-control-sm" id="edit-cron" oninput="scheduleCronPreview('edit-cron','edit-cron-preview')">
+                        <label class="form-label small text-muted">执行方式</label>
+                        <select class="form-select form-select-sm" id="edit-mode" onchange="onScheduleModeChange('edit')">
+                            <option value="cron">固定 Cron 表达式</option>
+                            <option value="daily_random">每天随机时间点</option>
+                        </select>
                     </div>
                     <div class="col-md-4">
                         <label class="form-label small text-muted">分类</label>
                         <input type="text" class="form-control form-control-sm" id="edit-category" list="category-list">
+                    </div>
+                    <div class="col-12">
+                        <div id="edit-cron-group">
+                            <label class="form-label small text-muted">Cron 表达式</label>
+                            <input type="text" class="form-control form-control-sm" id="edit-cron" oninput="scheduleRulePreview('edit')">
+                        </div>
+                        <div id="edit-random-group" class="d-none">
+                            <label class="form-label small text-muted">随机时间段（每天在此时段内随机一个时间点）</label>
+                            <div class="d-flex align-items-center gap-2 flex-wrap">
+                                <input type="time" class="form-control form-control-sm" id="edit-random-start" step="60" style="max-width:130px;" oninput="scheduleRulePreview('edit')" onchange="scheduleRulePreview('edit')">
+                                <span class="text-muted small">至</span>
+                                <input type="time" class="form-control form-control-sm" id="edit-random-end" step="60" style="max-width:130px;" oninput="scheduleRulePreview('edit')" onchange="scheduleRulePreview('edit')">
+                                <span class="small text-muted">保存时若调度规则有变化，会重新随机下一次执行时间</span>
+                            </div>
+                        </div>
                     </div>
                 </div>
                 <div class="form-text small" id="edit-cron-preview" aria-live="polite"></div>
@@ -251,6 +300,27 @@
             <div class="modal-footer">
                 <button class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
                 <button class="btn btn-primary" id="btn-edit-save" onclick="saveEditScheduledTask()"><i class="bi bi-save"></i> 保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 批量修改分组弹窗 -->
+<div class="modal fade" id="batchGroupModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered modal-sm">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-tags"></i> 批量修改分组</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="small text-muted mb-2">将选中的 <strong id="batch-group-count">0</strong> 个定时任务的分组改为：</div>
+                <input type="text" class="form-control form-control-sm" id="batch-group-input" list="group-list" placeholder="留空 = 清除分组" autocomplete="off">
+                <div class="form-text small mt-1">仅修改分组，不影响调度时间和配置；填写新名称会创建新分组。</div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-batch-group-save" onclick="saveBatchGroup()">确认修改</button>
             </div>
         </div>
     </div>
@@ -377,10 +447,13 @@ function dangerConfirm(opts) {
         const inputEl = document.getElementById('danger-confirm-input');
         const okBtn = document.getElementById('danger-confirm-ok');
         const typingEl = document.getElementById('danger-confirm-typing');
-        document.getElementById('danger-confirm-title').innerHTML =
-            `<i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(opts.title || '确认操作')}`;
+        const titleEl = document.getElementById('danger-confirm-title');
+        const primaryTone = opts.tone === 'primary';
+        titleEl.className = 'modal-title ' + (primaryTone ? 'text-primary' : 'text-danger');
+        titleEl.innerHTML = `<i class="bi bi-${primaryTone ? 'question-circle' : 'exclamation-triangle'}-fill"></i> ${escapeHtml(opts.title || '确认操作')}`;
         document.getElementById('danger-confirm-body').innerHTML = opts.html || '';
         okBtn.textContent = opts.confirmText || '确认删除';
+        okBtn.className = 'btn ' + (primaryTone ? 'btn-primary' : 'btn-danger');
         inputEl.value = '';
         inputEl.oninput = null;
         if (opts.requireText) {
@@ -416,63 +489,115 @@ function dangerConfirm(opts) {
 
 function setCron(expr) {
     document.getElementById('sched-cron').value = expr;
-    scheduleCronPreview('sched-cron', 'sched-cron-preview');
+    scheduleRulePreview('sched');
 }
 
-// ── Cron 实时校验 + 接下来 3 次执行时间预览（与调度器共用 croniter，前后端判断一致） ──
-const _cronCheck = {}; // inputId -> { seq, timer, valid }
+// ── 调度规则（固定 Cron / 每天随机时间点）实时校验与时间预览 ──
+const _ruleCheck = {}; // kind('sched'|'edit') -> { seq, timer, valid }
+const RULE_EL = {
+    sched: { mode: 'sched-mode', cron: 'sched-cron', cronGroup: 'sched-cron-group', randomGroup: 'sched-random-group', start: 'sched-random-start', end: 'sched-random-end', preview: 'sched-cron-preview', note: 'sched-mode-note' },
+    edit: { mode: 'edit-mode', cron: 'edit-cron', cronGroup: 'edit-cron-group', randomGroup: 'edit-random-group', start: 'edit-random-start', end: 'edit-random-end', preview: 'edit-cron-preview', note: null },
+};
 
-function setCronPreviewState(inputId, previewId, state, html) {
-    const input = document.getElementById(inputId);
-    const preview = document.getElementById(previewId);
-    if (input) input.classList.toggle('is-invalid', state === false);
+function scheduleModeOf(kind) {
+    const el = document.getElementById(RULE_EL[kind].mode);
+    return el && el.value === 'daily_random' ? 'daily_random' : 'cron';
+}
+
+function setRulePreviewState(kind, state, html) {
+    const ids = RULE_EL[kind];
+    const mode = scheduleModeOf(kind);
+    const activeInput = document.getElementById(mode === 'daily_random' ? ids.start : ids.cron);
+    if (activeInput) activeInput.classList.toggle('is-invalid', state === false);
+    const preview = document.getElementById(ids.preview);
     if (preview) {
         preview.className = 'form-text small ' + (state === true ? 'text-success' : state === false ? 'text-danger' : 'text-muted');
         preview.innerHTML = html;
     }
 }
 
-function scheduleCronPreview(inputId, previewId, immediate) {
-    const input = document.getElementById(inputId);
-    if (!input) return;
-    const st = _cronCheck[inputId] = _cronCheck[inputId] || { seq: 0, timer: null, valid: null };
+function applyRuleModeToggle(kind) {
+    const ids = RULE_EL[kind];
+    const mode = scheduleModeOf(kind);
+    const cg = document.getElementById(ids.cronGroup), rg = document.getElementById(ids.randomGroup);
+    if (cg) cg.classList.toggle('d-none', mode === 'daily_random');
+    if (rg) rg.classList.toggle('d-none', mode !== 'daily_random');
+    [ids.cron, ids.start, ids.end].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.remove('is-invalid');
+    });
+    if (ids.note) {
+        const note = document.getElementById(ids.note);
+        if (note) note.innerHTML = mode === 'daily_random'
+            ? '每次执行结束后，在「明天」的时间段内重新随机下一个时间点（每天至多执行一次）；批量创建时每个频道各自独立随机。'
+            : '按 Cron 表达式重复执行；时区为服务器时区。';
+    }
+}
+
+function onScheduleModeChange(kind) {
+    applyRuleModeToggle(kind);
+    scheduleRulePreview(kind, true);
+}
+
+function scheduleRulePreview(kind, immediate) {
+    const ids = RULE_EL[kind];
+    const st = _ruleCheck[kind] = _ruleCheck[kind] || { seq: 0, timer: null, valid: null };
     clearTimeout(st.timer);
-    const expr = input.value.trim();
     const seq = ++st.seq;
-    if (!expr) {
+    const mode = scheduleModeOf(kind);
+    const cron = document.getElementById(ids.cron);
+    const start = document.getElementById(ids.start);
+    const end = document.getElementById(ids.end);
+    const cronExpr = cron ? cron.value.trim() : '';
+    const rs = start ? start.value.trim() : '';
+    const re = end ? end.value.trim() : '';
+
+    if (mode === 'cron' && !cronExpr) {
         st.valid = false;
-        setCronPreviewState(inputId, previewId, false, '请输入 Cron 表达式（格式：分 时 日 月 周，如 0 3 * * *）');
+        setRulePreviewState(kind, false, '请输入 Cron 表达式（格式：分 时 日 月 周，如 0 3 * * *）');
         return;
     }
-    setCronPreviewState(inputId, previewId, null, '<span class="spinner-border spinner-border-sm me-1" style="width:.7rem;height:.7rem;"></span>正在校验 Cron 表达式…');
+    if (mode === 'daily_random' && (!rs || !re)) {
+        st.valid = false;
+        setRulePreviewState(kind, false, '请选择随机时间段的开始和结束时间（HH:MM）');
+        return;
+    }
+    setRulePreviewState(kind, null, '<span class="spinner-border spinner-border-sm me-1" style="width:.7rem;height:.7rem;"></span>正在校验调度规则…');
     st.timer = setTimeout(async () => {
         let res;
         try {
             res = await api('/api/scheduled-tasks/preview-cron', {
                 method: 'POST',
-                body: JSON.stringify({ cron_expr: expr, count: 3 }),
+                body: JSON.stringify({ schedule_mode: mode, cron_expr: cronExpr, random_start: rs, random_end: re, count: 3 }),
             });
         } catch (e) {
             if (st.seq !== seq) return;
             st.valid = null; // 预检接口异常时放行，提交仍由服务器兜底校验
-            setCronPreviewState(inputId, previewId, null, `Cron 预检暂不可用（${escapeHtml(e.message)}），提交时仍会由服务器校验`);
+            setRulePreviewState(kind, null, `调度规则预检暂不可用（${escapeHtml(e.message)}），提交时仍会由服务器校验`);
             return;
         }
         if (st.seq !== seq) return;
         if (res.valid) {
             st.valid = true;
-            const runs = (res.next_runs || []).map(r => escapeHtml(r.text || '')).join(' → ');
-            setCronPreviewState(inputId, previewId, true,
-                `<i class="bi bi-check-circle"></i> 接下来 ${(res.next_runs || []).length} 次执行（服务器时区${res.timezone ? ' ' + escapeHtml(res.timezone) : ''}）：${runs}`);
+            if (res.mode === 'daily_random') {
+                const w = res.next_window || {};
+                const e = w.earliest || {}, l = w.latest || {};
+                setRulePreviewState(kind, true,
+                    `<i class="bi bi-shuffle"></i> 每天在 <strong>${escapeHtml(res.random_start)}–${escapeHtml(res.random_end)}</strong> 内随机一个时间点执行（服务器时区${res.timezone ? ' ' + escapeHtml(res.timezone) : ''}）；下一个可选窗口：${escapeHtml(e.text || '')} ~ ${escapeHtml((l.text || '').slice(-5))}，实际时间在${kind === 'edit' ? '保存' : '创建'}时随机确定`);
+            } else {
+                const runs = (res.next_runs || []).map(r => escapeHtml(r.text || '')).join(' → ');
+                setRulePreviewState(kind, true,
+                    `<i class="bi bi-check-circle"></i> 接下来 ${(res.next_runs || []).length} 次执行（服务器时区${res.timezone ? ' ' + escapeHtml(res.timezone) : ''}）：${runs}`);
+            }
         } else {
             st.valid = false;
-            setCronPreviewState(inputId, previewId, false, `<i class="bi bi-x-circle"></i> ${escapeHtml(res.error || '无效的 Cron 表达式')}`);
+            setRulePreviewState(kind, false, `<i class="bi bi-x-circle"></i> ${escapeHtml(res.error || '调度规则无效')}`);
         }
     }, immediate ? 0 : 350);
 }
 
-function isCronBlocked(inputId) {
-    const st = _cronCheck[inputId];
+function isRuleBlocked(kind) {
+    const st = _ruleCheck[kind];
     return !!(st && st.valid === false);
 }
 
@@ -696,13 +821,23 @@ async function createScheduledTask() {
     const groupName = document.getElementById('sched-group').value.trim();
     const cron = document.getElementById('sched-cron').value.trim();
     const category = document.getElementById('sched-category').value.trim();
+    const mode = scheduleModeOf('sched');
+    const randomStart = document.getElementById('sched-random-start').value.trim();
+    const randomEnd = document.getElementById('sched-random-end').value.trim();
     if (channelNames.length === 0) { showToast('请至少选择一个频道', 'warning'); return; }
-    if (!cron) { showToast('请输入 Cron 表达式', 'warning'); return; }
-    if (isCronBlocked('sched-cron')) {
-        showToast('Cron 表达式无效，请按下方红字提示修正后再创建', 'warning');
-        document.getElementById('sched-cron').focus();
+    if (mode === 'cron' && !cron) { showToast('请输入 Cron 表达式', 'warning'); return; }
+    if (mode === 'daily_random' && (!randomStart || !randomEnd)) { showToast('请选择随机时间段的开始和结束时间', 'warning'); return; }
+    if (isRuleBlocked('sched')) {
+        showToast('调度规则无效，请按下方红字提示修正后再创建', 'warning');
+        document.getElementById(mode === 'daily_random' ? 'sched-random-start' : 'sched-cron').focus();
         return;
     }
+    const scheduleFields = {
+        schedule_mode: mode,
+        cron_expr: mode === 'cron' ? cron : '',
+        random_start: mode === 'daily_random' ? randomStart : '',
+        random_end: mode === 'daily_random' ? randomEnd : '',
+    };
     if (btn && btn.disabled) return;
 
     const configOverrides = collectConfigOverrides();
@@ -714,7 +849,7 @@ async function createScheduledTask() {
         if (channelNames.length === 1) {
             await api('/api/scheduled-tasks', {
                 method: 'POST',
-                body: JSON.stringify({ channel_name: channelNames[0], cron_expr: cron, name, category, group_name: groupName, config_overrides: configOverrides, is_enabled: true }),
+                body: JSON.stringify({ channel_name: channelNames[0], cron_expr: cron, name, category, group_name: groupName, config_overrides: configOverrides, is_enabled: true, ...scheduleFields }),
             });
             showToast('定时任务创建成功');
             resetSchedForm();
@@ -724,7 +859,7 @@ async function createScheduledTask() {
         } else {
             const res = await api('/api/scheduled-tasks/batch-create', {
                 method: 'POST',
-                body: JSON.stringify({ channel_names: channelNames, cron_expr: cron, name, category, group_name: groupName, config_overrides: configOverrides, is_enabled: true }),
+                body: JSON.stringify({ channel_names: channelNames, cron_expr: cron, name, category, group_name: groupName, config_overrides: configOverrides, is_enabled: true, ...scheduleFields }),
             });
             renderSchedCreateResult(res);
             if ((res.failed || 0) === 0) {
@@ -826,6 +961,10 @@ async function loadScheduledTasks(opts = {}) {
                 } else {
                     lastResult = '<span class="text-muted">-</span>';
                 }
+                const isRandom = (t.schedule_mode || 'cron') === 'daily_random';
+                const scheduleCell = isRandom
+                    ? `<span class="badge bg-info-subtle text-info-emphasis border" title="每天在 ${escapeHtml(t.random_start)}–${escapeHtml(t.random_end)} 内随机一个时间点执行（每次执行后重新随机下一天）"><i class="bi bi-shuffle"></i> 每天随机</span><br><small class="text-muted">${escapeHtml(t.random_start || '?')} – ${escapeHtml(t.random_end || '?')}</small>`
+                    : `<code><small>${escapeHtml(t.cron_expr)}</small></code>`;
                 return `
                 <tr>
                     <td><input type="checkbox" class="sched-task-checkbox" value="${t.schedule_id}" onchange="onSchedCheckChange(this)"></td>
@@ -833,7 +972,7 @@ async function loadScheduledTasks(opts = {}) {
                     <td>${escapeHtml(t.name || '-')}</td>
                     <td>${t.group_name ? `<span class="badge bg-primary">${escapeHtml(t.group_name)}</span>` : '<span class="text-muted small">-</span>'}</td>
                     <td>${escapeHtml(t.channel_display_name || t.channel_name)}</td>
-                    <td><code><small>${escapeHtml(t.cron_expr)}</small></code></td>
+                    <td>${scheduleCell}</td>
                     <td>${statusBadge}</td>
                     <td>${t.config_overrides ? (() => { const keys = Object.keys(t.config_overrides); return `<span class="badge bg-info" title="${escapeHtml(JSON.stringify(t.config_overrides))}"><i class="bi bi-sliders"></i> ${keys.length}项覆盖</span><br><small class="text-muted">${escapeHtml(keys.slice(0,3).join(', '))}${keys.length > 3 ? '...' : ''}</small>`; })() : '<span class="text-muted small">默认</span>'}</td>
                     <td><small>${fmtTime(t.next_run_at)}</small>${t.next_run_at ? `<br><span class="badge bg-light text-dark border small" data-countdown="${t.next_run_at}">${calcCountdown(t.next_run_at)}</span>` : ''}</td>
@@ -996,6 +1135,132 @@ async function deleteAllScheduled() {
     } catch (e) { showToast('删除失败: ' + e.message, 'danger'); }
 }
 
+// ── 批量操作（M1）：启停 / 立即执行 / 克隆 / 改分组 ──
+
+function setSchedBatchResult(html, type = 'info') {
+    const box = document.getElementById('sched-batch-result');
+    if (!box) return;
+    box.innerHTML = html ? `<div class="alert alert-${type} py-2 px-3 mb-2 small" role="alert">${html}</div>` : '';
+}
+
+function selectedSchedRows() {
+    return _schedTasksData.filter(t => selectedSchedTasks.has(t.schedule_id));
+}
+
+async function batchToggleScheduled(enabled) {
+    const ids = [...selectedSchedTasks];
+    if (ids.length === 0) return;
+    setSchedBatchResult('');
+    try {
+        const res = await api('/api/scheduled-tasks/batch-toggle', {
+            method: 'POST',
+            body: JSON.stringify({ schedule_ids: ids, enabled: !!enabled }),
+        });
+        const action = enabled ? '启用' : '禁用';
+        const skippedTxt = res.skipped > 0 ? `，跳过 ${res.skipped} 个（状态已一致或不存在）` : '';
+        showToast(`已${action} ${res.updated} 个定时任务${skippedTxt}`);
+        loadScheduledTasks();
+        loadGroups();
+    } catch (e) { showToast(`批量${enabled ? '启用' : '禁用'}失败: ` + e.message, 'danger'); }
+}
+
+async function batchRunScheduledNow() {
+    const rows = selectedSchedRows();
+    if (rows.length === 0) return;
+    const activeCnt = rows.filter(t => t.is_enabled).length;
+    const ok = await dangerConfirm({
+        title: `立即执行选中的 ${rows.length} 个定时任务`,
+        html: `将立即为选中的 <b>${rows.length}</b> 个定时任务各投递一次（其中启用 ${activeCnt} 个、禁用 ${rows.length - activeCnt} 个；<b>已禁用的任务会被跳过</b>）。<br>
+               立即执行不影响各任务原本的下次调度时间；单次最多执行 20 个；按顺序逐个投递，可能一次入队较多 HF 任务。<br>
+               <span class="text-muted">执行结果会在列表上方逐条显示。</span>`,
+        confirmText: '立即执行',
+        tone: 'primary',
+    });
+    if (!ok) return;
+    setSchedBatchResult('<span class="spinner-border spinner-border-sm me-1"></span>正在逐个执行，请稍候…', 'secondary');
+    try {
+        const res = await api('/api/scheduled-tasks/batch-run-now', {
+            method: 'POST',
+            body: JSON.stringify({ schedule_ids: rows.map(t => t.schedule_id) }),
+        });
+        const failed = (res.results || []).filter(r => !r.ok);
+        let html = `<i class="bi bi-lightning"></i> 批量立即执行完成：成功 <strong>${res.succeeded}</strong> 个，失败 <strong>${res.failed}</strong> 个`;
+        if (res.truncated) html += `（单次最多处理 ${res.limit} 个，已截断）`;
+        if (failed.length) {
+            html += '<ul class="mb-0 mt-1">' + failed.map(f =>
+                `<li><code>#${f.schedule_id}</code>${f.channel_name ? ' ' + escapeHtml(f.channel_name) : ''}：${escapeHtml(f.message || f.error || '执行失败')}</li>`
+            ).join('') + '</ul>';
+        }
+        setSchedBatchResult(html, failed.length ? 'warning' : 'success');
+        showToast(`批量立即执行：成功 ${res.succeeded} 个，失败 ${res.failed} 个`, failed.length ? 'warning' : 'success');
+        loadScheduledTasks();
+    } catch (e) {
+        setSchedBatchResult('');
+        showToast('批量立即执行失败: ' + e.message, 'danger');
+    }
+}
+
+async function batchCloneScheduled() {
+    const rows = selectedSchedRows();
+    if (rows.length === 0) return;
+    const ok = await dangerConfirm({
+        title: `克隆选中的 ${rows.length} 个定时任务`,
+        html: `将复制选中的 <b>${rows.length}</b> 个定时任务（含调度规则、频道、分组、配置覆盖）。<br>
+               副本名称在原名后加「 (副本)」，<b>默认禁用</b>，不会自动执行；确认无误后再手动启用。单次最多克隆 20 个。`,
+        confirmText: `克隆 ${rows.length} 个`,
+        tone: 'primary',
+    });
+    if (!ok) return;
+    try {
+        const res = await api('/api/scheduled-tasks/batch-clone', {
+            method: 'POST',
+            body: JSON.stringify({ schedule_ids: rows.map(t => t.schedule_id) }),
+        });
+        let html = `<i class="bi bi-copy"></i> 已克隆 <strong>${res.created}</strong> 个定时任务，副本默认禁用，确认后再启用`;
+        if (res.skipped > 0) html += `（跳过 ${res.skipped} 个不存在的任务）`;
+        if (res.truncated) html += `；单次最多克隆 ${res.limit} 个，已截断`;
+        setSchedBatchResult(html, 'success');
+        showToast(`已克隆 ${res.created} 个定时任务（副本默认禁用）`);
+        selectedSchedTasks.clear();
+        updateSchedBatchBar();
+        loadScheduledTasks();
+        loadGroups();
+    } catch (e) { showToast('批量克隆失败: ' + e.message, 'danger'); }
+}
+
+function openBatchGroupModal() {
+    const rows = selectedSchedRows();
+    if (rows.length === 0) return;
+    document.getElementById('batch-group-count').textContent = rows.length;
+    const groups = new Set(rows.map(t => t.group_name || ''));
+    const input = document.getElementById('batch-group-input');
+    input.value = groups.size === 1 ? [...groups][0] : '';
+    const modalEl = document.getElementById('batchGroupModal');
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    modalEl.addEventListener('shown.bs.modal', () => input.focus(), { once: true });
+}
+
+async function saveBatchGroup() {
+    const ids = [...selectedSchedTasks];
+    if (ids.length === 0) return;
+    const btn = document.getElementById('btn-batch-group-save');
+    const groupName = document.getElementById('batch-group-input').value.trim();
+    if (btn && btn.disabled) return;
+    try {
+        if (btn) btn.disabled = true;
+        const res = await api('/api/scheduled-tasks/batch-set-group', {
+            method: 'POST',
+            body: JSON.stringify({ schedule_ids: ids, group_name: groupName }),
+        });
+        bootstrap.Modal.getInstance(document.getElementById('batchGroupModal')).hide();
+        setSchedBatchResult(`<i class="bi bi-tags"></i> 已将 <strong>${res.updated}</strong> 个定时任务${groupName ? `分组改为「${escapeHtml(groupName)}」` : '的分组清除'}`, 'success');
+        showToast(groupName ? `已修改 ${res.updated} 个任务的分组为「${groupName}」` : `已清除 ${res.updated} 个任务的分组`);
+        loadScheduledTasks();
+        loadGroups();
+    } catch (e) { showToast('批量修改分组失败: ' + e.message, 'danger'); }
+    finally { if (btn) btn.disabled = false; }
+}
+
 // ── 编辑定时任务 ──
 
 let _editTaskCache = null;
@@ -1014,6 +1279,11 @@ async function openEditModal(scheduleId) {
         document.getElementById('edit-group').value = task.group_name || '';
         document.getElementById('edit-cron').value = task.cron_expr || '';
         document.getElementById('edit-category').value = task.category || '';
+        // 调度方式：固定 Cron / 每天随机时间点
+        document.getElementById('edit-mode').value = task.schedule_mode === 'daily_random' ? 'daily_random' : 'cron';
+        document.getElementById('edit-random-start').value = task.random_start || '03:00';
+        document.getElementById('edit-random-end').value = task.random_end || '04:00';
+        applyRuleModeToggle('edit');
 
         // 填充频道下拉（当前选中）
         const chanSel = document.getElementById('edit-channel');
@@ -1026,7 +1296,7 @@ async function openEditModal(scheduleId) {
 
         _schedEditing = true; // 编辑期间暂停 30s 轮询，避免覆盖表单
         bootstrap.Modal.getOrCreateInstance(document.getElementById('editSchedModal')).show();
-        scheduleCronPreview('edit-cron', 'edit-cron-preview', true);
+        scheduleRulePreview('edit', true);
     } catch (e) { showToast('加载失败: ' + e.message, 'danger'); }
 }
 
@@ -1166,11 +1436,15 @@ async function saveEditScheduledTask() {
     const group = document.getElementById('edit-group').value.trim();
     const cron = document.getElementById('edit-cron').value.trim();
     const category = document.getElementById('edit-category').value.trim();
+    const mode = scheduleModeOf('edit');
+    const randomStart = document.getElementById('edit-random-start').value.trim();
+    const randomEnd = document.getElementById('edit-random-end').value.trim();
 
-    if (!cron) { showToast('请输入 Cron 表达式', 'warning'); return; }
-    if (isCronBlocked('edit-cron')) {
-        showToast('Cron 表达式无效，请按红字提示修正后再保存', 'warning');
-        document.getElementById('edit-cron').focus();
+    if (mode === 'cron' && !cron) { showToast('请输入 Cron 表达式', 'warning'); return; }
+    if (mode === 'daily_random' && (!randomStart || !randomEnd)) { showToast('请选择随机时间段的开始和结束时间', 'warning'); return; }
+    if (isRuleBlocked('edit')) {
+        showToast('调度规则无效，请按红字提示修正后再保存', 'warning');
+        document.getElementById(mode === 'daily_random' ? 'edit-random-start' : 'edit-cron').focus();
         return;
     }
     if (btn && btn.disabled) return;
@@ -1183,11 +1457,14 @@ async function saveEditScheduledTask() {
             method: 'PUT',
             body: JSON.stringify({
                 channel_name: channel,
-                cron_expr: cron,
+                cron_expr: mode === 'cron' ? cron : '',
                 name: name,
                 group_name: group,
                 category: category,
                 config_overrides: configOverrides,
+                schedule_mode: mode,
+                random_start: mode === 'daily_random' ? randomStart : '',
+                random_end: mode === 'daily_random' ? randomEnd : '',
             }),
         });
         showToast('定时任务已保存');
@@ -1298,7 +1575,7 @@ async function loadTasks(opts = {}) {
                 const canForceDelete = t.status === 'stopping';
                 return `
                 <tr>
-                    <td><input type="checkbox" class="task-checkbox" value="${t.task_id}" ${!canDelete ? 'disabled' : ''} onchange="onCheckChange(this)"></td>
+                    <td><input type="checkbox" class="task-checkbox" value="${t.task_id}" onchange="onCheckChange(this)"></td>
                     <td><small><code>${t.task_id.substring(0,8)}...</code></small></td>
                     <td>${escapeHtml(t.channel_display_name || t.channel_name)}</td>
                     <td><small>${escapeHtml(t.task_type)}</small></td>
@@ -1314,12 +1591,12 @@ async function loadTasks(opts = {}) {
                 </tr>`;
             }).join('');
         }
-        // 回填仍有效的勾选状态与全选
+        // 回填仍有效的勾选状态与全选（运行中/排队中任务也可勾选，用于批量停止）
         document.querySelectorAll('.task-checkbox').forEach(cb => {
-            cb.checked = !cb.disabled && selectedTasks.has(cb.value);
+            cb.checked = selectedTasks.has(cb.value);
         });
         const allBox = document.getElementById('select-all');
-        const selectable = [...document.querySelectorAll('.task-checkbox:not(:disabled)')];
+        const selectable = [...document.querySelectorAll('.task-checkbox')];
         if (allBox) allBox.checked = selectable.length > 0 && selectable.every(cb => cb.checked);
         updateBatchBar();
 
@@ -1363,7 +1640,7 @@ function onCheckChange(cb) {
 }
 
 function toggleSelectAll(el) {
-    document.querySelectorAll('.task-checkbox:not(:disabled)').forEach(cb => {
+    document.querySelectorAll('.task-checkbox').forEach(cb => {
         cb.checked = el.checked;
         if (el.checked) selectedTasks.add(cb.value);
         else selectedTasks.delete(cb.value);
@@ -1384,6 +1661,14 @@ function updateBatchBar() {
     document.getElementById('selected-count').textContent = count;
     // 注意：不能依赖 style.display，Bootstrap 的 .d-flex 带 !important 会覆盖内联样式
     bar.classList.toggle('d-none', count === 0);
+    // 选中项里包含 运行中/排队中 任务时，显示"停止选中"按钮
+    const activeSel = _tasksData.filter(t => selectedTasks.has(t.task_id) && ['queued', 'running'].includes(t.status)).length;
+    const stopBtn = document.getElementById('btn-batch-stop');
+    if (stopBtn) {
+        stopBtn.classList.toggle('d-none', activeSel === 0);
+        const lbl = document.getElementById('batch-stop-label');
+        if (lbl) lbl.textContent = `停止选中（${activeSel}）`;
+    }
 }
 
 async function stopTask(taskId) {
@@ -1413,17 +1698,48 @@ async function forceDeleteTask(taskId) {
     } catch (e) { showToast('强制删除失败: ' + e.message, 'danger'); }
 }
 
+async function batchStopTasks() {
+    const sel = _tasksData.filter(t => selectedTasks.has(t.task_id));
+    const active = sel.filter(t => ['queued', 'running'].includes(t.status));
+    if (active.length === 0) { showToast('选中的任务里没有 运行中/排队中 的任务', 'info'); return; }
+    const ok = await dangerConfirm({
+        title: `停止 ${active.length} 个运行中/排队中任务`,
+        html: `将向选中的 <b>${active.length}</b> 个任务发送停止请求：<br>
+               状态先变为「停止中」，pipeline 检测到停止标志后优雅退出并变为「已取消」；若线程无响应，60 秒后会自动转为已取消。<br>
+               其余 ${sel.length - active.length} 个非运行中任务会被跳过。<br>
+               <span class="text-muted">停止后如需再次运行，请回到「频道管理 → 频道详情」重新发起。</span>`,
+        confirmText: `停止 ${active.length} 个`,
+        tone: 'primary',
+    });
+    if (!ok) return;
+    try {
+        const res = await api('/api/tasks/batch-stop', {
+            method: 'POST',
+            body: JSON.stringify({ task_ids: active.map(t => t.task_id) }),
+        });
+        showToast(`已发送停止请求 ${res.stopped} 个${res.skipped > 0 ? `，跳过 ${res.skipped} 个` : ''}`);
+        loadTasks();
+    } catch (e) { showToast('批量停止失败: ' + e.message, 'danger'); }
+}
+
 async function batchDelete() {
     const ids = [...selectedTasks];
     if (ids.length === 0) return;
     const selected = _tasksData.filter(t => selectedTasks.has(t.task_id));
+    const active = selected.filter(t => ['queued', 'running'].includes(t.status)).length;
     const stopping = selected.filter(t => t.status === 'stopping').length;
+    const deletable = ids.length - active;
+    if (deletable === 0) {
+        showToast('选中的任务都是运行中/排队中，无法删除；如需终止请点击「停止选中」', 'warning');
+        return;
+    }
     const ok = await dangerConfirm({
         title: `删除选中的 ${ids.length} 个任务`,
-        html: `将永久删除选中的 <b>${ids.length}</b> 个任务及其关联日志。` +
+        html: `将永久删除选中的 <b>${deletable}</b> 个任务及其关联日志。` +
+            (active > 0 ? `<br>其中 <b>${active}</b> 个为运行中/排队中任务，<b>会被跳过不删除</b>。` : '') +
             (stopping > 0 ? `<br>其中 <b>${stopping}</b> 个处于「停止中」状态，pipeline 线程可能仍在运行，强制删除后其状态上报将失效。` : '') +
             `<br><span class="text-danger">此操作不可恢复。</span>`,
-        confirmText: `删除 ${ids.length} 个`,
+        confirmText: `删除 ${deletable} 个`,
     });
     if (!ok) return;
     try {
@@ -1667,8 +1983,9 @@ loadGroups();
 syncVpsTime();
 loadScheduledTasks();
 bindPageEvents();
-// 创建表单默认 Cron 立即校验一次并显示接下来 3 次执行时间
-scheduleCronPreview('sched-cron', 'sched-cron-preview', true);
+// 创建表单默认调度规则（固定 Cron）立即校验一次并显示接下来 3 次执行时间
+applyRuleModeToggle('sched');
+scheduleRulePreview('sched', true);
 // VPS 时间每秒刷新
 setInterval(updateVpsTimeDisplay, 1000);
 // 倒计时每秒刷新

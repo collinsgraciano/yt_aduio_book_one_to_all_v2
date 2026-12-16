@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import logging
+import random
+import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta, time as dtime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from psycopg import sql
@@ -20,14 +22,21 @@ logger = logging.getLogger(__name__)
 
 _CHECK_INTERVAL = 30  # 扫描间隔（秒）
 _MAX_CONCURRENT = 5   # 到期任务最大并发执行数
+_BATCH_LIMIT = 20     # 批量操作单次最多处理任务数（防止一次请求过久）
 
 _scheduler_thread: threading.Thread | None = None
 _stop_event = threading.Event()
+_rand = random.SystemRandom()
 
 
 # ═══════════════════════════════════════════════════════════
-# Cron 工具
+# Cron 工具 + 调度规则（固定 Cron / 每天随机时间点）
 # ═══════════════════════════════════════════════════════════
+
+SCHEDULE_MODE_CRON = "cron"
+SCHEDULE_MODE_DAILY_RANDOM = "daily_random"
+_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
 
 def _calc_next_run(cron_expr: str, from_time: datetime | None = None) -> datetime:
     """使用 croniter 计算下次运行时间（UTC）。"""
@@ -42,6 +51,127 @@ def _validate_cron(cron_expr: str) -> bool:
     """校验 cron 表达式是否合法。"""
     from croniter import croniter
     return croniter.is_valid(cron_expr)
+
+
+def normalize_schedule_mode(mode) -> str:
+    """规范化调度方式：cron（固定 Cron）/ daily_random（每天窗口内随机一个时间点）。"""
+    m = (mode or "").strip().lower()
+    if m in ("", SCHEDULE_MODE_CRON):
+        return SCHEDULE_MODE_CRON
+    if m == SCHEDULE_MODE_DAILY_RANDOM:
+        return SCHEDULE_MODE_DAILY_RANDOM
+    raise ValueError(f"不支持的调度方式: {mode}（仅支持 cron / daily_random）")
+
+
+def _parse_hhmm(value: str) -> int | None:
+    """解析 HH:MM 为当天分钟数（0-1439），格式非法返回 None。"""
+    s = (value or "").strip()
+    if not s:
+        return None
+    m = _HHMM_RE.match(s)
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if h > 23 or mi > 59:
+        return None
+    return h * 60 + mi
+
+
+def _format_hhmm(minutes: int) -> str:
+    minutes = int(minutes) % (24 * 60)
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def validate_random_window(random_start: str, random_end: str) -> tuple[int, int]:
+    """校验随机窗口 [开始, 结束]（HH:MM，同一天内，左闭右闭，分钟粒度）。返回分钟数。"""
+    sm = _parse_hhmm(random_start)
+    em = _parse_hhmm(random_end)
+    if sm is None:
+        raise ValueError(f"随机开始时间格式应为 HH:MM（当前: {random_start or '空'}）")
+    if em is None:
+        raise ValueError(f"随机结束时间格式应为 HH:MM（当前: {random_end or '空'}）")
+    if sm >= em:
+        raise ValueError("随机结束时间必须晚于开始时间（不支持跨天窗口，如 23:00–01:00）")
+    return sm, em
+
+
+def _local_tz():
+    return datetime.now().astimezone().tzinfo
+
+
+def _slot_dt(day, minutes: int, local_tz) -> datetime:
+    """按本地日期 + 当天分钟数构造带时区的 datetime（秒为 0）。"""
+    return datetime.combine(day, dtime(minutes // 60, minutes % 60), tzinfo=local_tz)
+
+
+def random_window_slots(random_start: str, random_end: str,
+                        from_time: datetime | None = None,
+                        next_day: bool = False) -> tuple[datetime, datetime]:
+    """计算下一次随机窗口的最早/最晚可选时间（带本地时区，分钟粒度）。
+
+    - next_day=False：从当前时刻起，若今天窗口尚未结束则可选今天剩余分钟，否则顺延到明天完整窗口；
+      当前分钟已开始，为保证下次执行严格晚于当前时间，候选从下一分钟算起。
+    - next_day=True：强制选择「明天」的完整窗口（本次执行结束后用于排下一次，保证每天至多执行一次）。
+    """
+    sm, em = validate_random_window(random_start, random_end)
+    local_tz = _local_tz()
+    now_local = from_time.astimezone(local_tz) if from_time else datetime.now(local_tz)
+    if next_day:
+        day = now_local.date() + timedelta(days=1)
+        low, high = sm, em
+    else:
+        next_slot = now_local.hour * 60 + now_local.minute + 1
+        if next_slot <= em:
+            day = now_local.date()
+            low, high = max(sm, next_slot), em
+        else:
+            day = now_local.date() + timedelta(days=1)
+            low, high = sm, em
+    return _slot_dt(day, low, local_tz), _slot_dt(day, high, local_tz)
+
+
+def pick_random_next_run(random_start: str, random_end: str,
+                         from_time: datetime | None = None,
+                         next_day: bool = False) -> datetime:
+    """在窗口内随机取一个分钟点作为下次执行时间（返回 UTC）。"""
+    earliest, latest = random_window_slots(random_start, random_end, from_time, next_day)
+    low = earliest.hour * 60 + earliest.minute
+    high = latest.hour * 60 + latest.minute
+    minute = _rand.randint(low, high)
+    chosen = _slot_dt(earliest.date(), minute, earliest.tzinfo)
+    return chosen.astimezone(timezone.utc)
+
+
+def compute_next_run(task: dict, from_time: datetime | None = None, next_day: bool = False) -> datetime:
+    """按任务的调度规则计算下次运行时间（UTC）。
+
+    - cron 模式：croniter 从 from_time 起算下一次；
+    - daily_random 模式：在 [random_start, random_end] 窗口内随机取一个分钟点。
+    """
+    mode = normalize_schedule_mode(task.get("schedule_mode"))
+    if mode == SCHEDULE_MODE_DAILY_RANDOM:
+        return pick_random_next_run(
+            task.get("random_start") or "", task.get("random_end") or "",
+            from_time=from_time, next_day=next_day,
+        )
+    return _calc_next_run((task.get("cron_expr") or "").strip(), from_time)
+
+
+def _normalize_schedule_inputs(schedule_mode, cron_expr, random_start, random_end) -> dict:
+    """校验并规范化调度规则字段；cron 模式清空随机窗口，random 模式清空 cron_expr。"""
+    mode = normalize_schedule_mode(schedule_mode)
+    if mode == SCHEDULE_MODE_DAILY_RANDOM:
+        sm, em = validate_random_window(random_start, random_end)
+        return {
+            "schedule_mode": mode,
+            "cron_expr": "",
+            "random_start": _format_hhmm(sm),
+            "random_end": _format_hhmm(em),
+        }
+    cron_expr = (cron_expr or "").strip()
+    if not _validate_cron(cron_expr):
+        raise ValueError(f"无效的 cron 表达式: {cron_expr}")
+    return {"schedule_mode": mode, "cron_expr": cron_expr, "random_start": "", "random_end": ""}
 
 
 # ═══════════════════════════════════════════════════════════
@@ -86,20 +216,21 @@ def list_scheduled_tasks(group_name: str = "") -> list[dict]:
 
 def create_scheduled_task(
     channel_name: str,
-    cron_expr: str,
+    cron_expr: str = "",
     name: str = "",
     category: str = "",
     group_name: str = "",
     config_overrides: dict | None = None,
     is_enabled: bool = True,
+    schedule_mode: str = SCHEDULE_MODE_CRON,
+    random_start: str = "",
+    random_end: str = "",
 ) -> dict:
-    """创建定时任务。"""
+    """创建定时任务。支持固定 Cron 或每天窗口内随机时间点两种调度方式。"""
     channel_name = channel_name.strip()
-    cron_expr = cron_expr.strip()
     if not channel_name:
         raise ValueError("频道名不能为空")
-    if not _validate_cron(cron_expr):
-        raise ValueError(f"无效的 cron 表达式: {cron_expr}")
+    sched = _normalize_schedule_inputs(schedule_mode, cron_expr, random_start, random_end)
 
     # 检查频道是否存在
     channel = fetch_one(
@@ -109,35 +240,47 @@ def create_scheduled_task(
     if not channel:
         raise ValueError(f"频道 {channel_name} 不存在")
 
-    next_run = _calc_next_run(cron_expr) if is_enabled else None
+    next_run = compute_next_run(sched) if is_enabled else None
 
     row = fetch_one(
         sql.SQL("""
             INSERT INTO public.scheduled_tasks
-                (name, channel_name, cron_expr, category, group_name, config_overrides, is_enabled, next_run_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                (name, channel_name, cron_expr, category, group_name, config_overrides, is_enabled, next_run_at,
+                 schedule_mode, random_start, random_end)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING *
         """),
-        (name, channel_name, cron_expr, category, group_name, Jsonb(config_overrides) if config_overrides else None, is_enabled, next_run),
+        (name, channel_name, sched["cron_expr"], category, group_name,
+         Jsonb(config_overrides) if config_overrides else None, is_enabled, next_run,
+         sched["schedule_mode"], sched["random_start"], sched["random_end"]),
     )
-    logger.info("创建定时任务: channel=%s cron=%s enabled=%s group=%s overrides=%s", channel_name, cron_expr, is_enabled, group_name or "(无)", bool(config_overrides))
+    logger.info("创建定时任务: channel=%s mode=%s rule=%s enabled=%s group=%s overrides=%s",
+                channel_name, sched["schedule_mode"],
+                f"random {sched['random_start']}-{sched['random_end']}" if sched["schedule_mode"] == SCHEDULE_MODE_DAILY_RANDOM else f"cron[{sched['cron_expr']}]",
+                is_enabled, group_name or "(无)", bool(config_overrides))
     return row
 
 
 def create_scheduled_tasks_batch(
     channel_names: list[str],
-    cron_expr: str,
+    cron_expr: str = "",
     name: str = "",
     category: str = "",
     group_name: str = "",
     config_overrides: dict | None = None,
     is_enabled: bool = True,
+    schedule_mode: str = SCHEDULE_MODE_CRON,
+    random_start: str = "",
+    random_end: str = "",
 ) -> list[dict]:
-    """批量为多个频道创建相同的定时任务。"""
+    """批量为多个频道创建相同的定时任务（随机模式每个任务独立随机时间点）。"""
     results = []
     for ch in channel_names:
         try:
-            task = create_scheduled_task(ch, cron_expr, name, category, group_name, config_overrides, is_enabled)
+            task = create_scheduled_task(
+                ch, cron_expr, name, category, group_name, config_overrides, is_enabled,
+                schedule_mode, random_start, random_end,
+            )
             results.append({"channel_name": ch, "ok": True, "task": task})
         except ValueError as e:
             results.append({"channel_name": ch, "ok": False, "error": str(e)})
@@ -155,8 +298,11 @@ def update_scheduled_task(
     category: str | None = None,
     group_name: str | None = None,
     config_overrides: dict | None = None,
+    schedule_mode: str | None = None,
+    random_start: str | None = None,
+    random_end: str | None = None,
 ) -> dict:
-    """更新定时任务。"""
+    """更新定时任务。调度规则变化（cron/随机窗口/模式）时重算下次执行时间。"""
     existing = fetch_one(
         sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"),
         (schedule_id,),
@@ -177,12 +323,6 @@ def update_scheduled_task(
             raise ValueError(f"频道 {channel_name} 不存在")
         updates["channel_name"] = channel_name
 
-    if cron_expr is not None:
-        cron_expr = cron_expr.strip()
-        if not _validate_cron(cron_expr):
-            raise ValueError(f"无效的 cron 表达式: {cron_expr}")
-        updates["cron_expr"] = cron_expr
-
     if name is not None:
         updates["name"] = name
 
@@ -195,16 +335,29 @@ def update_scheduled_task(
     if config_overrides is not None:
         updates["config_overrides"] = Jsonb(config_overrides) if config_overrides else None
 
+    # 调度规则：任一字段传入即整体规范化校验；未传则沿用库中现有值
+    schedule_touched = any(v is not None for v in (schedule_mode, cron_expr, random_start, random_end))
+    if schedule_touched:
+        sched = _normalize_schedule_inputs(
+            existing.get("schedule_mode") if schedule_mode is None else schedule_mode,
+            existing.get("cron_expr") if cron_expr is None else cron_expr,
+            existing.get("random_start") if random_start is None else random_start,
+            existing.get("random_end") if random_end is None else random_end,
+        )
+        updates.update(sched)
+
     if not updates:
         return existing
 
-    # 如果 cron 改了，重新计算 next_run_at
-    final_cron = updates.get("cron_expr", existing["cron_expr"])
+    final_mode = updates.get("schedule_mode", existing.get("schedule_mode") or SCHEDULE_MODE_CRON)
     is_enabled = existing["is_enabled"]
-    if is_enabled:
-        updates["next_run_at"] = _calc_next_run(final_cron)
-    else:
+    if not is_enabled:
         updates["next_run_at"] = None
+    elif schedule_touched or final_mode == SCHEDULE_MODE_CRON or existing.get("next_run_at") is None:
+        # cron 模式沿用原行为（任何编辑都从当前时刻重算下一次）；
+        # 随机模式仅在调度规则变更/缺少下次时间时重新随机，改名称/分组不会打乱已排好的时间点
+        merged = {**existing, **updates}
+        updates["next_run_at"] = compute_next_run(merged)
 
     updates["updated_at"] = datetime.now(timezone.utc)
 
@@ -262,7 +415,7 @@ def toggle_scheduled_task(schedule_id: int) -> dict:
         raise ValueError(f"定时任务 {schedule_id} 不存在")
 
     new_enabled = not existing["is_enabled"]
-    next_run = _calc_next_run(existing["cron_expr"]) if new_enabled else None
+    next_run = compute_next_run(existing) if new_enabled else None
 
     execute(
         sql.SQL("UPDATE public.scheduled_tasks SET is_enabled = %s, next_run_at = %s, updated_at = now() WHERE schedule_id = %s"),
@@ -273,6 +426,129 @@ def toggle_scheduled_task(schedule_id: int) -> dict:
         sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"),
         (schedule_id,),
     )
+
+
+def set_scheduled_task_enabled(schedule_id: int, enabled: bool) -> dict:
+    """将定时任务设置为启用/禁用（幂等：状态已一致时不改动，避免重复随机/重算 next_run）。"""
+    existing = fetch_one(
+        sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"),
+        (schedule_id,),
+    )
+    if not existing:
+        raise ValueError(f"定时任务 {schedule_id} 不存在")
+    enabled = bool(enabled)
+    if bool(existing["is_enabled"]) == enabled:
+        return {"schedule_id": schedule_id, "changed": False, "task": existing}
+    next_run = compute_next_run(existing) if enabled else None
+    execute(
+        sql.SQL("UPDATE public.scheduled_tasks SET is_enabled = %s, next_run_at = %s, updated_at = now() WHERE schedule_id = %s"),
+        (enabled, next_run, schedule_id),
+    )
+    logger.info("定时任务 %s 批量%s", schedule_id, "启用" if enabled else "禁用")
+    return {"schedule_id": schedule_id, "changed": True, "task": fetch_one(
+        sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"), (schedule_id,))}
+
+
+def batch_set_scheduled_tasks_enabled(schedule_ids: list[int], enabled: bool) -> dict:
+    """批量启用/禁用定时任务。状态已一致的任务计入 skipped（不会重算下次时间）。"""
+    updated = skipped = 0
+    for sid in schedule_ids:
+        try:
+            r = set_scheduled_task_enabled(sid, enabled)
+            if r["changed"]:
+                updated += 1
+            else:
+                skipped += 1
+        except ValueError:
+            skipped += 1
+    logger.info("批量%s定时任务: 更新 %d, 跳过 %d / 共 %d", "启用" if enabled else "禁用", updated, skipped, len(schedule_ids))
+    return {"updated": updated, "skipped": skipped, "total": len(schedule_ids), "enabled": bool(enabled)}
+
+
+def batch_set_scheduled_tasks_group(schedule_ids: list[int], group_name: str) -> dict:
+    """批量修改定时任务分组（留空 = 清除分组）。"""
+    group_name = (group_name or "").strip()
+    if not schedule_ids:
+        return {"updated": 0, "skipped": 0, "total": 0, "group_name": group_name}
+    updated = execute(
+        sql.SQL("UPDATE public.scheduled_tasks SET group_name = %s, updated_at = now() WHERE schedule_id = ANY(%s)"),
+        (group_name, list(schedule_ids)),
+    )
+    logger.info("批量修改定时任务分组: 更新 %d / 共 %d → %s", updated, len(schedule_ids), group_name or "(清除分组)")
+    return {"updated": updated, "skipped": len(schedule_ids) - updated, "total": len(schedule_ids), "group_name": group_name}
+
+
+def batch_run_scheduled_tasks_now(schedule_ids: list[int], limit: int = _BATCH_LIMIT) -> dict:
+    """批量立即执行定时任务（逐个投递，不影响各任务下次调度时间）。"""
+    ids = list(schedule_ids)
+    run_ids = ids[:limit]
+    results, succeeded, failed = [], 0, 0
+    for sid in run_ids:
+        try:
+            res = run_scheduled_task_now(sid)
+            result = res.get("result") or {}
+            ok = bool(result.get("ok"))
+            msg = f"投递 {result.get('inserted', 0)} 个任务" if ok else (result.get("error") or "执行失败")
+            results.append({"schedule_id": sid, "channel_name": res.get("channel_name"), "ok": ok, "message": msg})
+            if ok:
+                succeeded += 1
+            else:
+                failed += 1
+        except ValueError as e:
+            failed += 1
+            results.append({"schedule_id": sid, "ok": False, "message": str(e)})
+    logger.info("批量立即执行定时任务: 成功 %d, 失败 %d / 共 %d", succeeded, failed, len(ids))
+    return {
+        "total": len(ids), "executed": len(run_ids),
+        "succeeded": succeeded, "failed": failed,
+        "truncated": len(ids) > limit, "limit": limit,
+        "results": results,
+    }
+
+
+def clone_scheduled_task(schedule_id: int, suffix: str = " (副本)") -> dict:
+    """克隆定时任务：复制全部配置（含调度规则/覆盖），副本默认禁用，需手动启用。"""
+    existing = fetch_one(
+        sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"),
+        (schedule_id,),
+    )
+    if not existing:
+        raise ValueError(f"定时任务 {schedule_id} 不存在")
+    base_name = (existing.get("name") or "").strip()
+    new_name = f"{base_name}{suffix}" if base_name else f"任务#{existing['schedule_id']}{suffix}"
+    row = fetch_one(
+        sql.SQL("""
+            INSERT INTO public.scheduled_tasks
+                (name, channel_name, cron_expr, category, group_name, config_overrides, is_enabled, next_run_at,
+                 schedule_mode, random_start, random_end)
+            VALUES (%s, %s, %s, %s, %s, %s, false, NULL, %s, %s, %s)
+            RETURNING *
+        """),
+        (new_name, existing["channel_name"], existing.get("cron_expr") or "",
+         existing.get("category") or "", existing.get("group_name") or "",
+         Jsonb(existing["config_overrides"]) if existing.get("config_overrides") else None,
+         existing.get("schedule_mode") or SCHEDULE_MODE_CRON,
+         existing.get("random_start") or "", existing.get("random_end") or ""),
+    )
+    logger.info("克隆定时任务 %s → #%s (%s)，副本默认禁用", schedule_id, row.get("schedule_id"), new_name)
+    return row
+
+
+def clone_scheduled_tasks(schedule_ids: list[int], limit: int = _BATCH_LIMIT) -> dict:
+    """批量克隆定时任务（副本默认禁用）。"""
+    ids = list(schedule_ids)
+    created, skipped, cloned_ids = [], 0, []
+    for sid in ids[:limit]:
+        try:
+            row = clone_scheduled_task(sid)
+            created.append(row)
+            cloned_ids.append(row["schedule_id"])
+        except ValueError:
+            skipped += 1
+    logger.info("批量克隆定时任务: 成功 %d, 跳过 %d / 共 %d", len(created), skipped, len(ids))
+    return {"created": len(created), "skipped": skipped, "total": len(ids),
+            "truncated": len(ids) > limit, "limit": limit,
+            "schedule_ids": cloned_ids, "tasks": created}
 
 
 def run_scheduled_task_now(schedule_id: int) -> dict:
@@ -374,13 +650,14 @@ def _record_run_result(schedule_id: int, status: str, message: str):
     """记录执行结果并更新下次运行时间。"""
     now = datetime.now(timezone.utc)
     task = fetch_one(
-        sql.SQL("SELECT cron_expr, is_enabled FROM public.scheduled_tasks WHERE schedule_id = %s"),
+        sql.SQL("SELECT cron_expr, is_enabled, schedule_mode, random_start, random_end FROM public.scheduled_tasks WHERE schedule_id = %s"),
         (schedule_id,),
     )
     next_run = None
     if task and task["is_enabled"]:
         try:
-            next_run = _calc_next_run(task["cron_expr"], now)
+            # 本次执行完毕后：cron 从 now 起算下一次；随机模式在「明天」的窗口内重新随机（每天至多执行一次）
+            next_run = compute_next_run(task, from_time=now, next_day=True)
         except Exception:
             next_run = None
 
@@ -492,7 +769,7 @@ def refresh_next_run_times():
     在应用启动时调用，确保迁移后或重启后任务能正常调度。
     """
     tasks = fetch_all(
-        sql.SQL("SELECT schedule_id, cron_expr FROM public.scheduled_tasks WHERE is_enabled = true AND next_run_at IS NULL")
+        sql.SQL("SELECT schedule_id, cron_expr, schedule_mode, random_start, random_end FROM public.scheduled_tasks WHERE is_enabled = true AND next_run_at IS NULL")
     )
     if not tasks:
         return
@@ -500,7 +777,7 @@ def refresh_next_run_times():
     now = datetime.now(timezone.utc)
     for task in tasks:
         try:
-            next_run = _calc_next_run(task["cron_expr"], now)
+            next_run = compute_next_run(task, from_time=now)
             execute(
                 sql.SQL("UPDATE public.scheduled_tasks SET next_run_at = %s WHERE schedule_id = %s"),
                 (next_run, task["schedule_id"]),

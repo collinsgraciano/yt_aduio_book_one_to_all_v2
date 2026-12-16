@@ -376,6 +376,33 @@ def stop_task(task_id: str) -> dict:
     return {"task_id": task_id, "status": "stopping", "message": "停止请求已发送，等待 pipeline 优雅退出"}
 
 
+def batch_stop_tasks(task_ids: list[str], limit: int = 50) -> dict:
+    """批量停止运行中/排队中的任务（其他状态跳过）。单次最多处理 limit 个。"""
+    ids = list(dict.fromkeys(task_ids))
+    run_ids = ids[:limit]
+    stopped = skipped = 0
+    results = []
+    for tid in run_ids:
+        try:
+            res = stop_task(tid)
+            if res.get("status") == "stopping":
+                stopped += 1
+                results.append({"task_id": tid, "ok": True, "status": "stopping", "message": res.get("message", "")})
+            else:
+                skipped += 1
+                results.append({"task_id": tid, "ok": False, "status": res.get("status"), "message": res.get("message", "任务不在运行中")})
+        except ValueError as e:
+            skipped += 1
+            results.append({"task_id": tid, "ok": False, "status": "not_found", "message": str(e)})
+    logger.info("批量停止任务: 停止请求 %d, 跳过 %d / 共 %d", stopped, skipped, len(ids))
+    return {
+        "total": len(ids), "attempted": len(run_ids),
+        "stopped": stopped, "skipped": skipped,
+        "truncated": len(ids) > limit, "limit": limit,
+        "results": results,
+    }
+
+
 def get_task_status_counts() -> dict:
     """统计 run_tasks 各状态数量（单条 GROUP BY 查询）。
 

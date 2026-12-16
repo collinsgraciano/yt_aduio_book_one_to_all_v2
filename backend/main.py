@@ -136,6 +136,9 @@ async def lifespan(app: FastAPI):
                 last_run_status varchar(50),
                 last_run_message text,
                 next_run_at     timestamptz,
+                schedule_mode   varchar(20) NOT NULL DEFAULT 'cron',
+                random_start    varchar(5) NOT NULL DEFAULT '',
+                random_end      varchar(5) NOT NULL DEFAULT '',
                 created_at      timestamptz NOT NULL DEFAULT now(),
                 updated_at      timestamptz NOT NULL DEFAULT now()
             )
@@ -145,6 +148,10 @@ async def lifespan(app: FastAPI):
         # scheduled_tasks 补充 config_overrides 列（定时任务自定义运行配置覆盖）
         db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS config_overrides jsonb"))
         db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS group_name text NOT NULL DEFAULT ''"))
+        # scheduled_tasks 补充调度模式列：cron（固定 Cron）/ daily_random（每天在窗口内随机一个时间点）
+        db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS schedule_mode varchar(20) NOT NULL DEFAULT 'cron'"))
+        db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS random_start varchar(5) NOT NULL DEFAULT ''"))
+        db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS random_end varchar(5) NOT NULL DEFAULT ''"))
         logger.info("数据库迁移完成: run_tasks + global_settings + books + channels + audiobook_chapters + hf_jobs + scheduled_tasks 列/索引补全")
     except Exception as e:
         logger.warning(f"数据库迁移失败（非致命）: {e}")

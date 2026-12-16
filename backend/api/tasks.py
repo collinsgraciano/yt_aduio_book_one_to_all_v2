@@ -15,6 +15,10 @@ class BatchDeleteRequest(BaseModel):
     task_ids: list[str]
 
 
+class BatchTaskIdsRequest(BaseModel):
+    task_ids: list[str]
+
+
 @router.get("")
 def list_tasks(
     page: int = Query(1, ge=1),
@@ -85,6 +89,14 @@ def batch_delete_tasks(body: BatchDeleteRequest, force: bool = Query(False)):
     if not body.task_ids:
         raise HTTPException(status_code=400, detail="请提供要删除的任务 ID 列表")
     return task_service.delete_tasks(body.task_ids, force=force)
+
+
+@router.post("/batch-stop")
+def batch_stop_tasks(body: BatchTaskIdsRequest):
+    """批量停止运行中/排队中的任务（其他状态自动跳过）。"""
+    if not body.task_ids:
+        raise HTTPException(status_code=400, detail="请提供要停止的任务 ID 列表")
+    return {"ok": True, **task_service.batch_stop_tasks(body.task_ids)}
 
 
 @router.delete("/all")
