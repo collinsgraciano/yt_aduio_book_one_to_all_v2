@@ -285,11 +285,8 @@ def list_tasks(page: int = 1, page_size: int = 20, channel_name: str = None,
                status: str = None) -> dict:
     """获取任务列表（分页）。
 
-    每次调用时自动清理超时的 stopping 任务。
+    纯读路径：不再在请求内执行清理超时的 stopping 任务（由后台调度线程负责）。
     """
-    # 自动清理超时的 stopping 任务
-    _auto_cancel_stale_stopping()
-
     conditions = []
     params = []
     if channel_name:
@@ -310,7 +307,10 @@ def list_tasks(page: int = 1, page_size: int = 20, channel_name: str = None,
     offset = (page - 1) * page_size
     rows = fetch_all(
         sql.SQL(f"""
-            SELECT rt.*, c.display_name AS channel_display_name
+            SELECT rt.task_id, rt.channel_name, rt.task_type, rt.status,
+                   rt.started_at, rt.finished_at, rt.stop_reason, rt.error_msg,
+                   rt.created_at, rt.updated_at,
+                   c.display_name AS channel_display_name
             FROM public.run_tasks rt
             LEFT JOIN public.channels c ON c.channel_name = rt.channel_name
             {where_clause}
@@ -324,10 +324,13 @@ def list_tasks(page: int = 1, page_size: int = 20, channel_name: str = None,
 
 
 def get_task(task_id: str) -> Optional[dict]:
-    """获取任务详情。"""
+    """获取任务详情（不返回 config_snapshot/result_json 等大字段）。"""
     return fetch_one(
         sql.SQL("""
-            SELECT rt.*, c.display_name AS channel_display_name
+            SELECT rt.task_id, rt.channel_name, rt.task_type, rt.status,
+                   rt.started_at, rt.finished_at, rt.stop_requested, rt.stop_reason,
+                   rt.error_msg, rt.created_at, rt.updated_at,
+                   c.display_name AS channel_display_name
             FROM public.run_tasks rt
             LEFT JOIN public.channels c ON c.channel_name = rt.channel_name
             WHERE rt.task_id = %s
@@ -374,17 +377,13 @@ def stop_task(task_id: str) -> dict:
 
 
 def get_running_tasks() -> list[dict]:
-    """获取当前运行中的任务。
-
-    同时检查是否有任务在 'stopping' 状态卡了超过 5 分钟，
-    如果是则自动转为 'cancelled'（pipeline 线程可能已异常退出）。
-    """
-    # 自动清理超时的 stopping 任务
-    _auto_cancel_stale_stopping()
-
+    """获取当前运行中的任务（纯读路径，超时 stopping 清理由后台调度线程负责）。"""
     return fetch_all(
         sql.SQL("""
-            SELECT rt.*, c.display_name AS channel_display_name
+            SELECT rt.task_id, rt.channel_name, rt.task_type, rt.status,
+                   rt.started_at, rt.finished_at, rt.stop_reason, rt.error_msg,
+                   rt.created_at, rt.updated_at,
+                   c.display_name AS channel_display_name
             FROM public.run_tasks rt
             LEFT JOIN public.channels c ON c.channel_name = rt.channel_name
             WHERE rt.status IN ('queued', 'running', 'stopping')

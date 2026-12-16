@@ -35,7 +35,11 @@
 
 {% block scripts %}
 <script>
+let dashboardLoading = false;
+
 async function loadDashboard() {
+    if (dashboardLoading) return;
+    dashboardLoading = true;
     try {
         const data = await api('/api/config/dashboard-stats');
         document.getElementById('stat-channels').textContent = data.channels?.length || 0;
@@ -67,9 +71,18 @@ async function loadDashboard() {
         `).join('') || '<p class="text-muted text-center py-3">当前无运行中任务</p>';
     } catch (e) {
         showToast('加载失败: ' + e.message, 'danger');
+    } finally {
+        dashboardLoading = false;
     }
 }
+function pollDashboard() {
+    if (document.hidden || dashboardLoading) return;
+    loadDashboard();
+}
 loadDashboard();
-setInterval(loadDashboard, 10000);
+setInterval(pollDashboard, 10000);
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) pollDashboard();
+});
 </script>
 {% endblock %}

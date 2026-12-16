@@ -46,14 +46,18 @@ def get_task_logs(task_id: str, limit: int = 200, level: str = None,
 
 
 def get_recent_logs(task_id: str, after_id: int = 0, limit: int = 100) -> list[dict]:
-    """获取指定 ID 之后的增量日志（前端轮询用）。"""
+    """获取指定 ID 之后的增量日志（前端轮询用）。
+
+    按自增主键 id 递增排序，配合 (task_id, id) 索引可直接定位 after_id 之后
+    的少量行，不再从任务日志开头扫描过滤。
+    """
     return fetch_all(
         sql.SQL("""
             SELECT id, task_id, log_level, message,
                    to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SSOF') AS created_at
             FROM public.run_task_logs
             WHERE task_id = %s AND id > %s
-            ORDER BY created_at ASC
+            ORDER BY id ASC
             LIMIT %s
         """),
         (task_id, after_id, limit),

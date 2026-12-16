@@ -407,6 +407,12 @@ def _scheduler_loop():
     logger.info("定时任务调度器启动（扫描间隔 %ds）", _CHECK_INTERVAL)
     while not _stop_event.is_set():
         try:
+            # 后台定期清理超时的 stopping 任务（从读请求路径移出）
+            from .task_service import _auto_cancel_stale_stopping
+            _auto_cancel_stale_stopping()
+        except Exception as e:
+            logger.error("清理超时 stopping 任务异常: %s", e)
+        try:
             _check_and_run_due_tasks()
         except Exception as e:
             logger.error("调度器扫描异常: %s", e)

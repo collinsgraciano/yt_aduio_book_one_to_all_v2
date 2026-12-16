@@ -22,6 +22,7 @@ import requests
 from fastapi import APIRouter
 
 from .shared import get_vps_relay_url as _get_vps_relay_url
+from .shared import get_cached_external_status
 from .test_models import (
     AiTestRequest,
     UploadTestRequest,
@@ -95,24 +96,32 @@ def _pick_idle_test_worker() -> tuple[str | None, str]:
 # ═══════════════════════════════════════════════════════════
 
 @router.get("/workers")
-def list_test_workers():
-    """查询所有测试 Worker 的健康状态。"""
+def list_test_workers(force: bool = False):
+    """查询所有测试 Worker 的健康状态（短缓存，避免每次页面加载同步探测外部 Worker）。"""
     urls = _get_test_worker_urls()
-    workers = []
-    for url in urls:
-        health = _check_worker_health(url)
-        workers.append({
-            "url": url,
-            "ok": bool(health and health.get("ok")),
-            "busy": health.get("busy", False) if health else None,
-            "worker_id": health.get("worker_id", "") if health else "",
-        })
-    return {
-        "workers": workers,
-        "total": len(workers),
-        "online": sum(1 for w in workers if w["ok"]),
-        "idle": sum(1 for w in workers if w["ok"] and not w["busy"]),
-    }
+    if not urls:
+        return {"workers": [], "total": 0, "online": 0, "idle": 0}
+
+    def _fetch():
+        workers = []
+        for url in urls:
+            health = _check_worker_health(url)
+            workers.append({
+                "url": url,
+                "ok": bool(health and health.get("ok")),
+                "busy": health.get("busy", False) if health else None,
+                "worker_id": health.get("worker_id", "") if health else "",
+            })
+        return {
+            "workers": workers,
+            "total": len(workers),
+            "online": sum(1 for w in workers if w["ok"]),
+            "idle": sum(1 for w in workers if w["ok"] and not w["busy"]),
+        }
+
+    return get_cached_external_status(
+        "test_workers:" + ",".join(urls), 30.0, _fetch, force=force,
+    )
 
 
 def _forward_run_sync(worker_url: str, job_type: str, params: dict, channel: str = "") -> dict:

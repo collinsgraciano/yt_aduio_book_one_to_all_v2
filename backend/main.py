@@ -85,6 +85,8 @@ async def lifespan(app: FastAPI):
         # 书籍列表按 created_at 排序分页；章节统计按 book_id 走覆盖索引（仅索引扫描）
         db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_books_created_at ON public.books(created_at DESC)"))
         db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_chapters_book_stats ON public.audiobook_chapters(book_id) INCLUDE (upload_status, telegram_bot_user_id)"))
+        # 增量日志轮询按 (task_id, id) 定位 after_id 之后的行
+        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_run_task_logs_task_id_id ON public.run_task_logs(task_id, id)"))
         # 6. HF 外包任务队列（hf_workers/ 使用，幂等创建）
         db_execute(pg_sql.SQL("""
             CREATE TABLE IF NOT EXISTS public.hf_jobs (

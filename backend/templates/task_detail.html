@@ -40,6 +40,8 @@ const TASK_ID = '{{ task_id }}';
 let lastLogId = 0;
 let logCount = 0;
 let polling = true;
+let detailTimer = null;
+let logTimer = null;
 
 async function loadTaskDetail() {
     try {
@@ -57,14 +59,31 @@ async function loadTaskDetail() {
         if (t.status !== 'running' && t.status !== 'queued' && t.status !== 'stopping') {
             polling = false;
             document.getElementById('log-spinner').style.display = 'none';
+            if (detailTimer) { clearTimeout(detailTimer); detailTimer = null; }
+            if (logTimer) { clearTimeout(logTimer); logTimer = null; }
         }
     } catch (e) { showToast('加载失败: ' + e.message, 'danger'); }
 }
 
+function scheduleDetailPoll() {
+    if (!polling) return;
+    detailTimer = setTimeout(async () => {
+        detailTimer = null;
+        if (!polling) return;
+        if (!document.hidden) await loadTaskDetail();
+        scheduleDetailPoll();
+    }, 5000);
+}
+
 async function pollLogs() {
     if (!polling) return;
+    if (document.hidden) {
+        logTimer = setTimeout(pollLogs, 2000);
+        return;
+    }
     try {
         const data = await api(`/api/tasks/${TASK_ID}/logs/recent?after_id=${lastLogId}&limit=500`);
+        if (!polling) return;
         if (data.logs && data.logs.length > 0) {
             const container = document.getElementById('log-container');
             for (const log of data.logs) {
@@ -79,7 +98,8 @@ async function pollLogs() {
             document.getElementById('log-count').textContent = `${logCount} 条日志`;
         }
     } catch (e) {}
-    setTimeout(pollLogs, 2000);
+    if (!polling) return;
+    logTimer = setTimeout(pollLogs, 2000);
 }
 
 async function stopTask() {
@@ -106,8 +126,13 @@ function clearLogs() {
     document.getElementById('log-count').textContent = '0 条日志';
 }
 
-loadTaskDetail();
-pollLogs();
-setInterval(loadTaskDetail, 5000);
+(async () => {
+    await loadTaskDetail();
+    scheduleDetailPoll();
+    if (polling) pollLogs();
+})();
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && polling) loadTaskDetail();
+});
 </script>
 {% endblock %}

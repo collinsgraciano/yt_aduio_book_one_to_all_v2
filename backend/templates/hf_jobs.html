@@ -112,7 +112,11 @@ const PAGE_SIZE = 20;
 // 统计 + 中继状态
 // ═══════════════════════════════════════════
 
+let statusLoading = false;
+
 async function loadStatus() {
+    if (statusLoading) return;
+    statusLoading = true;
     try {
         const data = await api('/api/tasks-hf/status');
         const stats = data.stats || {};
@@ -122,13 +126,19 @@ async function loadStatus() {
         document.getElementById('stat-failed').textContent = stats.failed || 0;
     } catch (e) {
         console.error('加载状态失败:', e);
+    } finally {
+        statusLoading = false;
     }
 }
 
-async function loadRelayStatus() {
+let relayStatusLoading = false;
+
+async function loadRelayStatus(force = false) {
+    if (relayStatusLoading) return;
+    relayStatusLoading = true;
     const area = document.getElementById('relay-status-area');
     try {
-        const data = await api('/api/tasks-hf/relay-status');
+        const data = await api('/api/tasks-hf/relay-status' + (force ? '?force=1' : ''));
         if (data.ok === false) {
             area.innerHTML = `<div class="alert alert-warning py-2 mb-0"><i class="bi bi-exclamation-triangle"></i> ${escapeHtml(data.error || '无法连接 VPS 中继')}</div>`;
             return;
@@ -147,10 +157,16 @@ async function loadRelayStatus() {
         area.innerHTML = html;
     } catch (e) {
         area.innerHTML = `<div class="alert alert-danger py-2 mb-0">加载失败: ${escapeHtml(e.message)}</div>`;
+    } finally {
+        relayStatusLoading = false;
     }
 }
 
+let testWorkersLoading = false;
+
 async function loadTestWorkers() {
+    if (testWorkersLoading) return;
+    testWorkersLoading = true;
     const area = document.getElementById('test-workers-area');
     try {
         const data = await api('/api/tests-hf/workers');
@@ -171,6 +187,8 @@ async function loadTestWorkers() {
         area.innerHTML = html;
     } catch (e) {
         area.innerHTML = `<div class="alert alert-danger py-2 mb-0">加载失败: ${escapeHtml(e.message)}</div>`;
+    } finally {
+        testWorkersLoading = false;
     }
 }
 
@@ -183,7 +201,7 @@ async function schedulerControl(action) {
             return;
         }
         showToast(res.message || `操作成功: ${action}`);
-        loadRelayStatus();
+        loadRelayStatus(true);
         loadStatus();
     } catch (e) {
         showToast('操作失败: ' + e.message, 'danger');
@@ -205,7 +223,7 @@ async function deleteAllPending() {
         }
         showToast(`已删除 ${res.deleted || 0} 个待处理任务`);
         loadStatus();
-        loadRelayStatus();
+        loadRelayStatus(true);
         loadJobs();
     } catch (e) {
         showToast('删除失败: ' + e.message, 'danger');
@@ -253,7 +271,7 @@ async function clearAllJobs() {
         showToast(`已清空 ${res.deleted || 0} 个任务`);
         document.getElementById('job-detail-card').classList.add('d-none');
         loadStatus();
-        loadRelayStatus();
+        loadRelayStatus(true);
         loadJobs();
     } catch (e) {
         showToast('清空失败: ' + e.message, 'danger');
@@ -377,8 +395,17 @@ function loadAll() {
     loadJobs();
 }
 
+function pollHfStatus() {
+    if (document.hidden) return;
+    loadStatus();
+    loadRelayStatus();
+}
+
 loadChannels();
 loadAll();
-setInterval(() => { loadStatus(); loadRelayStatus(); }, 10000);
+setInterval(pollHfStatus, 10000);
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) pollHfStatus();
+});
 </script>
 {% endblock %}

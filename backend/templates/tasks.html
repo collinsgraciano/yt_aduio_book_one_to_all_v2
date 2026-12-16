@@ -477,7 +477,11 @@ async function createScheduledTask() {
 
 // ── 定时任务列表 ──
 
+let scheduledTasksLoading = false;
+
 async function loadScheduledTasks() {
+    if (scheduledTasksLoading) return;
+    scheduledTasksLoading = true;
     try {
         const groupFilter = document.getElementById('filter-group')?.value || '';
         const params = new URLSearchParams();
@@ -526,7 +530,11 @@ async function loadScheduledTasks() {
             </tr>`;
         }).join('') || '<tr><td colspan="12" class="text-center text-muted">暂无定时任务</td></tr>';
         document.getElementById('sched-select-all').checked = false;
-    } catch (e) { showToast('加载定时任务失败: ' + e.message, 'danger'); }
+    } catch (e) {
+        showToast('加载定时任务失败: ' + e.message, 'danger');
+    } finally {
+        scheduledTasksLoading = false;
+    }
 }
 
 function onSchedCheckChange(cb) {
@@ -1051,9 +1059,14 @@ loadScheduledTasks();
 setInterval(updateVpsTimeDisplay, 1000);
 // 倒计时每秒刷新
 setInterval(refreshAllCountdowns, 1000);
-// 定时任务列表每 30s 刷新一次
-setInterval(() => {
+// 定时任务列表每 30s 刷新一次（页面不可见或上一次未完成时跳过）
+function pollScheduledTasks() {
+    if (document.hidden || scheduledTasksLoading) return;
     loadScheduledTasks();
-}, 30000);
+}
+setInterval(pollScheduledTasks, 30000);
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) pollScheduledTasks();
+});
 </script>
 {% endblock %}

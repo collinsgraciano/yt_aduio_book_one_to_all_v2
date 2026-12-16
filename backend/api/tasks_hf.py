@@ -25,6 +25,7 @@ from psycopg import sql
 
 from ..database import fetch_one, fetch_all, execute as db_execute
 from .shared import get_vps_relay_url as _get_vps_relay_url
+from .shared import get_cached_external_status
 
 router = APIRouter(prefix="/api/tasks-hf", tags=["HF外包任务"])
 logger = logging.getLogger(__name__)
@@ -221,13 +222,20 @@ def seed_jobs_direct(body: SeedJobsRequest):
 @router.get("/status")
 def get_hf_status():
     """查询 HF 外包任务全局状态（直接读数据库）。"""
-    stats = {}
-    for status in ("pending", "processing", "done", "failed"):
-        row = fetch_one(
-            sql.SQL("SELECT COUNT(*) AS cnt FROM public.hf_jobs WHERE job_type = 'tg_cache_pipeline' AND status = %s"),
-            (status,),
-        )
-        stats[status] = row["cnt"] if row else 0
+    row = fetch_one(
+        sql.SQL("""
+            SELECT
+                COUNT(*) FILTER (WHERE job_type = 'tg_cache_pipeline' AND status = 'pending')    AS pending,
+                COUNT(*) FILTER (WHERE job_type = 'tg_cache_pipeline' AND status = 'processing') AS processing,
+                COUNT(*) FILTER (WHERE job_type = 'tg_cache_pipeline' AND status = 'done')       AS done,
+                COUNT(*) FILTER (WHERE job_type = 'tg_cache_pipeline' AND status = 'failed')     AS failed
+            FROM public.hf_jobs
+        """)
+    )
+    stats = {
+        key: int(row[key]) if row else 0
+        for key in ("pending", "processing", "done", "failed")
+    }
 
     recent_jobs = fetch_all(
         sql.SQL(
@@ -423,16 +431,25 @@ def delete_pending(channel_name: str = ""):
 
 
 @router.get("/relay-status")
-def relay_status():
-    """查询 VPS 中继全局状态（转发到 VPS 中继 /api/status）。"""
+def relay_status(force: bool = False):
+    """查询 VPS 中继全局状态（外部 HTTP 结果短缓存，避免页面轮询同步阻塞）。
+
+    force=1 时忽略缓存立即重新请求中继（用于调度器启停等操作后的状态刷新）。
+    """
     relay_url = _get_vps_relay_url()
     if not relay_url:
         return {"ok": False, "error": "未配置 VPS_RELAY_URL"}
-    try:
-        resp = requests.get(f"{relay_url}/api/status", timeout=_RELAY_TIMEOUT)
-        return resp.json()
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+
+    def _fetch():
+        try:
+            resp = requests.get(f"{relay_url}/api/status", timeout=_RELAY_TIMEOUT)
+            return resp.json()
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    return get_cached_external_status(
+        f"relay:{relay_url}", 15.0, _fetch, force=force,
+    )
 
 
 @router.post("/trigger")

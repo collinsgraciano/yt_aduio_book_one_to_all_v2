@@ -279,11 +279,15 @@ function startLogPolling(label) {
     document.getElementById('logContainer').innerHTML = '';
     lastLogCount = 0;
     if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(pollStatus, 1000);
+    pollTimer = setInterval(() => { if (!document.hidden) pollStatus(); }, 1000);
     pollStatus();
 }
 
+let pollInFlight = false;
+
 async function pollStatus() {
+    if (pollInFlight) return;
+    pollInFlight = true;
     try {
         const data = await api('/api/b2-backup/status');
         const badge = document.getElementById('scriptStatus');
@@ -311,6 +315,7 @@ async function pollStatus() {
             container.scrollTop = container.scrollHeight;
         }
     } catch (e) { console.error('poll error:', e); }
+    finally { pollInFlight = false; }
 }
 
 function clearLog() { document.getElementById('logContainer').innerHTML = ''; lastLogCount = 0; }
