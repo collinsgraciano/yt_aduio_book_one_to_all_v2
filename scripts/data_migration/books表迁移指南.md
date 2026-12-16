@@ -69,7 +69,7 @@ bash scripts/data_migration/books_transfer.sh --dsn "postgresql://audiobook_app:
 **实际示例：**
 
 ```bash
-bash scripts/data_migration/books_transfer.sh --dsn "postgresql://audiobook_app:inriynisse1991@85.121.48.55:5432/audiobook"
+bash scripts/data_migration/books_transfer.sh --dsn "postgresql://audiobook_app:<REMOTE_DB_PASSWORD>@85.121.48.55:5432/audiobook"
 ```
 
 脚本执行流程：
@@ -88,7 +88,7 @@ bash scripts/data_migration/books_transfer.sh --dsn "postgresql://audiobook_app:
 ═══════════════════════════════════════════════════
   books 表直传
   源:   本机 audiobook_postgres
-  目标: postgresql://audiobook_app:inriynisse1991@85.121.48.55:5432/audiobook
+  目标: postgresql://audiobook_app:<REMOTE_DB_PASSWORD>@85.121.48.55:5432/audiobook
 ═══════════════════════════════════════════════════
 [1/5] 测试目标 PostgreSQL 连接...
 [OK]  目标 PostgreSQL 连接成功
@@ -231,7 +231,7 @@ ufw allow 5432/tcp
 
 # ═══ 源 VPS：一条命令完成 ═══
 cd /root/audiobook
-bash scripts/data_migration/books_transfer.sh --dsn "postgresql://audiobook_app:inriynisse1991@85.121.48.55:5432/audiobook"
+bash scripts/data_migration/books_transfer.sh --dsn "postgresql://audiobook_app:<REMOTE_DB_PASSWORD>@85.121.48.55:5432/audiobook"
 
 # ═══ 目标 VPS：重启服务 ═══
 docker-compose restart web

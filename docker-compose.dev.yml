@@ -20,10 +20,10 @@ services:
       - music_data:/data/music
     environment:
       - DEV_MODE=true
-      - DATABASE_URL=postgresql://audiobook_app:${POSTGRES_PASSWORD:-changeme_strong_password}@postgres:5432/audiobook
-      - SECRET_KEY=${SECRET_KEY:-dev_secret_key_change_in_production}
+      - DATABASE_URL=postgresql://audiobook_app:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@postgres:5432/audiobook
+      - SECRET_KEY=${SECRET_KEY:?请在 .env 中设置 SECRET_KEY}
       - BASE_URL=${BASE_URL:-http://localhost:59386}
-      - APP_PASSWORD=${APP_PASSWORD:-inriynisse}
+      - APP_PASSWORD=${APP_PASSWORD:?请在 .env 中设置 APP_PASSWORD}
       - OUTPUT_ROOT=/data/output
       - MUSIC_DIR=/data/music
 

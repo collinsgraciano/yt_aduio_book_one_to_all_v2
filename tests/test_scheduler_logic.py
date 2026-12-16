@@ -1,0 +1,64 @@
+"""定时调度纯逻辑单测：cron 计算、随机窗口、参数校验。"""
+
+from datetime import datetime, timezone
+
+import pytest
+
+from backend.services import scheduler_service as ss
+
+
+def test_normalize_schedule_mode():
+    assert ss.normalize_schedule_mode(None) == "cron"
+    assert ss.normalize_schedule_mode("") == "cron"
+    assert ss.normalize_schedule_mode("CRON") == "cron"
+    assert ss.normalize_schedule_mode("daily_random") == "daily_random"
+    with pytest.raises(ValueError):
+        ss.normalize_schedule_mode("weekly")
+
+
+def test_compute_next_run_cron_utc():
+    base = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    nxt = ss.compute_next_run({"schedule_mode": "cron", "cron_expr": "0 9 * * *"}, from_time=base)
+    assert nxt == datetime(2026, 1, 1, 9, 0, tzinfo=timezone.utc)
+
+    nxt2 = ss.compute_next_run({"schedule_mode": "cron", "cron_expr": "30 8 * * *"},
+                               from_time=datetime(2026, 1, 1, 9, 0, tzinfo=timezone.utc))
+    assert nxt2 == datetime(2026, 1, 2, 8, 30, tzinfo=timezone.utc)
+
+
+def test_hhmm_parse_and_format():
+    assert ss._parse_hhmm("09:30") == 570
+    assert ss._parse_hhmm("0:00") == 0
+    assert ss._parse_hhmm("24:00") is None
+    assert ss._parse_hhmm("ab:cd") is None
+    assert ss._format_hhmm(570) == "09:30"
+    assert ss._format_hhmm(1440) == "00:00"
+
+
+def test_validate_random_window():
+    assert ss.validate_random_window("09:00", "10:30") == (540, 630)
+    with pytest.raises(ValueError):
+        ss.validate_random_window("10:00", "10:00")  # 结束必须晚于开始
+    with pytest.raises(ValueError):
+        ss.validate_random_window("23:00", "01:00")  # 不支持跨天
+    with pytest.raises(ValueError):
+        ss.validate_random_window("", "10:00")
+
+
+def test_daily_random_stays_inside_window():
+    local_tz = ss._local_tz()
+    base_local = datetime.now(local_tz).replace(hour=8, minute=0, second=0, microsecond=0)
+    base_utc = base_local.astimezone(timezone.utc)
+
+    task = {"schedule_mode": "daily_random", "random_start": "09:00", "random_end": "09:30"}
+    chosen = ss.compute_next_run(task, from_time=base_utc)
+    chosen_local = chosen.astimezone(local_tz)
+    assert chosen.tzinfo is not None
+    assert chosen_local.date() == base_local.date()
+    minutes = chosen_local.hour * 60 + chosen_local.minute
+    assert 9 * 60 <= minutes <= 9 * 60 + 30
+
+    # next_day=True：强制落在明天的窗口内（同一天最多执行一次）
+    tomorrow = ss.compute_next_run(task, from_time=base_utc, next_day=True).astimezone(local_tz)
+    assert tomorrow.date() == base_local.date().fromordinal(base_local.date().toordinal() + 1)
+    assert 9 * 60 <= tomorrow.hour * 60 + tomorrow.minute <= 9 * 60 + 30

@@ -13,13 +13,16 @@
 from __future__ import annotations
 
 import os
+import hmac
 import json
 import time
 import uuid
+import hashlib
 import logging
 import threading
 import tempfile
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
@@ -88,6 +91,17 @@ import sys as _sys
 _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shared import upsert_worker_stats as _shared_upsert_worker_stats, normalize_text_items as _shared_normalize_text_items
 
+# 共享配置类型注册表（与后端 config_schema / pipeline 同一份定义；镜像内位于 /app/config_registry.py）
+try:
+    from config_registry import coerce_config_value as _coerce_config_value
+except ImportError:  # 直接从源码目录运行时回退到 pipeline 包
+    _pipeline_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "pipeline"
+    )
+    if _pipeline_dir not in _sys.path:
+        _sys.path.insert(0, _pipeline_dir)
+    from config_registry import coerce_config_value as _coerce_config_value
+
 # ═══════════════════════════════════════════════════════════
 # 轻量健康检查（供 Docker HEALTHCHECK 使用，不查库不查 Worker）
 # ═══════════════════════════════════════════════════════════
@@ -101,14 +115,51 @@ def health():
 # 数据库工具
 # ═══════════════════════════════════════════════════════════
 
-_conn_lock = threading.Lock()
+try:
+    from psycopg_pool import ConnectionPool as _ConnectionPool
+except Exception:  # psycopg_pool 未安装时回退为每次新建连接
+    _ConnectionPool = None
+
+_conn_pool = None
+_conn_pool_lock = threading.Lock()
 
 
+def _get_pool():
+    """懒初始化连接池（进程内单例；初始化失败时返回 None 走直连回退）。"""
+    global _conn_pool
+    if _ConnectionPool is None or not POSTGRES_DSN:
+        return None
+    if _conn_pool is not None:
+        return _conn_pool
+    with _conn_pool_lock:
+        if _conn_pool is None:
+            try:
+                _conn_pool = _ConnectionPool(
+                    conninfo=POSTGRES_DSN,
+                    min_size=1,
+                    max_size=max(1, int(os.environ.get("RELAY_DB_POOL_MAX", "4"))),
+                    timeout=10,
+                    open=True,
+                    name="vps_relay",
+                )
+            except Exception as e:
+                logger.warning("[DB] 初始化连接池失败，回退为每次新建连接: %s", e)
+                return None
+        return _conn_pool
+
+
+@contextmanager
 def _get_conn():
-    """获取 PostgreSQL 连接（每次新建，psycopg3 连接池可选）。"""
+    """获取 PostgreSQL 连接（优先复用连接池；正常退出时提交事务）。"""
     if not POSTGRES_DSN:
         raise RuntimeError("POSTGRES_DSN 未配置")
-    return psycopg.connect(POSTGRES_DSN, autocommit=False)
+    pool = _get_pool()
+    if pool is not None:
+        with pool.connection() as conn:
+            yield conn
+    else:
+        with psycopg.connect(POSTGRES_DSN, autocommit=False) as conn:
+            yield conn
 
 
 def _fetch_one(query, params=None):
@@ -235,6 +286,141 @@ def _set_cfg(key: str, value):
 
 
 _load_runtime_config()
+
+
+# ═══════════════════════════════════════════════════════════
+# 鉴权 — 共享密钥（X-Relay-Key）+ 面板签名 Cookie
+# ═══════════════════════════════════════════════════════════
+
+RELAY_API_KEY_ENV = os.environ.get("RELAY_API_KEY", "").strip()
+_relay_key_lock = threading.Lock()
+_relay_key_cache = {
+    "value": RELAY_API_KEY_ENV,
+    "ts": time.time() if RELAY_API_KEY_ENV else 0.0,
+}
+
+
+def get_relay_api_key() -> str:
+    """后端 ↔ 中继 ↔ Worker 共享密钥。
+
+    优先环境变量 RELAY_API_KEY；未设置时回退读取 global_settings.RELAY_API_KEY（缓存 30s）。
+    """
+    if RELAY_API_KEY_ENV:
+        return RELAY_API_KEY_ENV
+    now = time.time()
+    with _relay_key_lock:
+        if _relay_key_cache["value"] and now - _relay_key_cache["ts"] < 30:
+            return _relay_key_cache["value"]
+    value = ""
+    try:
+        value = str(_fetch_global_setting("RELAY_API_KEY") or "").strip()
+    except Exception as e:
+        logger.warning("[鉴权] 读取 RELAY_API_KEY 失败: %s", e)
+    with _relay_key_lock:
+        if value:
+            _relay_key_cache["value"] = value
+            _relay_key_cache["ts"] = now
+        return _relay_key_cache["value"]
+
+
+def relay_headers() -> dict:
+    """中继主动调用 Worker 时携带的鉴权头。"""
+    key = get_relay_api_key()
+    return {"X-Relay-Key": key} if key else {}
+
+
+def _effective_web_password() -> str:
+    return str(_cfg("web_password", "") or os.environ.get("WEB_PASSWORD", "") or "")
+
+
+def _cookie_secure() -> bool:
+    return str(os.environ.get("COOKIE_SECURE", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _panel_secret() -> bytes:
+    base = f"{get_relay_api_key()}|{_effective_web_password()}".encode("utf-8")
+    return hmac.new(b"vps-relay-panel-v1", base, hashlib.sha256).digest()
+
+
+def _make_panel_token(ttl_seconds: int = 86400) -> str:
+    exp = int(time.time()) + int(ttl_seconds)
+    sig = hmac.new(_panel_secret(), str(exp).encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def _verify_panel_token(token: str) -> bool:
+    if not token or "." not in token:
+        return False
+    exp_s, _, sig = token.partition(".")
+    try:
+        exp = int(exp_s)
+    except ValueError:
+        return False
+    if exp < time.time():
+        return False
+    expected = hmac.new(_panel_secret(), exp_s.encode("ascii"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _is_panel_authenticated() -> bool:
+    return _verify_panel_token(request.cookies.get("relay_auth", ""))
+
+
+# 登录失败限流（进程内）：同一 IP 5 分钟内最多失败 5 次
+_LOGIN_WINDOW_S = 300
+_LOGIN_MAX_FAILS = 5
+_login_failures: dict[str, list[float]] = {}
+_login_lock = threading.Lock()
+
+
+def _login_rate_limited(ip: str) -> bool:
+    now = time.time()
+    with _login_lock:
+        recent = [t for t in _login_failures.get(ip, []) if now - t < _LOGIN_WINDOW_S]
+        if recent:
+            _login_failures[ip] = recent
+        else:
+            _login_failures.pop(ip, None)
+        return len(recent) >= _LOGIN_MAX_FAILS
+
+
+def _record_login_failure(ip: str):
+    with _login_lock:
+        _login_failures.setdefault(ip, []).append(time.time())
+
+
+def _clear_login_failures(ip: str):
+    with _login_lock:
+        _login_failures.pop(ip, None)
+
+
+@app.before_request
+def _enforce_relay_auth():
+    """统一入口鉴权。
+
+    - /health、/login 放行（健康检查 / 面板登录页）
+    - 携带正确 X-Relay-Key 的后端 / Worker 请求放行
+    - 浏览器面板请求需通过签名 Cookie 校验（仅限 / 与 /api/*）
+    - 其余（含 /tg-api/*、/yt-api/*）一律 401
+    """
+    path = request.path
+    if path == "/health" or path == "/login":
+        return None
+
+    provided = request.headers.get("X-Relay-Key", "")
+    key = get_relay_api_key()
+    if provided and key and hmac.compare_digest(provided, key):
+        return None
+    if provided:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+
+    if (path == "/" or path.startswith("/api/")) and _is_panel_authenticated():
+        return None
+    if path == "/":
+        # 交给 panel() 决定是否跳转登录页
+        return None
+
+    return jsonify({"ok": False, "error": "unauthorized"}), 401
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1105,55 +1291,17 @@ def pipeline_config():
         "POSTGRES_DSN": POSTGRES_DSN,
         "OUTPUT_ROOT": "/tmp/output",
         "YOUTUBE_CHANNEL_NAME": channel,
+        "RELAY_API_KEY": get_relay_api_key(),
     }
 
     # 从 global_settings 读取全部全局共享配置（与后端 build_runtime_config 逻辑一致）
-    _bool_keys = frozenset({
-        "ENABLE_DEEPFILTER", "ENABLE_BGM_MIX", "ENABLE_DYNAMIC_VOLUME", "ENABLE_SPECTRAL_SHAPING",
-        "ENABLE_COVER_GENERATION", "ENABLE_SEO_GENERATION", "ENABLE_VIDEO_GENERATION",
-        "ENABLE_YOUTUBE_UPLOAD", "ENABLE_YOUTUBE_PODCAST_RUNTIME",
-        "ENABLE_YOUTUBE_PODCAST_UNIFIED_SHOW", "ENABLE_YOUTUBE_PODCAST_SPLIT_PLAYLIST",
-        "ENABLE_TG_AUDIO_CACHE", "ONLY_TG_CACHED_BOOKS", "TG_SERIAL_DOWNLOAD",
-        "SKIP_EXISTING", "FORCE_REPROCESS", "QUIET_RUNTIME_OUTPUT",
-        "CLEANUP_COMPLETED_SPLIT_STATES", "CLEANUP_INTERMEDIATE_FILES_AFTER_SUCCESS",
-        "PRIORITIZE_INTERRUPTED_BOOKS", "ENABLE_AUTO_INSTALL_OPENCC",
-        "ENABLE_YOUTUBE_TRADITIONAL_LOCALIZATION", "APPEND_TAGS_TO_TITLE", "APPEND_TAGS_TO_DESC",
-    })
-    _int_keys = frozenset({
-        "DOWNLOAD_WORKERS", "MAX_RETRIES", "MAX_PROCESS_COUNT", "DEEPFILTER_WORKERS",
-        "VOLUME_OFFSET_DB", "HIGHPASS_FREQ", "FADE_DURATION_MS", "MIN_VOLUME_DB",
-        "BGM_BASE_GAIN_DB", "BGM_DUCK_THRESHOLD_DB", "BGM_DUCK_THRESHOLD_OFFSET_DB",
-        "BGM_DUCK_RATIO", "BGM_DUCK_ATTACK_MS", "BGM_DUCK_RELEASE_MS",
-        "BGM_INTRO_OUTRO_SECONDS", "SEGMENT_DURATION_MINUTES",
-        "AI_CONNECT_TIMEOUT", "AI_TEXT_TIMEOUT", "AI_IMAGE_TIMEOUT", "AI_MAX_RETRIES",
-        "AUDIO_DOWNLOAD_CONNECT_TIMEOUT",
-        "AUDIO_DOWNLOAD_READ_TIMEOUT", "AUDIO_DOWNLOAD_MAX_RETRY_ATTEMPTS",
-        "AUDIO_DOWNLOAD_MAX_TOTAL_SECONDS", "AUDIO_DOWNLOAD_STUCK_LOG_INTERVAL_SECONDS",
-        "MIN_BOOK_DURATION_SECONDS", "YOUTUBE_PODCAST_IMAGE_SIZE",
-        "YOUTUBE_PODCAST_IMAGE_MAX_BYTES", "YOUTUBE_PODCAST_YT_RETRIES",
-        "YOUTUBE_DAILY_PUBLISH_LIMIT", "YOUTUBE_SCHEDULE_AFTER_HOURS",
-        "TG_DOWNLOAD_INTERVAL_SECONDS",
-    })
-    _float_keys = frozenset({
-        "REQUEST_DELAY", "STEREO_OFFSET", "LONG_AUDIO_SPLIT_TRIGGER_HOURS",
-        "LONG_AUDIO_PART_TARGET_HOURS", "YOUTUBE_PODCAST_AI_RETRY_BASE_SECONDS",
-        "YOUTUBE_PODCAST_YT_RETRY_BASE_SECONDS",
-    })
+    # 类型转换由共享注册表 pipeline/config_registry.py 统一处理（不再手抄键集合）
     for row in _fetch_all("SELECT setting_key, setting_value FROM public.global_settings"):
         key = row["setting_key"]
         val = row["setting_value"]
         if val is None:
             continue
-        if key in _bool_keys:
-            config[key] = str(val).strip().lower() in ("true", "1", "yes", "on")
-        elif key in _int_keys:
-            try: config[key] = int(val)
-            except (ValueError, TypeError): pass
-        elif key in _float_keys:
-            try: config[key] = float(val)
-            except (ValueError, TypeError): pass
-        else:
-            config[key] = val
+        config[key] = _coerce_config_value(key, val)
 
     # 合并频道级配置（从 channel_runtime_settings + channel_configs）
     if channel:
@@ -1168,16 +1316,7 @@ def pipeline_config():
                 if val is None:
                     continue
                 # channel_runtime_settings 存储为字符串，需与 global_settings 一样做类型转换
-                if key in _bool_keys:
-                    config[key] = str(val).strip().lower() in ("true", "1", "yes", "on")
-                elif key in _int_keys:
-                    try: config[key] = int(val)
-                    except (ValueError, TypeError): pass
-                elif key in _float_keys:
-                    try: config[key] = float(val)
-                    except (ValueError, TypeError): pass
-                else:
-                    config[key] = val
+                config[key] = _coerce_config_value(key, val)
         except Exception:
             pass
 
@@ -1206,6 +1345,7 @@ def test_config():
     return jsonify({
         "TELEGRAM_API_BASE": f"{relay_base}/tg-api",
         "YOUTUBE_OAUTH_BASE": f"{relay_base}/yt-api",
+        "RELAY_API_KEY": get_relay_api_key(),
         "TG_BOT_TOKEN": _fetch_global_setting("TG_BOT_TOKEN"),
         "AI_API_BASE_URL": _fetch_global_setting("AI_API_BASE_URL"),
         "AI_API_KEY": _fetch_global_setting("AI_API_KEY"),
@@ -1243,13 +1383,19 @@ def result_callback():
         return jsonify({"ok": False, "error": "缺少 job_id"}), 400
 
     try:
-        # 更新 hf_jobs
-        _execute(
+        # 更新 hf_jobs —— 栅栏写：仅当任务仍处于 processing 且归属该 Worker 时才写。
+        # Worker 直接写库为权威路径，此处仅作 Worker 写库失败时的兜底；
+        # 带栅栏可避免任务被超时重置（甚至被其他 Worker 接管）后，迟到的回调覆盖新状态。
+        updated_rows = _execute(
             """UPDATE public.hf_jobs
                SET status = %s, result = %s, error_message = %s, finished_at = now()
-               WHERE job_id = %s""",
-            (status, Jsonb(result) if result else None, error_message, job_id),
+               WHERE job_id = %s
+                 AND status = 'processing'
+                 AND (%s = '' OR worker_id = %s)""",
+            (status, Jsonb(result) if result else None, error_message, job_id, worker_id, worker_id),
         )
+        if not updated_rows:
+            logger.info("[回调] job=%s 已非本 Worker 的 processing（可能已终态或被重新入队），跳过 hf_jobs 写入", job_id)
 
         # 更新 books.status（流水线任务成功时）
         # 注意：不修改 book_status，它只反映 TG 章节状态（所有章节已DF降噪并上传TG），与 YouTube 上传无关
@@ -1261,31 +1407,26 @@ def result_callback():
 
                 # 安全网：确保 PROJECT_FLAG 写入 books.status（防重复处理）
                 # Worker 端已调用 _finalize_project_flag，这里作为兜底
-                # 读取频道配置的 PROJECT_FLAG
-                project_flag = ""
+                # 单条 UPDATE 原子完成“已存在判断 + 追加”，避免并发丢更新
                 ch_config = _fetch_channel_config(channel_name)
                 project_flag = str(ch_config.get("PROJECT_FLAG", "") or "").strip()
                 if not project_flag:
                     project_flag = channel_name  # 回退为频道名
 
                 if project_flag:
-                    # 读取当前 books.status
-                    book_row = _fetch_one(
-                        "SELECT status FROM public.books WHERE book_id = %s",
-                        (book_id,),
+                    updated = _fetch_one(
+                        """UPDATE public.books
+                              SET status = CASE WHEN status IS NULL OR btrim(status) = ''
+                                                THEN %s ELSE status || ',' || %s END,
+                                  updated_at = now()
+                            WHERE book_id = %s
+                              AND (status IS NULL OR btrim(status) = ''
+                                   OR position(',' || %s || ',' in ',' || status || ',') = 0)
+                        RETURNING status""",
+                        (project_flag, project_flag, book_id, project_flag),
                     )
-                    if book_row:
-                        existing_flags = _shared_normalize_text_items(book_row.get("status") or "")
-
-                        # 如果 PROJECT_FLAG 尚未在 status 中，追加写入
-                        if project_flag not in existing_flags:
-                            existing_flags.append(project_flag)
-                            new_status = ",".join(existing_flags)
-                            _execute(
-                                "UPDATE public.books SET status = %s, updated_at = now() WHERE book_id = %s",
-                                (new_status, book_id),
-                            )
-                            logger.info("[回调] 安全网写入 PROJECT_FLAG='%s' → books.status='%s' book=%s", project_flag, new_status, book_id)
+                    if updated:
+                        logger.info("[回调] 安全网写入 PROJECT_FLAG='%s' → books.status='%s' book=%s", project_flag, updated.get("status"), book_id)
 
         # 更新 Worker 业绩统计
         if worker_id:
@@ -1337,7 +1478,7 @@ _scheduler_runtime = {
 def _check_worker_health(worker_url: str) -> dict | None:
     """检查 Worker 健康状态，返回 {ok, free_slots, total_slots} 或 None。"""
     try:
-        resp = requests.get(f"{worker_url}/health", timeout=8)
+        resp = requests.get(f"{worker_url}/health", timeout=8, headers=relay_headers())
         if resp.status_code == 200:
             return resp.json()
     except Exception:
@@ -1348,7 +1489,7 @@ def _check_worker_health(worker_url: str) -> dict | None:
 def _fetch_worker_status(worker_url: str) -> dict | None:
     """获取 Worker 详细状态（/status 端点），包含当前任务、进度、槽位详情。"""
     try:
-        resp = requests.get(f"{worker_url}/status", timeout=10)
+        resp = requests.get(f"{worker_url}/status", timeout=10, headers=relay_headers())
         if resp.status_code == 200:
             return resp.json()
     except Exception:
@@ -1359,7 +1500,7 @@ def _fetch_worker_status(worker_url: str) -> dict | None:
 def _trigger_worker_process(worker_url: str) -> bool:
     """触发 Worker 认领并处理一个任务。"""
     try:
-        resp = requests.post(f"{worker_url}/process", timeout=30)
+        resp = requests.post(f"{worker_url}/process", timeout=30, headers=relay_headers())
         return resp.status_code == 200
     except Exception as e:
         logger.debug("触发 Worker %s 失败: %s", worker_url, e)
@@ -1367,17 +1508,36 @@ def _trigger_worker_process(worker_url: str) -> bool:
 
 
 def _reset_stuck_jobs():
-    """删除超时的 processing 任务。"""
+    """处理心跳超时的 processing 任务：改回 pending 重试，超过上限才置 failed。
+
+    判定依据为 COALESCE(heartbeat_at, claimed_at, created_at) 超过 stuck_timeout_m。
+    Worker 运行期间会每 60s 续约 heartbeat_at；不再直接 DELETE，保留任务记录与失败原因。
+    """
     try:
-        count = _execute(
-            """DELETE FROM public.hf_jobs
-               WHERE job_type = 'tg_cache_pipeline'
-                 AND status = 'processing'
-                 AND claimed_at < now() - make_interval(mins => %s)""",
-            (int(_cfg("stuck_timeout_m", STUCK_TIMEOUT_M)),),
+        timeout_m = int(_cfg("stuck_timeout_m", STUCK_TIMEOUT_M))
+        max_retries = max(1, int(_cfg("max_job_retries", 3)))
+        rows = _fetch_all(
+            """UPDATE public.hf_jobs
+                  SET retry_count = COALESCE(retry_count, 0) + 1,
+                      status = CASE WHEN COALESCE(retry_count, 0) + 1 >= %s THEN 'failed' ELSE 'pending' END,
+                      worker_id = NULL,
+                      claimed_at = NULL,
+                      heartbeat_at = NULL,
+                      finished_at = CASE WHEN COALESCE(retry_count, 0) + 1 >= %s THEN now() ELSE NULL END,
+                      error_message = CASE WHEN COALESCE(retry_count, 0) + 1 >= %s
+                                           THEN '心跳超时且已达最大重试次数，任务终止'
+                                           ELSE '心跳超时，任务已重新入队' END
+                WHERE job_type = 'tg_cache_pipeline'
+                  AND status = 'processing'
+                  AND COALESCE(heartbeat_at, claimed_at, created_at) < now() - make_interval(mins => %s)
+              RETURNING job_id, status""",
+            (max_retries, max_retries, max_retries, timeout_m),
         )
+        count = len(rows or [])
         if count > 0:
-            logger.info("[调度] 删除 %d 个超时任务", count)
+            requeued = sum(1 for r in rows if r.get("status") == "pending")
+            failed = count - requeued
+            logger.info("[调度] 心跳超时处理 %d 个任务：重新入队 %d，转失败 %d（max_retries=%d）", count, requeued, failed, max_retries)
         _scheduler_runtime["reset_count"] += count
         return count
     except Exception as e:
@@ -1620,7 +1780,7 @@ def api_redeploy_worker():
     if not worker_url:
         return jsonify({"ok": False, "error": "缺少 worker_url"}), 400
     try:
-        resp = requests.post(f"{worker_url}/redeploy", timeout=10)
+        resp = requests.post(f"{worker_url}/redeploy", timeout=10, headers=relay_headers())
         result = resp.json()
         logger.info("[重新部署] Worker %s: %s", worker_url, result.get("message", ""))
         return jsonify(result)
@@ -1638,7 +1798,7 @@ def api_redeploy_all():
     results = []
     for url in worker_urls:
         try:
-            resp = requests.post(f"{url}/redeploy", timeout=10)
+            resp = requests.post(f"{url}/redeploy", timeout=10, headers=relay_headers())
             r = resp.json()
             results.append({"url": url, "ok": r.get("ok", False), "message": r.get("message", r.get("error", ""))})
             logger.info("[重新部署] Worker %s: %s", url, r.get("message", ""))
@@ -1805,22 +1965,27 @@ def api_seed_jobs():
         )
     """
 
-    # 排除已有活跃 HF job 的书（避免重复投递）
+    # 排除本频道已有活跃 HF job 的书（按 (book_id, channel_name) 维度去重：
+    # 同一本书可以在不同频道同时/先后处理，互不屏蔽）
     query += """
         AND b.book_id NOT IN (
             SELECT book_id FROM public.hf_jobs
             WHERE job_type = 'tg_cache_pipeline' AND status IN ('pending', 'processing')
+              AND COALESCE(channel_name, '') = %s
         )
     """
+    params.append(channel)
 
-    # FORCE_REPROCESS=false 时，排除已有 done HF job 的书
+    # FORCE_REPROCESS=false 时，排除本频道已有 done HF job 的书
     if not force_reprocess:
         query += """
             AND b.book_id NOT IN (
                 SELECT book_id FROM public.hf_jobs
                 WHERE job_type = 'tg_cache_pipeline' AND status = 'done'
+                  AND COALESCE(channel_name, '') = %s
             )
         """
+        params.append(channel)
 
     books = _fetch_all(query, params)
 
@@ -1856,19 +2021,23 @@ def api_seed_jobs():
     inserted = 0
     for book in books:
         try:
+            # ON CONFLICT DO NOTHING 配合部分唯一索引 uq_hf_jobs_active_book_channel:
+            # 并发 seed 时同一 (book_id, channel_name) 只会留下一个活跃任务
             if config_overrides:
-                _execute(
+                written = _execute(
                     """INSERT INTO public.hf_jobs (job_type, book_id, channel_name, status, params)
-                       VALUES ('tg_cache_pipeline', %s, %s, 'pending', %s)""",
+                       VALUES ('tg_cache_pipeline', %s, %s, 'pending', %s)
+                       ON CONFLICT DO NOTHING""",
                     (book["book_id"], channel, Jsonb(config_overrides)),
                 )
             else:
-                _execute(
+                written = _execute(
                     """INSERT INTO public.hf_jobs (job_type, book_id, channel_name, status)
-                       VALUES ('tg_cache_pipeline', %s, %s, 'pending')""",
+                       VALUES ('tg_cache_pipeline', %s, %s, 'pending')
+                       ON CONFLICT DO NOTHING""",
                     (book["book_id"], channel),
                 )
-            inserted += 1
+            inserted += int(written or 0)
         except Exception as e:
             logger.warning("插入 hf_jobs 失败 book=%s: %s", book.get("book_id"), e)
 
@@ -1885,29 +2054,66 @@ def api_seed_jobs():
 
 @app.route("/", methods=["GET"])
 def panel():
-    """管理面板 HTML。"""
-    web_pwd = _cfg("web_password", "")
-    if web_pwd:
-        # 简单 cookie 认证
-        auth = request.cookies.get("relay_auth")
-        if auth != "ok":
-            return redirect("/login")
+    """管理面板 HTML（需登录）。"""
+    web_pwd = _effective_web_password()
+    if not web_pwd:
+        return Response(
+            "面板密码未配置（relay_config.web_password / WEB_PASSWORD），已拒绝访问。",
+            status=403,
+            content_type="text/plain; charset=utf-8",
+        )
+    if not _is_panel_authenticated():
+        return redirect("/login")
 
     return Response(_PANEL_HTML, content_type="text/html; charset=utf-8")
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    web_pwd = _cfg("web_password", "")
+    web_pwd = _effective_web_password()
     if not web_pwd:
+        return Response(
+            "面板密码未配置，无法登录。",
+            status=403,
+            content_type="text/plain; charset=utf-8",
+        )
+    if _is_panel_authenticated():
         return redirect("/")
     if request.method == "POST":
+        ip = request.remote_addr or "unknown"
+        if _login_rate_limited(ip):
+            return Response(
+                _LOGIN_HTML.replace(
+                    "<form",
+                    '<div style="color:#f87171;margin-bottom:10px">失败次数过多，请 5 分钟后再试</div><form',
+                    1,
+                ),
+                status=429,
+                content_type="text/html; charset=utf-8",
+            )
         pwd = request.form.get("password", "")
-        if pwd == web_pwd:
+        if pwd and hmac.compare_digest(pwd.encode("utf-8"), web_pwd.encode("utf-8")):
+            _clear_login_failures(ip)
             resp = redirect("/")
-            resp.set_cookie("relay_auth", "ok", max_age=86400, httponly=True)
+            resp.set_cookie(
+                "relay_auth",
+                _make_panel_token(86400),
+                max_age=86400,
+                httponly=True,
+                samesite="Lax",
+                secure=_cookie_secure(),
+            )
             return resp
-        return Response(_LOGIN_HTML, content_type="text/html; charset=utf-8")
+        _record_login_failure(ip)
+        return Response(
+            _LOGIN_HTML.replace(
+                "<form",
+                '<div style="color:#f87171;margin-bottom:10px">密码错误</div><form',
+                1,
+            ),
+            status=401,
+            content_type="text/html; charset=utf-8",
+        )
     return Response(_LOGIN_HTML, content_type="text/html; charset=utf-8")
 
 

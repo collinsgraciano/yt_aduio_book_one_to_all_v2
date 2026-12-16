@@ -25,7 +25,7 @@ from psycopg import sql
 
 from ..database import fetch_one, fetch_all, execute as db_execute
 from .shared import get_vps_relay_url as _get_vps_relay_url
-from .shared import get_cached_external_status
+from .shared import get_cached_external_status, relay_auth_headers
 
 router = APIRouter(prefix="/api/tasks-hf", tags=["HF外包任务"])
 logger = logging.getLogger(__name__)
@@ -66,6 +66,7 @@ def seed_jobs(body: SeedJobsRequest):
             f"{relay_url}/api/seed-jobs",
             json=seed_payload,
             timeout=_RELAY_TIMEOUT,
+            headers=relay_auth_headers(),
         )
         return resp.json()
     except requests.exceptions.ConnectionError as e:
@@ -76,143 +77,12 @@ def seed_jobs(body: SeedJobsRequest):
 
 @router.post("/seed-direct")
 def seed_jobs_direct(body: SeedJobsRequest):
-    """直接写入 hf_jobs 队列（不经过 VPS 中继，直接操作数据库）。
+    """写入 hf_jobs 队列（保留的旧端点，行为与 /seed 完全一致）。
 
-    筛选所有章节均已上传 TG 的完整书，写入 hf_jobs 表。
-    读取频道运行配置（TARGET_CATEGORY, PROJECT_FLAG, MAX_PROCESS_COUNT）进行过滤。
-    适用于 VPS 中继不可用但数据库可直连的场景。
+    筛选逻辑只保留 VPS 中继 /api/seed-jobs 一份实现（按频道维度去重 +
+    ON CONFLICT DO NOTHING 幂等插入），本端点直接转发，避免两套 SQL 漂移。
     """
-    channel = body.channel_name.strip()
-    if not channel:
-        return {"ok": False, "error": "缺少 channel_name"}
-
-    # 读取频道级配置
-    ch_config_row = fetch_one(
-        sql.SQL("SELECT config_json FROM public.channel_configs WHERE channel_name = %s"),
-        (channel,),
-    )
-    ch_config = {}
-    if ch_config_row and ch_config_row.get("config_json"):
-        import json
-        cfg_json = ch_config_row["config_json"]
-        if isinstance(cfg_json, str):
-            cfg_json = json.loads(cfg_json)
-        if isinstance(cfg_json, dict):
-            ch_config = cfg_json
-
-    # category：请求体优先，否则用 config_overrides 中的 TARGET_CATEGORY，最后用频道配置
-    override_category = ""
-    if body.config_overrides:
-        override_category = str(body.config_overrides.get("TARGET_CATEGORY", "") or "").strip()
-    category = body.category or override_category or ch_config.get("TARGET_CATEGORY", "") or ""
-
-    # PROJECT_FLAG：config_overrides 优先，频道配置次之，空时回退为频道名
-    if body.config_overrides and body.config_overrides.get("PROJECT_FLAG"):
-        project_flag = str(body.config_overrides["PROJECT_FLAG"] or "").strip()
-    else:
-        project_flag = str(ch_config.get("PROJECT_FLAG", "") or "").strip()
-    if not project_flag:
-        project_flag = channel
-
-    # MAX_PROCESS_COUNT：config_overrides 优先，频道配置次之
-    if body.config_overrides and body.config_overrides.get("MAX_PROCESS_COUNT") is not None:
-        try:
-            max_process_count = int(body.config_overrides["MAX_PROCESS_COUNT"] or 0)
-        except (ValueError, TypeError):
-            max_process_count = 0
-    else:
-        try:
-            max_process_count = int(ch_config.get("MAX_PROCESS_COUNT", 0) or 0)
-        except (ValueError, TypeError):
-            max_process_count = 0
-
-    # 读取全局配置中的 FORCE_REPROCESS
-    from ..services.config_service import get_global_setting
-    force_reprocess = str(get_global_setting("FORCE_REPROCESS") or "").strip().lower() in ("true", "1", "yes", "on")
-
-    # 查询所有章节均已上传 TG 的完整书
-    query = """
-        SELECT b.book_id, b.book_name, b.category, b.status
-        FROM public.books b
-        WHERE 1=1
-    """
-    params = []
-    if category:
-        query += " AND b.category = %s"
-        params.append(category)
-
-    query += """
-        AND NOT (COALESCE(b.tags, ARRAY[]::text[]) @> ARRAY['bad'])
-        AND b.book_id IN (
-            SELECT book_id FROM public.audiobook_chapters
-            GROUP BY book_id
-            HAVING COUNT(*) = COUNT(
-                CASE WHEN upload_status = 'uploaded'
-                     AND telegram_file_id IS NOT NULL
-                     AND telegram_file_id != ''
-                THEN 1 END
-            )
-        )
-        AND b.book_id NOT IN (
-            SELECT book_id FROM public.hf_jobs
-            WHERE job_type = 'tg_cache_pipeline' AND status IN ('pending', 'processing')
-        )
-    """
-
-    if not force_reprocess:
-        query += """
-            AND b.book_id NOT IN (
-                SELECT book_id FROM public.hf_jobs
-                WHERE job_type = 'tg_cache_pipeline' AND status = 'done'
-            )
-        """
-
-    books = fetch_all(sql.SQL(query), params)
-
-    # PROJECT_FLAG 过滤（Python 端，与本机 pipeline 逻辑一致）
-    if not force_reprocess and project_flag:
-        filtered = []
-        for book in books:
-            status_str = book.get("status") or ""
-            if status_str.startswith("{") and status_str.endswith("}"):
-                inner = status_str[1:-1].strip()
-                existing_flags = set(s.strip().strip('"') for s in inner.split(",")) if inner else set()
-            else:
-                existing_flags = set(s.strip() for s in status_str.split(",")) if status_str.strip() else set()
-            if project_flag not in existing_flags:
-                filtered.append(book)
-        logger.info("[HF外包] PROJECT_FLAG 过滤：%d → %d 本", len(books), len(filtered))
-        books = filtered
-
-    # MAX_PROCESS_COUNT 限制（随机选取，避免每次都投递同一批书）
-    if max_process_count > 0 and len(books) > max_process_count:
-        import random
-        random.shuffle(books)
-        logger.info("[HF外包] MAX_PROCESS_COUNT 限制：%d → %d 本（随机选取）", len(books), max_process_count)
-        books = books[:max_process_count]
-
-    inserted = 0
-    for book in books:
-        try:
-            if body.config_overrides:
-                from psycopg.types.json import Jsonb
-                db_execute(
-                    sql.SQL("""INSERT INTO public.hf_jobs (job_type, book_id, channel_name, status, params)
-                       VALUES ('tg_cache_pipeline', %s, %s, 'pending', %s)"""),
-                    (book["book_id"], channel, Jsonb(body.config_overrides)),
-                )
-            else:
-                db_execute(
-                    sql.SQL("""INSERT INTO public.hf_jobs (job_type, book_id, channel_name, status)
-                       VALUES ('tg_cache_pipeline', %s, %s, 'pending')"""),
-                    (book["book_id"], channel),
-                )
-            inserted += 1
-        except Exception as e:
-            logger.warning("插入 hf_jobs 失败 book=%s: %s", book.get("book_id"), e)
-
-    logger.info("[HF外包] 频道=%s category=%s 筛选 %d 本 TG缓存完整书，写入 %d 个任务 (overrides=%s)", channel, category or "(全部)", len(books), inserted, bool(body.config_overrides))
-    return {"ok": True, "inserted": inserted, "total_candidates": len(books)}
+    return seed_jobs(body)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -318,7 +188,7 @@ def scheduler_start():
     if not relay_url:
         return {"ok": False, "error": "未配置 VPS_RELAY_URL"}
     try:
-        resp = requests.post(f"{relay_url}/api/scheduler/start", timeout=_RELAY_TIMEOUT)
+        resp = requests.post(f"{relay_url}/api/scheduler/start", timeout=_RELAY_TIMEOUT, headers=relay_auth_headers())
         return resp.json()
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -331,7 +201,7 @@ def scheduler_stop():
     if not relay_url:
         return {"ok": False, "error": "未配置 VPS_RELAY_URL"}
     try:
-        resp = requests.post(f"{relay_url}/api/scheduler/stop", timeout=_RELAY_TIMEOUT)
+        resp = requests.post(f"{relay_url}/api/scheduler/stop", timeout=_RELAY_TIMEOUT, headers=relay_auth_headers())
         return resp.json()
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -344,7 +214,7 @@ def reset_stuck():
     if not relay_url:
         return {"ok": False, "error": "未配置 VPS_RELAY_URL"}
     try:
-        resp = requests.post(f"{relay_url}/api/reset-stuck", timeout=_RELAY_TIMEOUT)
+        resp = requests.post(f"{relay_url}/api/reset-stuck", timeout=_RELAY_TIMEOUT, headers=relay_auth_headers())
         return resp.json()
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -409,6 +279,7 @@ def delete_pending(channel_name: str = ""):
                 f"{relay_url}/api/delete-pending",
                 json={"channel_name": channel_name} if channel_name else {},
                 timeout=_RELAY_TIMEOUT,
+                headers=relay_auth_headers(),
             )
             return resp.json()
         except Exception as e:
@@ -442,7 +313,7 @@ def relay_status(force: bool = False):
 
     def _fetch():
         try:
-            resp = requests.get(f"{relay_url}/api/status", timeout=_RELAY_TIMEOUT)
+            resp = requests.get(f"{relay_url}/api/status", timeout=_RELAY_TIMEOUT, headers=relay_auth_headers())
             return resp.json()
         except Exception as e:
             return {"ok": False, "error": str(e)}
@@ -463,6 +334,7 @@ def trigger_worker(worker_url: str = ""):
             f"{relay_url}/api/trigger",
             json={"worker_url": worker_url},
             timeout=_RELAY_TIMEOUT,
+            headers=relay_auth_headers(),
         )
         return resp.json()
     except Exception as e:

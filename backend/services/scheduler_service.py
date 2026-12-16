@@ -552,7 +552,7 @@ def clone_scheduled_tasks(schedule_ids: list[int], limit: int = _BATCH_LIMIT) ->
 
 
 def run_scheduled_task_now(schedule_id: int) -> dict:
-    """手动触发定时任务（不影响下次调度时间）。"""
+    """手动触发定时任务（不改变 next_run_at，不打乱既有调度排期）。"""
     existing = fetch_one(
         sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"),
         (schedule_id,),
@@ -560,7 +560,7 @@ def run_scheduled_task_now(schedule_id: int) -> dict:
     if not existing:
         raise ValueError(f"定时任务 {schedule_id} 不存在")
 
-    result = _execute_scheduled_task(existing)
+    result = _execute_scheduled_task(existing, manual=True)
     return {
         "schedule_id": schedule_id,
         "channel_name": existing["channel_name"],
@@ -572,10 +572,12 @@ def run_scheduled_task_now(schedule_id: int) -> dict:
 # 执行逻辑
 # ═══════════════════════════════════════════════════════════
 
-def _execute_scheduled_task(task: dict) -> dict:
+def _execute_scheduled_task(task: dict, manual: bool = False) -> dict:
     """执行单个定时任务 — 调用 HF 外包投递。
 
     优先使用 VPS 中继（seed），失败时回退到直写数据库（seed-direct）。
+    manual=True 表示手动触发：只更新最近一次执行结果，不改写 next_run_at / last_run_at，
+    避免手动执行提前/跳过正式调度。
     """
     schedule_id = task["schedule_id"]
     channel_name = task["channel_name"]
@@ -613,10 +615,12 @@ def _execute_scheduled_task(task: dict) -> dict:
                 seed_payload = {"channel_name": channel_name, "category": category}
                 if config_overrides:
                     seed_payload["config_overrides"] = config_overrides
+                from ..api.shared import relay_auth_headers
                 resp = requests.post(
                     f"{relay_url}/api/seed-jobs",
                     json=seed_payload,
                     timeout=30,
+                    headers=relay_auth_headers(),
                 )
                 result = resp.json()
                 if not result.get("ok", False):
@@ -635,15 +639,35 @@ def _execute_scheduled_task(task: dict) -> dict:
         status = "success" if result.get("ok", result.get("inserted", 0) >= 0) else "failed"
         message = f"投递 {result.get('inserted', 0)} 个任务" if result.get("ok") else result.get("error", "未知结果")
 
-        _record_run_result(schedule_id, status, message)
-        logger.info("[定时任务 %s] 完成: %s", schedule_id, message)
+        if manual:
+            _record_manual_run_result(schedule_id, status, message)
+        else:
+            _record_run_result(schedule_id, status, message)
+        logger.info("[定时任务 %s] 完成%s: %s", schedule_id, "（手动）" if manual else "", message)
         return result
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {e}"
-        _record_run_result(schedule_id, "failed", error_msg[:500])
+        if manual:
+            _record_manual_run_result(schedule_id, "failed", error_msg[:500])
+        else:
+            _record_run_result(schedule_id, "failed", error_msg[:500])
         logger.error("[定时任务 %s] 执行失败: %s", schedule_id, error_msg)
         return {"ok": False, "error": error_msg}
+
+
+def _record_manual_run_result(schedule_id: int, status: str, message: str):
+    """手动触发的执行结果：只更新状态/消息，不改动 last_run_at 与 next_run_at。"""
+    execute(
+        sql.SQL("""
+            UPDATE public.scheduled_tasks
+            SET last_run_status = %s,
+                last_run_message = %s,
+                updated_at = now()
+            WHERE schedule_id = %s
+        """),
+        (status, f"[手动] {message}", schedule_id),
+    )
 
 
 def _record_run_result(schedule_id: int, status: str, message: str):
@@ -668,6 +692,7 @@ def _record_run_result(schedule_id: int, status: str, message: str):
                 last_run_status = %s,
                 last_run_message = %s,
                 next_run_at = %s,
+                claimed_at = NULL,
                 updated_at = now()
             WHERE schedule_id = %s
         """),
@@ -706,11 +731,11 @@ def _check_and_run_due_tasks():
     """
     now = datetime.now(timezone.utc)
 
-    # 原子认领：将到期任务的 next_run_at 置 NULL，防止下一次扫描重复拾取
+    # 原子认领：将到期任务的 next_run_at 置 NULL 并记录 claimed_at（用于崩溃后补跑）
     claimed = fetch_all(
         sql.SQL("""
             UPDATE public.scheduled_tasks
-            SET next_run_at = NULL, updated_at = now()
+            SET next_run_at = NULL, claimed_at = now(), updated_at = now()
             WHERE is_enabled = true AND next_run_at IS NOT NULL AND next_run_at <= %s
             RETURNING *
         """),
@@ -764,10 +789,25 @@ def stop_scheduler():
 # ═══════════════════════════════════════════════════════════
 
 def refresh_next_run_times():
-    """为所有缺少 next_run_at 的启用任务计算下次运行时间。
+    """启动时修复定时任务的 next_run_at。
 
-    在应用启动时调用，确保迁移后或重启后任务能正常调度。
+    1. 上一次已认领（claimed_at 非空）但未完成记录（next_run_at 为 NULL）的任务：
+       说明进程在执行过程中崩溃/重启，丢失了本次调度 → 立即补跑（next_run_at = now()）。
+    2. 其余缺少 next_run_at 的启用任务按规则重新计算。
     """
+    try:
+        recovered = execute(
+            sql.SQL("""
+                UPDATE public.scheduled_tasks
+                SET next_run_at = now(), updated_at = now()
+                WHERE is_enabled = true AND next_run_at IS NULL AND claimed_at IS NOT NULL
+            """)
+        )
+        if recovered:
+            logger.warning("[启动修复] %d 个定时任务在上次执行中被中断，已安排立即补跑", recovered)
+    except Exception as e:
+        logger.warning("恢复被中断的定时任务失败: %s", e)
+
     tasks = fetch_all(
         sql.SQL("SELECT schedule_id, cron_expr, schedule_mode, random_start, random_end FROM public.scheduled_tasks WHERE is_enabled = true AND next_run_at IS NULL")
     )

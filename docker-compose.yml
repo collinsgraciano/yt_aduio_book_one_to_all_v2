@@ -15,7 +15,8 @@ services:
     environment:
       POSTGRES_DB: audiobook
       POSTGRES_USER: audiobook_app
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_strong_password}
+      # 必须在 .env 中显式提供，仓库不保留默认密码
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
@@ -43,10 +44,11 @@ services:
       - 8.8.8.8
       - 1.1.1.1
     environment:
-      - DATABASE_URL=postgresql://audiobook_app:${POSTGRES_PASSWORD:-changeme_strong_password}@postgres:5432/audiobook
-      - SECRET_KEY=${SECRET_KEY:-dev_secret_key_change_in_production}
+      - DATABASE_URL=postgresql://audiobook_app:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@postgres:5432/audiobook
+      - SECRET_KEY=${SECRET_KEY:?请在 .env 中设置 SECRET_KEY}
       - BASE_URL=${BASE_URL:-http://localhost:59386}
-      - APP_PASSWORD=${APP_PASSWORD:-inriynisse}
+      - APP_PASSWORD=${APP_PASSWORD:?请在 .env 中设置 APP_PASSWORD}
+      - COOKIE_SECURE=${COOKIE_SECURE:-false}
       - OUTPUT_ROOT=/data/output
       - MUSIC_DIR=/data/music
       - UVICORN_WORKERS=1
@@ -55,7 +57,6 @@ services:
     volumes:
       - output_data:/data/output
       - ./data/music:/data/music
-      - ./pipeline:/app/pipeline:ro
       - ./data/deepfilter:/opt/deepfilter
       - ./backups:/app/backups
       - ./.env:/app/.env:ro
@@ -64,6 +65,12 @@ services:
       - "59386:59386"
     networks:
       - audiobook_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:59386/api/system/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     deploy:
       resources:
         limits:
@@ -77,17 +84,18 @@ services:
   # ─── HF 中继调度器（与 Web 服务共用同一 PostgreSQL）───
   vps-relay:
     build:
-      context: hf_workers/vps_relay
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: hf_workers/vps_relay/Dockerfile
     container_name: hf-vps-relay
     restart: always
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      - POSTGRES_DSN=postgresql://audiobook_app:${POSTGRES_PASSWORD:-changeme_strong_password}@postgres:5432/audiobook
+      - POSTGRES_DSN=postgresql://audiobook_app:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@postgres:5432/audiobook
       - WORKER_URLS=${WORKER_URLS:-}
       - WEB_PASSWORD=${RELAY_WEB_PASSWORD:-}
+      - RELAY_API_KEY=${RELAY_API_KEY:-}
       - WEB_PORT=38080
       - CHECK_INTERVAL=15
       - STUCK_TIMEOUT_M=1440

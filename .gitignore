@@ -51,3 +51,7 @@ data/
 output/
 music/
 下载掌阅有声书到tg/
+# Local tooling
+.codely-cli/
+.workbuddy/
+CODELY.md

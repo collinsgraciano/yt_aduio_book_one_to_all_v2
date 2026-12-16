@@ -171,6 +171,7 @@ def _run_pipeline_in_thread(task_id: str, channel_name: str, runtime_config: dic
 
         from pipeline.config import apply_runtime_config
         from pipeline.pipeline import run_pipeline
+        from pipeline.stop import is_stop_signal
 
         # 注入数据库连接串
         from .config_service import resolve_postgres_dsn
@@ -203,7 +204,7 @@ def _run_pipeline_in_thread(task_id: str, channel_name: str, runtime_config: dic
         if isinstance(serializable_result, dict):
             pipeline_stop_reason = str(serializable_result.get("stop_reason", "") or "")
 
-        if pipeline_stop_reason == "用户手动停止" or check_stop_flag(task_id):
+        if is_stop_signal(pipeline_stop_reason) or check_stop_flag(task_id):
             update_task_status(
                 task_id, "cancelled",
                 result_json=serializable_result if serializable_result else None,
@@ -456,6 +457,33 @@ def _auto_cancel_stale_stopping():
         """),
         (_STOPPING_TIMEOUT_SECONDS,),
     )
+
+
+def recover_interrupted_tasks() -> dict:
+    """应用启动时恢复被进程重启中断的 run_tasks。
+
+    任务线程存在于 Web 进程内，进程退出后线程不复存在；
+    状态为 queued/running/stopping 的记录若保留，create_task 会因
+    「该频道已有运行中任务」永久拒绝新任务。启动时统一标记为 failed。
+    """
+    rows = fetch_all(
+        sql.SQL("SELECT task_id FROM public.run_tasks WHERE status IN ('queued', 'running', 'stopping')")
+    )
+    if not rows:
+        return {"recovered": 0}
+    count = execute(
+        sql.SQL("""
+            UPDATE public.run_tasks
+            SET status = 'failed',
+                finished_at = COALESCE(finished_at, now()),
+                updated_at = now(),
+                error_msg = COALESCE(NULLIF(error_msg, ''), '服务重启中断：应用重启导致任务线程终止，请重新创建任务（已完成的断点会从 book_processing_states 续跑）'),
+                stop_reason = COALESCE(stop_reason, '服务重启中断')
+            WHERE status IN ('queued', 'running', 'stopping')
+        """)
+    )
+    logger.warning("[启动恢复] 发现 %d 个被重启中断的遗留任务，已标记为 failed", len(rows))
+    return {"recovered": count if count is not None else len(rows), "task_ids": [r["task_id"] for r in rows]}
 
 
 def update_task_status(task_id: str, status: str, **kwargs):

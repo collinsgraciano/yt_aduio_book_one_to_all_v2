@@ -411,7 +411,7 @@ def _tg_get_file_path(
 
     for attempt in range(1, max_retries + 1):
         try:
-            resp = requests.get(api_url, params={"file_id": file_id}, timeout=30)
+            resp = requests.get(api_url, params={"file_id": file_id}, timeout=30, headers=cfg.relay_headers())
             data = resp.json()
             if resp.status_code == 200 and data.get("ok"):
                 file_path = data["result"].get("file_path", "")
@@ -754,7 +754,7 @@ def _download_file_content(
             return {"ok": False, "error": "用户手动停止", "file_size": 0}
 
         try:
-            with requests.get(download_url, stream=True, timeout=120) as resp:
+            with requests.get(download_url, stream=True, timeout=120, headers=cfg.relay_headers()) as resp:
                 if resp.status_code != 200:
                     raise Exception(f"下载 HTTP {resp.status_code}")
 

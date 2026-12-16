@@ -16,23 +16,26 @@ import os
 import sys
 import json
 import time
+import hmac
 import shutil
+import hashlib
 import zipfile
 import tempfile
 import logging
 import threading
 import traceback
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 
 import requests
 import psycopg
 from psycopg.types.json import Jsonb
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, jsonify, Response, redirect
 
 # 共享工具
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shared import upsert_worker_stats as _shared_upsert_worker_stats, normalize_text_items as _shared_normalize_text_items
+from shared import upsert_worker_stats as _shared_upsert_worker_stats
 
 # ═══════════════════════════════════════════════════════════
 # 配置
@@ -40,6 +43,7 @@ from shared import upsert_worker_stats as _shared_upsert_worker_stats, normalize
 
 POSTGRES_DSN = os.environ.get("POSTGRES_DSN", "")
 VPS_RELAY_URL = os.environ.get("VPS_RELAY_URL", "").rstrip("/")
+RELAY_API_KEY = os.environ.get("RELAY_API_KEY", "").strip()
 PIPELINE_SLOTS = int(os.environ.get("PIPELINE_SLOTS", "1"))
 TEST_SLOTS = int(os.environ.get("TEST_SLOTS", "1"))
 WORKER_ID = f"hf_{uuid.uuid4().hex[:8]}"
@@ -66,11 +70,80 @@ app = Flask(__name__)
 # 屏蔽 werkzeug 每次请求的 INFO 日志（GET / HTTP/1.1 200 等干扰信息）
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
+
+# ═══════════════════════════════════════════════════════════
+# 鉴权 — 共享密钥（X-Relay-Key）+ 面板签名 Cookie
+# ═══════════════════════════════════════════════════════════
+
+def _relay_headers() -> dict:
+    """Worker 主动调用 VPS 中继时携带的鉴权头。"""
+    return {"X-Relay-Key": RELAY_API_KEY} if RELAY_API_KEY else {}
+
+
+def _worker_panel_token(ttl_seconds: int = 86400) -> str:
+    exp = int(time.time()) + int(ttl_seconds)
+    sig = hmac.new(RELAY_API_KEY.encode("utf-8"), str(exp).encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def _verify_worker_panel_token(token: str) -> bool:
+    if not token or "." not in token or not RELAY_API_KEY:
+        return False
+    exp_s, _, sig = token.partition(".")
+    try:
+        exp = int(exp_s)
+    except ValueError:
+        return False
+    if exp < time.time():
+        return False
+    expected = hmac.new(RELAY_API_KEY.encode("utf-8"), exp_s.encode("ascii"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+# 允许浏览器面板（签名 Cookie）访问的路径；/process、/run-sync 必须携带 X-Relay-Key
+_WORKER_PANEL_PATHS = frozenset({
+    "/", "/status", "/batch-status", "/bgm-status",
+    "/process-batch", "/batch-stop", "/refresh-config",
+    "/test-relay", "/sync-bgm", "/redeploy",
+})
+
+
+@app.before_request
+def _enforce_worker_auth():
+    """统一入口鉴权。
+
+    - /health 公开（调度器健康检查）
+    - 携带正确 X-Relay-Key 的请求放行（中继调度、后端转发测试）
+    - 面板路径可用签名 Cookie 访问（浏览器调试面板）
+    - 其余一律 401（未配置 RELAY_API_KEY 时同样拒绝，避免裸奔）
+    """
+    path = request.path
+    if path == "/health" or path == "/login":
+        return None
+
+    provided = request.headers.get("X-Relay-Key", "")
+    if provided and RELAY_API_KEY and hmac.compare_digest(provided, RELAY_API_KEY):
+        return None
+    if provided:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+
+    if path in _WORKER_PANEL_PATHS and _verify_worker_panel_token(request.cookies.get("worker_auth", "")):
+        return None
+    if path == "/":
+        # 交给 panel() 决定跳转登录页
+        return None
+
+    return jsonify({"ok": False, "error": "unauthorized"}), 401
+
 # ═══════════════════════════════════════════════════════════
 # 双槽位管理 — pipeline 与 test 独立计数，互不阻塞
 # ═══════════════════════════════════════════════════════════
 
 _lock = threading.Lock()
+
+# 正在处理中的流水线任务 ID（供心跳线程续约 heartbeat_at）
+_active_job_ids: set[int] = set()
+_HEARTBEAT_INTERVAL_S = 60
 
 # ── 流水线槽位 ──
 _pipeline_slots_in_use = 0
@@ -89,9 +162,51 @@ _test_current_progress: str = ""
 ALL_JOB_TYPES = ("tg_cache_pipeline", "test_ai", "test_upload", "test_tg_download", "test_bgm")
 TEST_JOB_TYPES = ("test_ai", "test_upload", "test_tg_download", "test_bgm")
 
+try:
+    from psycopg_pool import ConnectionPool as _ConnectionPool
+except Exception:  # psycopg_pool 未安装时回退为每次新建连接
+    _ConnectionPool = None
 
+_conn_pool = None
+_conn_pool_lock = threading.Lock()
+
+
+def _get_pool():
+    """懒初始化连接池（进程内单例；初始化失败时返回 None 走直连回退）。"""
+    global _conn_pool
+    if _ConnectionPool is None or not POSTGRES_DSN:
+        return None
+    if _conn_pool is not None:
+        return _conn_pool
+    with _conn_pool_lock:
+        if _conn_pool is None:
+            try:
+                _conn_pool = _ConnectionPool(
+                    conninfo=POSTGRES_DSN,
+                    min_size=1,
+                    max_size=max(1, int(os.environ.get("WORKER_DB_POOL_MAX", "4"))),
+                    timeout=10,
+                    open=True,
+                    name="unified_worker",
+                )
+            except Exception as e:
+                logger.warning("[DB] 初始化连接池失败，回退为每次新建连接: %s", e)
+                return None
+        return _conn_pool
+
+
+@contextmanager
 def _get_conn():
-    return psycopg.connect(POSTGRES_DSN, autocommit=False)
+    """获取 PostgreSQL 连接（优先复用连接池；正常退出时提交事务）。"""
+    if not POSTGRES_DSN:
+        raise RuntimeError("POSTGRES_DSN 未配置")
+    pool = _get_pool()
+    if pool is not None:
+        with pool.connection() as conn:
+            yield conn
+    else:
+        with psycopg.connect(POSTGRES_DSN, autocommit=False) as conn:
+            yield conn
 
 
 def _claim_next_pipeline_job() -> dict | None:
@@ -100,7 +215,7 @@ def _claim_next_pipeline_job() -> dict | None:
         with conn.cursor() as cur:
             cur.execute(
                 """UPDATE public.hf_jobs
-                   SET status = 'processing', worker_id = %s, claimed_at = now()
+                   SET status = 'processing', worker_id = %s, claimed_at = now(), heartbeat_at = now()
                    WHERE ctid IN (
                        SELECT ctid FROM public.hf_jobs
                        WHERE job_type = 'tg_cache_pipeline' AND status = 'pending'
@@ -136,17 +251,44 @@ def _fetch_book_record(book_id: str) -> dict | None:
             return dict(zip(colnames, row))
 
 
-def _record_result(job_id: int, status: str, result: dict, error_message: str = ""):
-    """写回 hf_jobs 结果。"""
+def _record_result(job_id: int, status: str, result: dict, error_message: str = "") -> int:
+    """写回 hf_jobs 结果（带栅栏）。
+
+    仅当该任务此刻仍归属本 Worker 且处于 processing 时才写入，
+    避免任务已被心跳超时重置（甚至被其他 Worker 接管）后，旧结果覆盖新状态。
+    返回受影响行数，0 表示本次结果被栅栏丢弃。
+    """
     with _get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """UPDATE public.hf_jobs
                    SET status = %s, result = %s, error_message = %s, finished_at = now()
-                   WHERE job_id = %s""",
-                (status, Jsonb(result) if result else None, error_message, job_id),
+                   WHERE job_id = %s AND status = 'processing' AND worker_id = %s""",
+                (status, Jsonb(result) if result else None, error_message, job_id, WORKER_ID),
             )
+            rowcount = cur.rowcount
         conn.commit()
+    return rowcount
+
+
+def _heartbeat_loop():
+    """定期为正在处理的流水线任务续约 heartbeat_at，避免被中继误判为超时。"""
+    while True:
+        try:
+            with _lock:
+                ids = list(_active_job_ids)
+            if ids:
+                with _get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE public.hf_jobs SET heartbeat_at = now() "
+                            "WHERE job_id = ANY(%s) AND status = 'processing' AND worker_id = %s",
+                            (ids, WORKER_ID),
+                        )
+                    conn.commit()
+        except Exception as e:
+            logger.debug("[心跳] 续约失败: %s", e)
+        time.sleep(_HEARTBEAT_INTERVAL_S)
 
 
 def _update_book_status(book_id: str, status: str):
@@ -163,38 +305,39 @@ def _update_book_status(book_id: str, status: str):
 def _finalize_project_flag(book_record: dict, result, book_name: str, project_flag: str):
     """任务成功后，将 PROJECT_FLAG 写入 books.status（防止重复处理）。
 
-    与本机 pipeline 的 finalize_successful_book_for_project 逻辑一致：
-    读取当前 status，追加 PROJECT_FLAG（如尚未包含），写回数据库。
+    用单条 UPDATE 在数据库内原子完成“判断是否已存在 + 追加”（逗号分隔标志集合），
+    与 pipeline.db.append_book_status_flag_atomic 语义一致，避免读出-追加-写回的并发丢更新。
     """
-    if not project_flag:
+    flag = str(project_flag or "").strip()
+    if not flag:
         logger.warning("[完成] PROJECT_FLAG 为空，跳过 books.status 更新: %s", book_name)
         return
 
     try:
-        existing_status = book_record.get("status") or ""
-        existing_flags = _shared_normalize_text_items(existing_status)
-
-        # 如果 PROJECT_FLAG 已在 status 中，无需重复写入
-        if project_flag in existing_flags:
-            logger.info("[完成] books.status 已含 PROJECT_FLAG='%s'，跳过: %s", project_flag, book_name)
-            return
-
-        # 追加 PROJECT_FLAG
-        existing_flags.append(project_flag)
-        new_status = ",".join(existing_flags)
-
+        from psycopg.rows import dict_row
+        book_id = str(book_record["book_id"])
         with _get_conn() as conn:
-            with conn.cursor() as cur:
+            with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
-                    "UPDATE public.books SET status = %s, updated_at = now() WHERE book_id = %s",
-                    (new_status, str(book_record["book_id"])),
+                    """UPDATE public.books
+                          SET status = CASE WHEN status IS NULL OR btrim(status) = ''
+                                            THEN %s ELSE status || ',' || %s END,
+                              updated_at = now()
+                        WHERE book_id = %s
+                          AND (status IS NULL OR btrim(status) = ''
+                               OR position(',' || %s || ',' in ',' || status || ',') = 0)
+                      RETURNING status""",
+                    (flag, flag, book_id, flag),
                 )
+                row = cur.fetchone()
             conn.commit()
 
-        # 同步更新 book_record 中的 status（保持一致）
-        book_record["status"] = new_status
-        logger.info("[完成] 已写入 PROJECT_FLAG='%s' 到 books.status='%s': %s", project_flag, new_status, book_name)
-
+        if row:
+            new_status = row.get("status") or ""
+            book_record["status"] = new_status
+            logger.info("[完成] 已写入 PROJECT_FLAG='%s' 到 books.status='%s': %s", flag, new_status, book_name)
+        else:
+            logger.info("[完成] books.status 已含 PROJECT_FLAG='%s'，跳过: %s", flag, book_name)
     except Exception as e:
         logger.error("[完成] 写入 PROJECT_FLAG 到 books.status 失败: %s: %s", book_name, e)
 
@@ -239,7 +382,7 @@ def _fetch_pipeline_config(channel: str) -> dict:
         return {"POSTGRES_DSN": POSTGRES_DSN, "OUTPUT_ROOT": OUTPUT_ROOT, "YOUTUBE_CHANNEL_NAME": channel}
 
     try:
-        resp = requests.get(f"{VPS_RELAY_URL}/api/pipeline-config", params={"channel": channel}, timeout=15)
+        resp = requests.get(f"{VPS_RELAY_URL}/api/pipeline-config", params={"channel": channel}, timeout=15, headers=_relay_headers())
         resp.raise_for_status()
         config = resp.json()
         config["POSTGRES_DSN"] = POSTGRES_DSN
@@ -267,7 +410,7 @@ def _fetch_test_config(channel: str = "") -> dict:
         return {"POSTGRES_DSN": POSTGRES_DSN, "OUTPUT_ROOT": OUTPUT_ROOT, "MUSIC_DIR": MUSIC_DIR, "YOUTUBE_CHANNEL_NAME": channel}
 
     try:
-        resp = requests.get(f"{VPS_RELAY_URL}/api/test-config", params={"channel": channel} if channel else {}, timeout=15)
+        resp = requests.get(f"{VPS_RELAY_URL}/api/test-config", params={"channel": channel} if channel else {}, timeout=15, headers=_relay_headers())
         resp.raise_for_status()
         config = resp.json()
         config["POSTGRES_DSN"] = POSTGRES_DSN
@@ -297,6 +440,7 @@ def _notify_vps(job_id: int, status: str, result: dict, error_message: str, dura
             json={"job_id": job_id, "status": status, "worker_id": WORKER_ID,
                   "result": result, "error_message": error_message, "duration_seconds": duration_seconds},
             timeout=15,
+            headers=_relay_headers(),
         )
     except Exception as e:
         logger.warning("[回调] 通知 VPS 失败: %s", e)
@@ -536,6 +680,8 @@ def _pipeline_process_job_wrapper(job: dict):
     error_message = ""
 
     book_record = None
+    with _lock:
+        _active_job_ids.add(job_id)
     try:
         book_record = _fetch_book_record(book_id)
         book_name = book_record.get("book_name", "") if book_record else ""
@@ -560,10 +706,13 @@ def _pipeline_process_job_wrapper(job: dict):
         result["duration_seconds"] = duration
 
         try:
-            _record_result(job_id, status, result, error_message)
+            written = _record_result(job_id, status, result, error_message)
+            if not written:
+                logger.warning("[完成] 结果被栅栏丢弃（任务已不归属本 Worker 或状态已变更）: job=%s status=%s", job_id, status)
         except Exception as e:
             logger.error("写回结果失败: %s", e)
 
+        # 回调中继：中继侧同样带栅栏写库（仅作 DB 写失败时的兜底）+ 更新 Worker 统计 + PROJECT_FLAG 安全网
         _notify_vps(job_id, status, result, error_message, duration)
         _update_worker_stats("pipeline", status == "done", duration)
 
@@ -575,6 +724,7 @@ def _pipeline_process_job_wrapper(job: dict):
             _pipeline_slots_in_use -= 1
             _pipeline_current_job = None
             _pipeline_current_progress = ""
+            _active_job_ids.discard(job_id)
 
         logger.info("[流水线完成] job=%s book=%s status=%s duration=%ds", job_id, book_name, status, duration)
 
@@ -587,43 +737,54 @@ _batch_stats = {"total": 0, "current": ""}
 
 
 def _batch_loop():
-    """连续认领并处理多个流水线任务，直到没有 pending 或被停止。"""
-    global _batch_running
-    _batch_running = True
-    logger.info("[批量] 开始批量处理")
+    """连续认领并处理多个流水线任务，直到没有 pending 或被停止。
 
-    while not _batch_stop.is_set():
-        with _lock:
-            if _pipeline_slots_in_use >= PIPELINE_SLOTS:
+    槽位采用“临界区内检查 + 预占”的方式，避免与 /process 并发时超额执行。
+    """
+    logger.info("[批量] 开始批量处理")
+    try:
+        while not _batch_stop.is_set():
+            with _lock:
+                if _pipeline_slots_in_use >= PIPELINE_SLOTS:
+                    reserved = False
+                else:
+                    _pipeline_slots_in_use += 1
+                    reserved = True
+            if not reserved:
                 time.sleep(2)
                 continue
 
-        job = _claim_next_pipeline_job()
-        if not job:
-            logger.info("[批量] 没有待处理任务，批量处理结束")
-            break
-
-        _batch_stats["total"] += 1
-        _batch_stats["current"] = f"job={job['job_id']} book={job.get('book_id', '')}"
-
-        with _lock:
-            _pipeline_slots_in_use += 1
-            _pipeline_current_job = job
-
-        t = threading.Thread(target=_pipeline_process_job_wrapper, args=(job,), daemon=True)
-        t.start()
-
-        while True:
-            with _lock:
-                if _pipeline_slots_in_use < PIPELINE_SLOTS:
-                    break
-            if _batch_stop.is_set():
+            job = None
+            try:
+                job = _claim_next_pipeline_job()
+            except Exception as e:
+                logger.error("[批量] 认领任务异常: %s", e)
+            if not job:
+                with _lock:
+                    _pipeline_slots_in_use -= 1
+                logger.info("[批量] 没有待处理任务，批量处理结束")
                 break
-            time.sleep(1)
 
-    _batch_running = False
-    _batch_stop.clear()
-    logger.info("[批量] 批量处理已结束")
+            _batch_stats["total"] += 1
+            _batch_stats["current"] = f"job={job['job_id']} book={job.get('book_id', '')}"
+
+            with _lock:
+                _pipeline_current_job = job
+                _active_job_ids.add(job["job_id"])
+
+            t = threading.Thread(target=_pipeline_process_job_wrapper, args=(job,), daemon=True)
+            t.start()
+
+            while not _batch_stop.is_set():
+                with _lock:
+                    if _pipeline_slots_in_use < PIPELINE_SLOTS:
+                        break
+                time.sleep(1)
+    finally:
+        with _lock:
+            _batch_running = False
+        _batch_stop.clear()
+        logger.info("[批量] 批量处理已结束")
 
 
 # ═══════════════════════════════════════════════════════════
@@ -714,7 +875,14 @@ def process():
             return jsonify({"ok": False, "error": "流水线槽位已满"}), 409
         _pipeline_slots_in_use += 1
 
-    job = _claim_next_pipeline_job()
+    try:
+        job = _claim_next_pipeline_job()
+    except Exception as e:
+        with _lock:
+            _pipeline_slots_in_use -= 1
+        logger.error("[触发] 认领任务失败: %s", e)
+        return jsonify({"ok": False, "error": f"认领任务失败: {e}"}), 500
+
     if not job:
         with _lock:
             _pipeline_slots_in_use -= 1
@@ -722,6 +890,7 @@ def process():
 
     with _lock:
         _pipeline_current_job = job
+        _active_job_ids.add(job["job_id"])
 
     t = threading.Thread(target=_pipeline_process_job_wrapper, args=(job,), daemon=True)
     t.start()
@@ -731,9 +900,11 @@ def process():
 @app.route("/process-batch", methods=["POST"])
 def process_batch():
     """启动批量处理（连续认领多个流水线任务）。"""
-    global _batch_running, _batch_stats
-    if _batch_running:
-        return jsonify({"ok": False, "error": "批量处理已在运行"})
+    global _batch_stats
+    with _lock:
+        if _batch_running:
+            return jsonify({"ok": False, "error": "批量处理已在运行"})
+        _batch_running = True
     _batch_stop.clear()
     _batch_stats = {"total": 0, "current": ""}
     t = threading.Thread(target=_batch_loop, daemon=True)
@@ -842,7 +1013,7 @@ def test_relay():
     if not VPS_RELAY_URL:
         return jsonify({"ok": False, "error": "VPS_RELAY_URL 未配置"})
     try:
-        resp = requests.get(f"{VPS_RELAY_URL}/api/status", timeout=10)
+        resp = requests.get(f"{VPS_RELAY_URL}/api/status", timeout=10, headers=_relay_headers())
         return jsonify({"ok": True, "vps_status": resp.status_code, "vps_reachable": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
@@ -962,8 +1133,47 @@ def bgm_status():
     })
 
 
+_WORKER_LOGIN_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>统一 Worker - 登录</title>
+<style>body{font-family:sans-serif;max-width:400px;margin:80px auto;background:#1a1a2e;color:#eee}
+.box{background:#16213e;padding:30px;border-radius:8px}
+input{width:100%;padding:10px;margin:8px 0;box-sizing:border-box;background:#0f3460;color:#eee;border:1px solid #533483;border-radius:4px}
+button{width:100%;padding:10px;background:#533483;color:#fff;border:none;border-radius:4px;cursor:pointer}
+</style></head><body><div class="box">
+<h2>🔐 统一 Worker</h2>
+<p style="font-size:12px;color:#888;margin-bottom:8px">输入 RELAY_API_KEY</p>
+<form method="post"><input type="password" name="password" placeholder="密钥" autofocus>
+<button type="submit">登录</button></form></div></body></html>"""
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    """Worker 面板登录（密码 = RELAY_API_KEY）。"""
+    if not RELAY_API_KEY:
+        return Response("RELAY_API_KEY 未配置，面板已禁用。", status=403, content_type="text/plain; charset=utf-8")
+    if request.method == "POST":
+        pwd = request.form.get("password", "")
+        if pwd and hmac.compare_digest(pwd.encode("utf-8"), RELAY_API_KEY.encode("utf-8")):
+            resp = redirect("/")
+            resp.set_cookie(
+                "worker_auth",
+                _worker_panel_token(86400),
+                max_age=86400,
+                httponly=True,
+                samesite="Lax",
+                secure=True,
+            )
+            return resp
+        return Response(_WORKER_LOGIN_HTML, status=401, content_type="text/html; charset=utf-8")
+    return Response(_WORKER_LOGIN_HTML, content_type="text/html; charset=utf-8")
+
+
 @app.route("/", methods=["GET"])
 def panel():
+    if not RELAY_API_KEY:
+        return Response("RELAY_API_KEY 未配置，面板已禁用。", status=403, content_type="text/plain; charset=utf-8")
+    if not _verify_worker_panel_token(request.cookies.get("worker_auth", "")):
+        return redirect("/login")
     return Response(_PANEL_HTML, content_type="text/html; charset=utf-8")
 
 
@@ -992,6 +1202,9 @@ if __name__ == "__main__":
     # 后台下载 BGM 音乐池（从 HF Datasets 下载 zip 并解压到 /data/music）
     bgm_thread = threading.Thread(target=_sync_bgm_music, daemon=True)
     bgm_thread.start()
+
+    # 后台心跳线程：为正在处理的流水线任务续约 heartbeat_at
+    threading.Thread(target=_heartbeat_loop, daemon=True, name="heartbeat").start()
 
     port = int(os.environ.get("PORT", "7860"))
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True)

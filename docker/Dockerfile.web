@@ -53,6 +53,9 @@ COPY pipeline/ /app/pipeline/
 # supabase_backup 包（B2 云备份 Web 管理需要）
 COPY supabase_backup/ /app/supabase_backup/
 
+# 版本化数据库迁移脚本（backend/migrations.py 启动时按序执行）
+COPY migrations/ /app/migrations/
+
 # ─── DeepFilter 二进制 ───
 # 不在 Dockerfile 中下载 — 通过宿主机 ./data/deepfilter/ 持久化
 # 部署脚本(git-server-deploy.sh)在构建前下载到该目录

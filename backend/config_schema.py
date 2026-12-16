@@ -30,8 +30,8 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "AI_API_KEY": {
         "type": "str", "category": "🔑 密钥与认证", "label": "统一 AI 服务密钥",
-        "default": "25459c7763f9d1970de1050b7f9b1fde5b9f91e02b7b8bb6",
-        "description": "Bearer 认证密钥", "secret": True, "global": True,
+        "default": "",
+        "description": "Bearer 认证密钥（仅存 global_settings，不写入仓库）", "secret": True, "global": True,
     },
 
     # ═══ 🗄️ 数据库与表 ═══
@@ -49,7 +49,7 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "REMOTE_DATABASE_URL": {
         "type": "str", "category": "🗄️ 数据库与表", "label": "远程数据库DSN",
-        "default": "postgresql://audiobook_app:inriynisse1991@85.121.48.55:5432/audiobook",
+        "default": "",
         "description": "audiobook_pipeline 远程数据库连接串，用于同步章节状态到远程库",
         "secret": True, "global": True,
     },

@@ -27,6 +27,7 @@ from tqdm.auto import tqdm
 from concurrent.futures import ThreadPoolExecutor
 
 from . import config as cfg
+from .stop import StopRequested
 from .runtime import log, sanitize_filename
 from .audio import clear_folder
 
@@ -315,6 +316,6 @@ def denoise_audio_paths_parallel(audio_paths, output_paths=None, max_workers=2):
 
     # 如果被中止，抛出异常让上层捕获
     if stop_triggered:
-        raise RuntimeError("用户手动停止")
+        raise StopRequested()
 
     return [results[i] for i in range(total)]

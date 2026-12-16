@@ -40,7 +40,7 @@ DEFAULT_RUNTIME_CONFIG = {
     "REQUEST_TIMEOUT": 300,
     # ── 统一 AI 服务（文本 + 图片都走这一套） ──
     "AI_API_BASE_URL": "http://45.13.214.22:3000/v1",
-    "AI_API_KEY": "25459c7763f9d1970de1050b7f9b1fde5b9f91e02b7b8bb6",
+    "AI_API_KEY": "",
     "AI_TEXT_MODEL": "gpt-6-mini",
     "AI_TEXT_MODEL_FALLBACK": "gpt-6",
     "AI_IMAGE_MODEL": "gpt-image-2.6",
@@ -116,6 +116,8 @@ DEFAULT_RUNTIME_CONFIG = {
     # YOUTUBE_OAUTH_BASE: HF 不持有 YouTube refresh_token，经 VPS /yt-api/<channel>/token 获取短期 access_token 后直连 YouTube 上传
     "TELEGRAM_API_BASE": "",
     "YOUTUBE_OAUTH_BASE": "",
+    # VPS 中继共享密钥（调用 /tg-api /yt-api 时通过 X-Relay-Key 头携带）
+    "RELAY_API_KEY": "",
     # 频道级 SOCKS5 代理（逗号分隔：频道名1=socks5://[ipv6]:port,频道名2=socks5://[ipv6]:port）
     "YOUTUBE_UPLOAD_PROXIES": "",
     # 任务成功后自动清理 book_dir 中的中间文件（章节音频、降噪音频、MP4、封面等），
@@ -155,6 +157,15 @@ def get_config(key, default=None):
     return globals().get(key, default)
 
 
+def relay_headers() -> dict:
+    """返回访问 VPS 中继（/tg-api、/yt-api）时需要的鉴权请求头。
+
+    未配置 RELAY_API_KEY（本机直连模式）时返回空 dict，不影响直连请求。
+    """
+    key = str(globals().get("RELAY_API_KEY", "") or "").strip()
+    return {"X-Relay-Key": key} if key else {}
+
+
 # ---------------------------------------------------------------------------
 # 模块级占位：apply_runtime_config() 会把这些键写进本模块 globals。
 # 此处显式声明一份，保证：
@@ -173,7 +184,7 @@ DOWNLOAD_WORKERS = 2
 REQUEST_DELAY = 0.3
 REQUEST_TIMEOUT = 300
 AI_API_BASE_URL = "http://45.13.214.22:3000/v1"
-AI_API_KEY = "25459c7763f9d1970de1050b7f9b1fde5b9f91e02b7b8bb6"
+AI_API_KEY = ""
 AI_TEXT_MODEL = "gpt-6-mini"
 AI_TEXT_MODEL_FALLBACK = "gpt-6"
 AI_IMAGE_MODEL = "gpt-image-2.6"
@@ -244,6 +255,7 @@ TG_SERIAL_DOWNLOAD = True
 TG_DOWNLOAD_INTERVAL_SECONDS = 5
 TELEGRAM_API_BASE = ""
 YOUTUBE_OAUTH_BASE = ""
+RELAY_API_KEY = ""
 CLEANUP_INTERMEDIATE_FILES_AFTER_SUCCESS = True
 
 # ---------------------------------------------------------------------------

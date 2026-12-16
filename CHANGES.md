@@ -65,3 +65,54 @@
 - 核心 pipeline 流程不重写
 - `backend/main.py` 的页面路由 async def 保留（仅渲染模板，无 DB 调用）
 - books.py 的 service 层提取未执行（books.py 已恢复 + async→sync 修复，但未拆分 SQL 到 service 层）
+
+---
+
+# 架构评审 21 项整改（2026-12-16）
+
+> 评审原文见会话记录；以下按评审编号记录落地情况。
+
+## P0：安全与确定性
+
+| # | 项目 | 落地内容 |
+|---|------|----------|
+| 1 | 中继/Worker 无鉴权 | 中继：`before_request` 统一校验 `X-Relay-Key`（`RELAY_API_KEY`，环境变量优先，回退 `global_settings.RELAY_API_KEY` 缓存 30s），面板 Cookie 改为 HMAC 签名令牌 + 登录限流；`/api/pipeline-config`、`/api/test-config` 下发 `RELAY_API_KEY`；中继调用 Worker 全部带鉴权头。Worker：同样校验 `X-Relay-Key`，面板改签名 Cookie 登录，回调/配置拉取带鉴权头。后端：`shared.relay_auth_headers()` 统一加到所有中继请求；`pipeline/config.py` 新增 `relay_headers()`，`tg_audio.py`/`youtube.py`/`runner.py` 调用中继时携带。 |
+| 2 | 仓库硬编码凭据 | 移除 `pipeline/config.py`、`pipeline/ai_client.py`、`backend/config_schema.py`、`backend/api/books.py`、`docker/init-db.sql` 中的 AI Key / 远程库 DSN / 默认密码；`backend/settings.py` 的 `SECRET_KEY`、`APP_PASSWORD` 改为必须由环境变量注入；`/api/config/schema` 不再返回 secret 字段默认值；`docker-compose.yml` / `docker-compose.dev.yml` 用 `${VAR:?}` 强制 `.env` 提供；替换 relay compose 中的明文 DSN 与迁移指南中的密码示例。 |
+| 3 | 端口与登录安全 | Web 登录加 5 次/5 分钟 IP 限流（中继面板同样）；Cookie 支持 `COOKIE_SECURE`（HTTPS 反代下开启 `Secure`）；`docker-compose.yml` 移除 web 对 `./pipeline` 的覆盖挂载并加 HEALTHCHECK；中继面板无密码时拒绝访问。说明：5432 仍需对 HF Worker 开放（Worker 直连数据库）、38080 需对 Worker 开放，两者已改为强鉴权/强密码策略。 |
+| 4 | `process_split_part` UnboundLocalError | 把 `privacy/cat_id/sched_hours` 初始化移到 `if upload_result` 之前。 |
+| 5 | `run_tasks` 崩溃恢复 | `task_service.recover_interrupted_tasks()` 启动时把遗留 `queued/running/stopping` 置 `failed` 并注明「服务重启中断」；`recover_interrupted_split_tasks` 仍负责可续跑分片恢复。 |
+| 6 | HF 队列租约与幂等 | `hf_jobs.heartbeat_at` + Worker 心跳线程每 60s 续约（仅续约本 Worker 仍 processing 的任务）；中继 `_reset_stuck_jobs` 改为：按 `COALESCE(heartbeat_at, claimed_at, created_at)` 判定超时 → `retry_count+1` 改回 `pending`，超过 `max_job_retries`（默认 3）才置 `failed`，不再 DELETE；结果写回全部加栅栏（`status='processing' AND worker_id=...`）；迁移新增部分唯一索引 `uq_hf_jobs_active_book_channel(book_id, channel_name) WHERE pending/processing`；seed 去重按 `(book_id, channel_name)` 维度并 `ON CONFLICT DO NOTHING`。 |
+
+## P1：流程修复
+
+| # | 项目 | 落地内容 |
+|---|------|----------|
+| 7 | 手动执行污染排期 | `run_scheduled_task_now` → `_execute_scheduled_task(manual=True)`，`_record_manual_run_result` 只写日志字段，不改 `last_run_at/next_run_at`。 |
+| 8 | 认领后崩溃丢调度 | `scheduled_tasks.claimed_at` 记录认领时间；启动时对 `next_run_at IS NULL AND claimed_at IS NOT NULL` 的启用任务立即补跑。 |
+| 9 | 续跑与清理语义冲突 | `cleanup_book_dir_intermediate_files` 遇到 `pending_resume and not success` 直接返回，保留续跑所需中间产物。 |
+| 10 | 中文文案当控制流 | 新增 `pipeline/stop.py`（`StopRequested`、`is_stop_signal`），`audio.py`/`deepfilter.py` 抛 `StopRequested`，`pipeline.py`/`task_service.py` 用 `is_stop_signal` 判断。 |
+| 11 | 配置类型多份来源 | 新增 `pipeline/config_registry.py`（由 `backend/config_schema.py` 生成的 bool/int/float 键集合 + `coerce_config_value`），中继 `pipeline_config()` 改用注册表；`tests/test_config_registry.py` 校验两者一致防漂移。 |
+| 12 | Worker 槽位竞态 | `_batch_loop` 在锁内完成「检查+预占槽位」，认领失败回滚；`process_batch` 的 `_batch_running` 检查与置位放进同一临界区。 |
+| 13 | seed 两份实现 | 删除 `backend/api/tasks_hf.py` 中 `seed_jobs_direct` 的独立 SQL，改为转发中继 `/api/seed-jobs`；中继为唯一实现。 |
+| 14 | `books.status` 并发丢更新 | 新增 `pipeline.db.append_book_status_flag_atomic`，pipeline/Worker/中继回调三处都改为单条 `UPDATE ... RETURNING` 原子追加。 |
+
+## P2：工程化
+
+| # | 项目 | 落地内容 |
+|---|------|----------|
+| 16 | 版本化迁移 | 新增 `migrations/001_baseline.sql`（幂等基线）+ `backend/migrations.py`（`schema_migrations` 表、校验和、事务内执行、失败终止启动）；`main.py` lifespan 改为调用 `run_migrations()`。 |
+| 17 | 连接池 | 中继与 Worker 接入 `psycopg_pool.ConnectionPool`（池不可用时自动回退直连）；删除中继未使用的 `_conn_lock`；requirements 增加 `psycopg-pool`。 |
+| 19 | 自动化测试 | 新增 `tests/`：配置注册表一致性、章节提取、分片计划、完成状态判定、停止信号、文本集合解析、cron/随机窗口调度等 16 条 pytest 单测。 |
+| 21 | 部署一致性 | web 不再挂载 `./pipeline`（镜像内 COPY 为唯一来源）；web 增加 HEALTHCHECK；中继构建上下文改为仓库根并 COPY `pipeline/config_registry.py`；`.dockerignore` 放行 relay 构建输入。 |
+
+**暂缓项（需单独排期，避免与本次生产部署耦合）**：15（pipeline 子进程隔离，需重做日志捕获与全局配置传递，改动面大）、18（指标/告警体系，本次已补充心跳与重试字段及日志）、20（超大文件拆分与 podcast monkey-patch 改显式 hook）。
+
+## 新增/删除文件
+
+| 文件 | 说明 |
+|------|------|
+| `pipeline/stop.py` | 停止信号异常与判定 |
+| `pipeline/config_registry.py` | 配置键类型注册表（三方共用） |
+| `backend/migrations.py` + `migrations/001_baseline.sql` | 版本化迁移 |
+| `supabase_backup/ops.py` | B2 备份/校验/还原核心实现（Web 与 CLI 共用） |
+| `tests/` | pytest 单元测试 |

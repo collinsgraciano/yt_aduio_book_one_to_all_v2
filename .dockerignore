@@ -37,7 +37,15 @@ Dockerfile.*
 scripts/
 
 # ─── HF Workers（独立部署，不打包到 Web 镜像）───
-hf_workers/
+# vps-relay 现在以仓库根为构建上下文（需要 pipeline/config_registry.py），
+# 因此仅放行它的构建输入，其余 worker 代码仍排除
+hf_workers/*
+!hf_workers/vps_relay/
+hf_workers/vps_relay/*
+!hf_workers/vps_relay/app.py
+!hf_workers/vps_relay/shared.py
+!hf_workers/vps_relay/requirements.txt
+!hf_workers/vps_relay/Dockerfile
 
 # ─── 文档 ───
 *.md

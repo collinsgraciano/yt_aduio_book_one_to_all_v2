@@ -18,9 +18,12 @@ class Settings(BaseSettings):
     postgres_password: str = "changeme_strong_password"
 
     # ─── Web 服务 ───
-    secret_key: str = "dev_secret_key_change_in_production"
+    # SECRET_KEY / APP_PASSWORD 必须通过环境变量（.env）注入，仓库不保留默认值
+    secret_key: str = ""
     base_url: str = "http://localhost:59386"
-    app_password: str = "inriynisse"
+    app_password: str = ""
+    # 通过 HTTPS 反向代理访问时置为 true（Cookie 带 Secure 标记）
+    cookie_secure: bool = False
 
     # ─── 文件路径 ───
     output_root: str = "/data/output"

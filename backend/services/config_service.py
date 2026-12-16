@@ -29,11 +29,18 @@ def resolve_postgres_dsn() -> str:
 
 
 def get_config_schema() -> dict:
-    """返回完整配置 schema（按分类分组）。"""
+    """返回完整配置 schema（按分类分组）。
+
+    secret 字段的 default 一律置空，避免把密钥类默认值下发给前端/接口调用方。
+    """
+    safe_defaults = {
+        key: ("" if CONFIG_SCHEMA.get(key, {}).get("secret") else value)
+        for key, value in DEFAULT_CONFIG.items()
+    }
     return {
         "categories": get_config_by_category(),
         "global_keys": GLOBAL_CONFIG_KEYS,
-        "defaults": DEFAULT_CONFIG,
+        "defaults": safe_defaults,
     }
 
 

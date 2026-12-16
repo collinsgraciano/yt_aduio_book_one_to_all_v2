@@ -1298,7 +1298,7 @@ def _upload_via_youtube_relay(
     log.info("🛰️ [token中继] 向 VPS 请求 access_token: %s", token_url)
 
     try:
-        resp = requests.get(token_url, params=params, timeout=300)
+        resp = requests.get(token_url, params=params, timeout=300, headers=cfg.relay_headers())
         if resp.status_code != 200:
             log.error("❌ [token中继] HTTP %d: %s", resp.status_code, resp.text[:500])
             return False
@@ -2126,7 +2126,7 @@ def _sync_playlist_via_youtube_relay(
     }
 
     try:
-        resp = requests.post(sync_url, json=payload, timeout=300)
+        resp = requests.post(sync_url, json=payload, timeout=300, headers=cfg.relay_headers())
         if resp.status_code != 200:
             log.error("❌ [中继播放列表] HTTP %d: %s", resp.status_code, resp.text[:500])
             return {

@@ -8,20 +8,24 @@
 
 services:
   vps-relay:
-    build: .
+    build:
+      context: ../..
+      dockerfile: hf_workers/vps_relay/Dockerfile
     container_name: hf-vps-relay
     restart: unless-stopped
     ports:
       - "38080:38080"
     environment:
-      # ── PostgreSQL（与当前项目同一数据库）──
-      - POSTGRES_DSN=postgresql://audiobook_app:inriynisse1991@host.docker.internal:5432/audiobook
+      # ── PostgreSQL（与当前项目同一数据库；密码通过 .env 注入，不写仓库）──
+      - POSTGRES_DSN=postgresql://audiobook_app:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@host.docker.internal:5432/audiobook
       # ── 统一 Worker URLs（HF Space 地址，逗号分隔，可多个实现并行）──
-      - WORKER_URLS=https://youruser-audiobook-worker-1.hf.space,https://youruser-audiobook-worker-2.hf.space
+      - WORKER_URLS=${WORKER_URLS:-}
+      # ── 后端 ↔ 中继 ↔ Worker 共享密钥（Header: X-Relay-Key）──
+      - RELAY_API_KEY=${RELAY_API_KEY:-}
       # ── AI 服务配置由 global_settings（AI_API_BASE_URL / AI_API_KEY 等）经 /api/test-config 下发 ──
       # ── Web 面板 ──
       - WEB_PORT=38080
-      - WEB_PASSWORD=
+      - WEB_PASSWORD=${RELAY_WEB_PASSWORD:-}
       # ── 调度参数 ──
       - CHECK_INTERVAL=15
       - STUCK_TIMEOUT_M=1440

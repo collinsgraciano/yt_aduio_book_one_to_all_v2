@@ -37,7 +37,7 @@ from .runtime import log
 # 默认值（config_schema.py / pipeline/config.py 与此保持一致）
 # ---------------------------------------------------------------------------
 DEFAULT_AI_API_BASE_URL = "http://45.13.214.22:3000/v1"
-DEFAULT_AI_API_KEY = "25459c7763f9d1970de1050b7f9b1fde5b9f91e02b7b8bb6"
+DEFAULT_AI_API_KEY = ""
 DEFAULT_AI_TEXT_MODEL = "gpt-6-mini"
 DEFAULT_AI_TEXT_MODEL_FALLBACK = "gpt-6"
 DEFAULT_AI_IMAGE_MODEL = "gpt-image-2.6"

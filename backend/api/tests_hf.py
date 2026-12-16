@@ -22,7 +22,7 @@ import requests
 from fastapi import APIRouter
 
 from .shared import get_vps_relay_url as _get_vps_relay_url
-from .shared import get_cached_external_status
+from .shared import get_cached_external_status, relay_auth_headers
 from .test_models import (
     AiTestRequest,
     UploadTestRequest,
@@ -135,6 +135,7 @@ def _forward_run_sync(worker_url: str, job_type: str, params: dict, channel: str
             f"{worker_url}/run-sync",
             json={"job_type": job_type, "params": params, "channel": channel},
             timeout=_FORWARD_TIMEOUT,
+            headers=relay_auth_headers(),
         )
         data = resp.json()
         if data.get("ok"):

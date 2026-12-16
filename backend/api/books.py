@@ -218,9 +218,11 @@ def sync_chapters_from_remote():
     if remote_row and remote_row.get("setting_value"):
         remote_dsn = remote_row["setting_value"]
     if not remote_dsn:
-        remote_dsn = os.environ.get(
-            "REMOTE_DATABASE_URL",
-            "postgresql://audiobook_app:inriynisse1991@85.121.48.55:5432/audiobook",
+        remote_dsn = os.environ.get("REMOTE_DATABASE_URL", "")
+    if not remote_dsn:
+        raise HTTPException(
+            status_code=400,
+            detail="未配置 REMOTE_DATABASE_URL（global_settings 或环境变量），无法同步远程章节",
         )
 
     safe_host = remote_dsn.split("@")[-1].split("/")[0] if "@" in remote_dsn else "unknown"

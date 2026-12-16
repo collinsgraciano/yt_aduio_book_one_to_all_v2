@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import hmac
+import time
 import logging
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -46,115 +49,11 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"global_settings 种子化失败（非致命）: {e}")
 
-    # 启动时执行数据库结构迁移（幂等，兼容已存在的表）
-    try:
-        from .database import execute as db_execute
-        from psycopg import sql as pg_sql
-        # 1. run_tasks 表添加 updated_at 列
-        db_execute(pg_sql.SQL(
-            "ALTER TABLE public.run_tasks ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now()"
-        ))
-        # 2. global_settings 表的 is_secret 列改为可空（支持 COALESCE 保留已有值）
-        db_execute(pg_sql.SQL(
-            "ALTER TABLE public.global_settings ALTER COLUMN is_secret DROP NOT NULL"
-        ))
-        # 3. books 表补充可能缺失的列（init-db.sql 仅在首次建库时执行，已存在的库需手动迁移）
-        db_execute(pg_sql.SQL("ALTER TABLE public.books ADD COLUMN IF NOT EXISTS category text"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.books ADD COLUMN IF NOT EXISTS total_chapters integer"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.books ADD COLUMN IF NOT EXISTS note text"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.books ADD COLUMN IF NOT EXISTS book_status varchar(50) DEFAULT 'pending'"))
-        # 4. audiobook_chapters 表补充可能缺失的列（TG 缓存 + Worker 认领机制）
-        db_execute(pg_sql.SQL("ALTER TABLE public.audiobook_chapters ADD COLUMN IF NOT EXISTS telegram_file_id text"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.audiobook_chapters ADD COLUMN IF NOT EXISTS telegram_message_id bigint"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.audiobook_chapters ADD COLUMN IF NOT EXISTS upload_status varchar(50) DEFAULT 'pending'"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.audiobook_chapters ADD COLUMN IF NOT EXISTS uploaded_at timestamptz"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.audiobook_chapters ADD COLUMN IF NOT EXISTS telegram_bot_id integer"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.audiobook_chapters ADD COLUMN IF NOT EXISTS telegram_bot_user_id bigint"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.audiobook_chapters ADD COLUMN IF NOT EXISTS worker_id varchar(100)"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.audiobook_chapters ADD COLUMN IF NOT EXISTS claimed_at timestamptz"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.audiobook_chapters ADD COLUMN IF NOT EXISTS error_message text"))
-        # 5. channels 表补充 proxy 列
-        db_execute(pg_sql.SQL("ALTER TABLE public.channels ADD COLUMN IF NOT EXISTS proxy text"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.channels ADD COLUMN IF NOT EXISTS group_name text NOT NULL DEFAULT ''"))
-        # 6. 补充索引
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_audiobook_chapters_book_id ON public.audiobook_chapters(book_id)"))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_audiobook_chapters_upload_status ON public.audiobook_chapters(upload_status)"))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_chapters_book_status ON public.audiobook_chapters(book_id, upload_status)"))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_books_category ON public.books(category)"))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_books_book_status ON public.books(book_status)"))
-        # 书籍列表按 created_at 排序分页；章节统计按 book_id 走覆盖索引（仅索引扫描）
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_books_created_at ON public.books(created_at DESC)"))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_chapters_book_stats ON public.audiobook_chapters(book_id) INCLUDE (upload_status, telegram_bot_user_id)"))
-        # 增量日志轮询按 (task_id, id) 定位 after_id 之后的行
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_run_task_logs_task_id_id ON public.run_task_logs(task_id, id)"))
-        # 6. HF 外包任务队列（hf_workers/ 使用，幂等创建）
-        db_execute(pg_sql.SQL("""
-            CREATE TABLE IF NOT EXISTS public.hf_jobs (
-                job_id        serial PRIMARY KEY,
-                job_type      varchar(50) NOT NULL,
-                book_id       text,
-                channel_name  text,
-                status        varchar(50) DEFAULT 'pending',
-                worker_id     varchar(100),
-                claimed_at    timestamptz,
-                result        jsonb,
-                error_message text,
-                retry_count   integer NOT NULL DEFAULT 0,
-                created_at    timestamptz NOT NULL DEFAULT now(),
-                finished_at   timestamptz
-            )
-        """))
-        # hf_jobs 补充 params 列（测试任务参数传递）
-        db_execute(pg_sql.SQL("ALTER TABLE public.hf_jobs ADD COLUMN IF NOT EXISTS params jsonb"))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_hf_jobs_status ON public.hf_jobs(status)"))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_hf_jobs_type_status ON public.hf_jobs(job_type, status)"))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_hf_jobs_channel ON public.hf_jobs(channel_name)"))
-        db_execute(pg_sql.SQL("""
-            CREATE TABLE IF NOT EXISTS public.hf_worker_stats (
-                worker_id      varchar(100) PRIMARY KEY,
-                worker_type    varchar(50),
-                total_jobs     integer NOT NULL DEFAULT 0,
-                success_jobs   integer NOT NULL DEFAULT 0,
-                failed_jobs    integer NOT NULL DEFAULT 0,
-                total_seconds  bigint NOT NULL DEFAULT 0,
-                last_job_at    timestamptz,
-                last_seen_at   timestamptz,
-                created_at     timestamptz NOT NULL DEFAULT now(),
-                updated_at     timestamptz NOT NULL DEFAULT now()
-            )
-        """))
-        # 7. 定时任务表（定时执行 HF 外包任务）
-        db_execute(pg_sql.SQL("""
-            CREATE TABLE IF NOT EXISTS public.scheduled_tasks (
-                schedule_id     serial PRIMARY KEY,
-                name            text NOT NULL DEFAULT '',
-                channel_name    text NOT NULL,
-                cron_expr       text NOT NULL,
-                category        text NOT NULL DEFAULT '',
-                is_enabled      boolean NOT NULL DEFAULT true,
-                last_run_at     timestamptz,
-                last_run_status varchar(50),
-                last_run_message text,
-                next_run_at     timestamptz,
-                schedule_mode   varchar(20) NOT NULL DEFAULT 'cron',
-                random_start    varchar(5) NOT NULL DEFAULT '',
-                random_end      varchar(5) NOT NULL DEFAULT '',
-                created_at      timestamptz NOT NULL DEFAULT now(),
-                updated_at      timestamptz NOT NULL DEFAULT now()
-            )
-        """))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_next_run ON public.scheduled_tasks(next_run_at) WHERE is_enabled = true"))
-        db_execute(pg_sql.SQL("CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_channel ON public.scheduled_tasks(channel_name)"))
-        # scheduled_tasks 补充 config_overrides 列（定时任务自定义运行配置覆盖）
-        db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS config_overrides jsonb"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS group_name text NOT NULL DEFAULT ''"))
-        # scheduled_tasks 补充调度模式列：cron（固定 Cron）/ daily_random（每天在窗口内随机一个时间点）
-        db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS schedule_mode varchar(20) NOT NULL DEFAULT 'cron'"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS random_start varchar(5) NOT NULL DEFAULT ''"))
-        db_execute(pg_sql.SQL("ALTER TABLE public.scheduled_tasks ADD COLUMN IF NOT EXISTS random_end varchar(5) NOT NULL DEFAULT ''"))
-        logger.info("数据库迁移完成: run_tasks + global_settings + books + channels + audiobook_chapters + hf_jobs + scheduled_tasks 列/索引补全")
-    except Exception as e:
-        logger.warning(f"数据库迁移失败（非致命）: {e}")
+    # 启动时执行版本化数据库迁移（migrations/NNN_*.sql + public.schema_migrations）
+    # 迁移失败会抛出异常终止启动，避免带着不完整表结构继续服务
+    from .migrations import run_migrations
+    migration_result = run_migrations()
+    logger.info("数据库迁移完成: %s", migration_result)
 
     # 启动时执行一次清理
     try:
@@ -163,6 +62,13 @@ async def lifespan(app: FastAPI):
         logger.info("启动清理完成")
     except Exception as e:
         logger.warning(f"启动清理失败（非致命）: {e}")
+
+    # 启动时恢复被重启中断的遗留任务（否则对应频道会永久无法创建新任务）
+    try:
+        from .services.task_service import recover_interrupted_tasks
+        recover_interrupted_tasks()
+    except Exception as e:
+        logger.warning(f"启动恢复遗留任务失败（非致命）: {e}")
 
     # 启动定时任务调度器
     try:
@@ -266,6 +172,38 @@ templates = Jinja2Templates(directory=str(templates_dir))
 # 登录 / 登出
 # ═══════════════════════════════════════════════════
 
+# 登录失败限流（进程内）：同一 IP 5 分钟内最多失败 5 次
+_LOGIN_WINDOW_S = 300
+_LOGIN_MAX_FAILS = 5
+_login_failures: dict[str, list[float]] = {}
+_login_lock = threading.Lock()
+
+
+def _login_client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _login_rate_limited(ip: str) -> bool:
+    now = time.time()
+    with _login_lock:
+        recent = [t for t in _login_failures.get(ip, []) if now - t < _LOGIN_WINDOW_S]
+        if recent:
+            _login_failures[ip] = recent
+        else:
+            _login_failures.pop(ip, None)
+        return len(recent) >= _LOGIN_MAX_FAILS
+
+
+def _record_login_failure(ip: str):
+    with _login_lock:
+        _login_failures.setdefault(ip, []).append(time.time())
+
+
+def _clear_login_failures(ip: str):
+    with _login_lock:
+        _login_failures.pop(ip, None)
+
+
 @app.get("/login", response_class=HTMLResponse)
 async def page_login(request: Request):
     """登录页。"""
@@ -274,8 +212,27 @@ async def page_login(request: Request):
 
 @app.post("/login")
 async def do_login(request: Request, password: str = Form(...)):
-    """处理登录表单提交。"""
-    if password == app_settings.app_password:
+    """处理登录表单提交（带失败限流）。"""
+    configured_password = (app_settings.app_password or "").strip()
+    if not configured_password:
+        logger.error("APP_PASSWORD 未配置，拒绝登录")
+        return templates.TemplateResponse(
+            "login.html",
+            {"request": request, "error": "服务端未配置登录密码（APP_PASSWORD）"},
+            status_code=503,
+        )
+
+    ip = _login_client_ip(request)
+    if _login_rate_limited(ip):
+        logger.warning("登录限流触发: ip=%s", ip)
+        return templates.TemplateResponse(
+            "login.html",
+            {"request": request, "error": "尝试次数过多，请 5 分钟后再试"},
+            status_code=429,
+        )
+
+    if hmac.compare_digest(password.encode("utf-8"), configured_password.encode("utf-8")):
+        _clear_login_failures(ip)
         resp = RedirectResponse(url="/", status_code=302)
         resp.set_cookie(
             key=COOKIE_NAME,
@@ -283,10 +240,12 @@ async def do_login(request: Request, password: str = Form(...)):
             max_age=COOKIE_MAX_AGE,
             httponly=True,
             samesite="lax",
+            secure=bool(app_settings.cookie_secure),
         )
         logger.info("用户登录成功")
         return resp
 
+    _record_login_failure(ip)
     return templates.TemplateResponse("login.html", {
         "request": request,
         "error": "密码错误，请重试",

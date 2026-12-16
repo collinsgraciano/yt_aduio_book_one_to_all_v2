@@ -27,6 +27,7 @@ from pydub import AudioSegment
 from tqdm.auto import tqdm
 
 from . import config as cfg
+from .stop import StopRequested
 from .runtime import (
     log,
     parse_duration_to_seconds,
@@ -519,7 +520,7 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
                             log.warning("章节下载被用户中止，取消剩余任务...")
                             for f in pending:
                                 f.cancel()
-                            raise RuntimeError("用户手动停止")
+                            raise StopRequested()
                     except RuntimeError:
                         raise
                     except Exception:

@@ -127,6 +127,7 @@ def _extract_chapters_from_book_data(book_data: dict) -> list[dict]:
     return normalized
 
 from . import config as cfg
+from .stop import is_stop_signal
 from .runtime import (
     log,
     runtime_console_print,
@@ -143,6 +144,7 @@ from .db import (
     execute_postgres_fetchval,
     execute_postgres_fetchall,
     get_public_table_identifier,
+    append_book_status_flag_atomic,
 
     _fetch_books_page_from_database,
     _update_book_status_in_database,
@@ -462,7 +464,7 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
                 chapter_items, os.path.join(book_dir, "chapters"), book_id=book_id_str
             )
         except RuntimeError as e:
-            if "用户手动停止" in str(e):
+            if is_stop_signal(e):
                 result.error = "用户手动停止"
                 result.stop_requested = True
                 return result
@@ -490,7 +492,7 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
                     max_workers=deepfilter_workers,
                 )
             except RuntimeError as e:
-                if "用户手动停止" in str(e):
+                if is_stop_signal(e):
                     result.error = "用户手动停止"
                     result.stop_requested = True
                     return result
@@ -863,7 +865,7 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
                 chapter_items, chapters_dir, book_id=book_id_str
             )
         except RuntimeError as e:
-            if "用户手动停止" in str(e):
+            if is_stop_signal(e):
                 result.error = "用户手动停止"
                 result.stop_requested = True
                 return result
@@ -890,7 +892,7 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
                     max_workers=deepfilter_workers,
                 )
             except RuntimeError as e:
-                if "用户手动停止" in str(e):
+                if is_stop_signal(e):
                     result.error = "用户手动停止"
                     result.stop_requested = True
                     return result
@@ -961,6 +963,10 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
                     include_youtube_chapters=False,
                     include_part_hint=False,
                 )
+            # 上传参数统一在分支外初始化，确保复用回执路径也能引用（避免 UnboundLocalError）
+            privacy = str(getattr(cfg, "YOUTUBE_PRIVACY_STATUS", "schedule"))
+            cat_id = str(getattr(cfg, "YOUTUBE_CATEGORY_ID", ""))
+            sched_hours = int(getattr(cfg, "YOUTUBE_SCHEDULE_AFTER_HOURS", 24) or 24)
             upload_result = {}
             if not force_reprocess:
                 upload_result = load_youtube_upload_receipt(
@@ -971,9 +977,6 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
             if upload_result:
                 log.info("[%s] Split part %d/%d reuses a saved YouTube upload receipt.", book_name, part_index, part_count)
             else:
-                privacy = str(getattr(cfg, "YOUTUBE_PRIVACY_STATUS", "schedule"))
-                cat_id = str(getattr(cfg, "YOUTUBE_CATEGORY_ID", ""))
-                sched_hours = int(getattr(cfg, "YOUTUBE_SCHEDULE_AFTER_HOURS", 24) or 24)
                 upload_result = upload_to_youtube_detailed(
                     video_path=part_state["video_path"],
                     title=final_title,
@@ -1469,6 +1472,10 @@ def cleanup_book_dir_intermediate_files(book_dir, result, book_name=""):
         return
     if not book_dir or not os.path.isdir(book_dir):
         return
+    # 可续跑的未完成任务（如分片续跑）：保留中间产物，避免已生成分片/降噪音频丢失后重新下载降噪
+    if getattr(result, "pending_resume", False) and not getattr(result, "success", False):
+        log.info("[%s] 任务可续跑，保留中间文件以便断点续跑（跳过清理）", book_name)
+        return
 
     removed_count = 0
     freed_bytes = 0
@@ -1625,10 +1632,12 @@ def finalize_book_result(result, book_dir, book_record=None):
 
 
 def finalize_successful_book_for_project(book_record, result, book_name, flag):
-    new_status = build_supabase_text_update(book_record.get("status"), [flag] if flag else [], prefer="string")
-
+    # 原子追加：单条 UPDATE 内完成“已存在判断 + 追加”，避免并发丢更新
     try:
-        _update_book_status_in_database(book_record["book_id"], new_status)
+        if str(flag or "").strip():
+            new_status = append_book_status_flag_atomic(book_record["book_id"], flag)
+        else:
+            new_status = str(book_record.get("status") or "")
         book_record["status"] = new_status
         log.info("Completed and marked status='%s'", new_status)
     except Exception as e:

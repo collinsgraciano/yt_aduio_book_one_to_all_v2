@@ -24,7 +24,7 @@
     </li>
     <li class="nav-item">
         <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-schedule" type="button">
-            <i class="bi bi-clock-history"></i> 定时备份
+            <i class="bi bi-clock-history"></i> 定时备份与历史
         </button>
     </li>
 </ul>
@@ -50,7 +50,8 @@
     <div class="tab-pane fade" id="tab-backup">
         <div class="alert alert-warning py-2 mb-3">
             <i class="bi bi-exclamation-triangle"></i>
-            备份/恢复通过 SSH 连接 VPS 执行 pg_dump/psql，确保 VPS SSH 配置正确。
+            备份/恢复通过 SSH 连接 VPS 执行 pg_dump/psql，请确保 VPS SSH 配置正确。
+            备份包含：数据库 dump（含 SHA256 清单）、.env、docker-compose.yml。
         </div>
 
         <!-- 操作按钮 -->
@@ -58,8 +59,8 @@
             <div class="col-md-4">
                 <div class="card p-3 text-center h-100">
                     <h6 class="text-muted">马上备份</h6>
-                    <p class="small text-muted">SSH→pg_dump→上传 B2 + 下载 .env/docker-compose</p>
-                    <button class="btn btn-primary" onclick="doBackup()">
+                    <p class="small text-muted mb-2">pg_dump → 完整性校验 → 上传 B2 → 清理旧备份</p>
+                    <button class="btn btn-primary" id="btnBackup" onclick="doBackup()" data-action>
                         <i class="bi bi-cloud-arrow-up"></i> 马上备份
                     </button>
                 </div>
@@ -67,7 +68,7 @@
             <div class="col-md-4">
                 <div class="card p-3 text-center h-100">
                     <h6 class="text-muted">刷新备份列表</h6>
-                    <p class="small text-muted">从 B2 拉取所有备份文件夹</p>
+                    <p class="small text-muted mb-2">从 B2 拉取备份并读取清单</p>
                     <button class="btn btn-outline-secondary" onclick="loadBackups()">
                         <i class="bi bi-arrow-clockwise"></i> 刷新
                     </button>
@@ -76,7 +77,7 @@
             <div class="col-md-4">
                 <div class="card p-3 text-center h-100">
                     <h6 class="text-muted">备份保留数量</h6>
-                    <p class="small text-muted">旧备份自动删除（在配置页设置）</p>
+                    <p class="small text-muted mb-2">旧备份自动删除（在配置页设置）</p>
                     <span class="badge bg-info text-dark fs-6" id="backupKeepBadge">-</span>
                 </div>
             </div>
@@ -86,10 +87,17 @@
         <div class="card">
             <div class="card-header"><i class="bi bi-cloud"></i> B2 中的备份</div>
             <div class="card-body p-0">
-                <table class="table table-hover mb-0">
-                    <thead><tr><th>备份文件夹</th><th>文件数</th><th>总大小</th><th>包含文件</th><th class="text-end">操作</th></tr></thead>
-                    <tbody id="backupList"><tr><td colspan="5" class="text-center text-muted py-3">点击「刷新」加载</td></tr></tbody>
-                </table>
+                <div class="table-responsive">
+                    <table class="table table-hover mb-0 align-middle">
+                        <thead><tr>
+                            <th>备份 ID</th><th>完整性</th><th>数据规模</th><th>大小</th>
+                            <th>包含文件</th><th class="text-end">操作</th>
+                        </tr></thead>
+                        <tbody id="backupList">
+                            <tr><td colspan="6" class="text-center text-muted py-3">加载中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
         </div>
 
@@ -97,18 +105,25 @@
         <div class="card mt-3">
             <div class="card-header"><i class="bi bi-database-up"></i> 恢复数据</div>
             <div class="card-body">
-                <div class="alert alert-danger py-2">
+                <div class="alert alert-danger py-2 mb-3">
                     <i class="bi bi-exclamation-triangle"></i>
-                    恢复会<strong>覆盖</strong> VPS 上的数据库和配置文件！原文件会自动备份为 .bak。
+                    <strong>恢复会覆盖 VPS 上的数据库和配置文件！</strong> 系统已内置以下保护：
+                    <ol class="mb-0 mt-1 small">
+                        <li>恢复前先下载并校验备份（SHA256 / gzip / SQL 结构），校验不通过直接中止，不触碰生产库；</li>
+                        <li>恢复前自动在 VPS 生成本库安全快照（<code>/root/audiobook_restore_snapshots</code>，保留最近 3 份）；</li>
+                        <li>数据库在<strong>单个事务</strong>中恢复，任何 SQL 错误自动整体回滚；</li>
+                        <li>恢复后逐表核对行数，核心表异常时自动用安全快照回滚；</li>
+                        <li>配置文件先备份为 .bak 再原子替换（需重启 Web 生效）。</li>
+                    </ol>
                 </div>
                 <div class="row g-2 mb-3">
-                    <div class="col-md-6">
+                    <div class="col-md-5">
                         <label class="form-label small text-muted">选择备份</label>
                         <select id="restoreSelect" class="form-select">
-                            <option value="">— 最新备份 —</option>
+                            <option value="">— 最新可用备份 —</option>
                         </select>
                     </div>
-                    <div class="col-md-6">
+                    <div class="col-md-4">
                         <label class="form-label small text-muted">恢复范围</label>
                         <select id="restoreMode" class="form-select">
                             <option value="full">完整恢复（数据库 + 配置文件）</option>
@@ -116,10 +131,21 @@
                             <option value="config_only">仅恢复配置文件</option>
                         </select>
                     </div>
+                    <div class="col-md-3">
+                        <label class="form-label small text-muted">危险选项</label>
+                        <div class="form-check mt-1">
+                            <input class="form-check-input" type="checkbox" id="forceRestore">
+                            <label class="form-check-label small text-danger" for="forceRestore">
+                                强制恢复（忽略运行中任务）
+                            </label>
+                        </div>
+                    </div>
                 </div>
                 <div class="form-check mb-2">
                     <input class="form-check-input" type="checkbox" id="restoreConfirm">
-                    <label class="form-check-label text-danger" for="restoreConfirm">我确认要覆盖 VPS 上的数据</label>
+                    <label class="form-check-label text-danger" for="restoreConfirm">
+                        我确认要覆盖 VPS 上的数据，并已了解恢复流程
+                    </label>
                 </div>
                 <button class="btn btn-danger" onclick="doRestore()" id="btnRestore" disabled>
                     <i class="bi bi-database-up"></i> 恢复数据
@@ -128,31 +154,56 @@
         </div>
     </div>
 
-    <!-- ═══ 定时备份 ═══ -->
+    <!-- ═══ 定时备份与历史 ═══ -->
     <div class="tab-pane fade" id="tab-schedule">
         <div class="alert alert-info py-2">
             <i class="bi bi-info-circle"></i>
-            开启后，后台守护线程会按设定的间隔自动执行 B2 备份。
-            调度器每小时检查一次是否到达执行时间。
+            开启后，后台调度线程每 30 秒检查一次是否到达执行时间，到点自动备份并清理旧备份。
         </div>
-        <div class="card">
-            <div class="card-body d-flex justify-content-between align-items-center">
-                <div>
-                    <h6 class="mb-0"><i class="bi bi-clock-history"></i> 定时 B2 备份</h6>
-                    <small class="text-muted">SSH→pg_dump→上传 B2，自动清理旧备份</small>
-                    <div class="small text-muted mt-1" id="scheduleLastRun">上次执行: 加载中...</div>
+        <div class="card mb-3">
+            <div class="card-body">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <div>
+                        <h6 class="mb-0"><i class="bi bi-clock-history"></i> 定时 B2 备份</h6>
+                        <small class="text-muted">pg_dump → 校验 → 上传 B2，自动清理旧备份</small>
+                        <div class="small text-muted mt-1" id="scheduleNextRun">下次执行: 加载中...</div>
+                        <div class="small text-muted" id="scheduleLastRun">上次执行: 加载中...</div>
+                        <div class="small" id="scheduleLastMessage"></div>
+                    </div>
+                    <div class="d-flex align-items-center gap-3">
+                        <div class="d-flex align-items-center gap-1">
+                            <label class="form-label mb-0 small text-muted">间隔(小时)</label>
+                            <input type="number" class="form-control form-control-sm" style="width:90px"
+                                value="24" min="1" max="720" id="scheduleInterval"
+                                onchange="updateScheduleInterval(this.value)">
+                        </div>
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" id="scheduleEnabled"
+                                onchange="toggleSchedule(this.checked)">
+                        </div>
+                    </div>
                 </div>
-                <div class="d-flex align-items-center gap-3">
-                    <div class="d-flex align-items-center gap-1">
-                        <label class="form-label mb-0 small text-muted">间隔(小时)</label>
-                        <input type="number" class="form-control form-control-sm" style="width:80px"
-                            value="24" min="1" id="scheduleInterval"
-                            onchange="updateScheduleInterval(this.value)">
-                    </div>
-                    <div class="form-check form-switch">
-                        <input class="form-check-input" type="checkbox" id="scheduleEnabled"
-                            onchange="toggleSchedule(this.checked)">
-                    </div>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-header d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-list-check"></i> 最近操作历史</span>
+                <button class="btn btn-sm btn-outline-secondary" onclick="loadHistory()">
+                    <i class="bi bi-arrow-clockwise"></i> 刷新
+                </button>
+            </div>
+            <div class="card-body p-0">
+                <div class="table-responsive">
+                    <table class="table table-sm table-hover mb-0 align-middle">
+                        <thead><tr>
+                            <th>完成时间</th><th>类型</th><th>名称</th><th>结果</th>
+                            <th>耗时</th><th>摘要</th><th class="text-end">日志</th>
+                        </tr></thead>
+                        <tbody id="historyList">
+                            <tr><td colspan="7" class="text-center text-muted py-3">加载中...</td></tr>
+                        </tbody>
+                    </table>
                 </div>
             </div>
         </div>
@@ -163,10 +214,10 @@
 <div class="card mt-3" id="logCard" style="display:none">
     <div class="card-header d-flex justify-content-between align-items-center">
         <span><i class="bi bi-terminal"></i> 执行日志 <span class="badge bg-info text-dark ms-2" id="logScriptName"></span></span>
-        <button class="btn btn-sm btn-outline-secondary" onclick="clearLog()"><i class="bi bi-eraser"></i> 清空</button>
+        <button class="btn btn-sm btn-outline-secondary" onclick="clearLog()"><i class="bi bi-eraser"></i> 清空显示</button>
     </div>
     <div class="card-body p-0">
-        <div class="log-container" id="logContainer" style="min-height:200px;max-height:500px"><p class="text-muted text-center py-3">等待执行...</p></div>
+        <div class="log-container" id="logContainer" style="min-height:200px;max-height:500px;overflow:auto"><p class="text-muted text-center py-3">等待执行...</p></div>
     </div>
 </div>
 {% endblock %}
@@ -176,6 +227,15 @@
 let pollTimer = null;
 let lastLogCount = 0;
 let secretKeys = [];
+let isRunning = false;
+let initialPoll = true;
+let historyCache = [];
+
+function esc(v) {
+    return String(v == null ? '' : v)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 
 async function loadConfig() {
     try {
@@ -183,39 +243,35 @@ async function loadConfig() {
         secretKeys = data.secret_keys || [];
         const config = data.config;
 
-        // 依赖检查
         const alertEl = document.getElementById('depAlert');
         if (!data.available) {
-            alertEl.innerHTML = '<div class="alert alert-danger py-2 mb-3"><i class="bi bi-exclamation-triangle"></i> 依赖未安装: ' + data.import_error + '。请在 requirements.txt 中添加 paramiko 和 boto3 后重新构建。</div>';
+            alertEl.innerHTML = '<div class="alert alert-danger py-2 mb-3"><i class="bi bi-exclamation-triangle"></i> 依赖未安装: ' + esc(data.import_error) + '。请在 requirements.txt 中添加 paramiko 和 boto3 后重新构建。</div>';
         } else {
             alertEl.innerHTML = '';
         }
 
-        // 按分组渲染表单
         const groups = data.groups || [];
         let html = '';
         for (const group of groups) {
-            html += '<div class="card mb-3"><div class="card-header py-2"><i class="bi ' + group.icon + '"></i> ' + group.title + '</div><div class="card-body">';
+            html += '<div class="card mb-3"><div class="card-header py-2"><i class="bi ' + esc(group.icon) + '"></i> ' + esc(group.title) + '</div><div class="card-body">';
             html += '<div class="row g-3">';
             for (const key of group.keys) {
                 const val = config[key] || '';
                 const isSecret = secretKeys.includes(key);
                 const inputType = isSecret ? 'password' : 'text';
-                let label = key;
-                // 友好标签
                 const labelMap = {
                     'VPS_HOST': 'VPS 主机地址', 'VPS_PORT': 'SSH 端口', 'VPS_USER': 'SSH 用户名', 'VPS_PASS': 'SSH 密码',
                     'VPS_CONTAINER': 'Docker 容器名', 'VPS_DB_USER': '数据库用户', 'VPS_DB_NAME': '数据库名', 'VPS_PROJECT_DIR': '项目目录',
                     'B2_ENDPOINT': 'B2 Endpoint', 'B2_ACCESS_KEY_ID': 'B2 Key ID', 'B2_SECRET_ACCESS_KEY': 'B2 Application Key', 'B2_BUCKET': 'B2 Bucket 名',
-                    'BACKUP_KEEP': '保留备份数', 'BACKUP_INTERVAL_HOURS': '备份间隔(小时)',
+                    'BACKUP_KEEP': '保留备份数',
                 };
                 const displayLabel = labelMap[key] || key;
                 html += '<div class="col-md-6">';
-                html += '<label class="form-label small text-muted">' + displayLabel + ' <code class="text-secondary">' + key + '</code></label>';
-                if (key === 'BACKUP_KEEP' || key === 'BACKUP_INTERVAL_HOURS' || key === 'VPS_PORT') {
-                    html += '<input type="number" class="form-control" id="cfg_' + key + '" value="' + val + '" min="1">';
+                html += '<label class="form-label small text-muted">' + esc(displayLabel) + ' <code class="text-secondary">' + esc(key) + '</code></label>';
+                if (key === 'BACKUP_KEEP' || key === 'VPS_PORT') {
+                    html += '<input type="number" class="form-control" id="cfg_' + esc(key) + '" value="' + esc(val) + '" min="1">';
                 } else {
-                    html += '<input type="' + inputType + '" class="form-control" id="cfg_' + key + '" value="' + val + '" placeholder="' + displayLabel + '">';
+                    html += '<input type="' + inputType + '" class="form-control" id="cfg_' + esc(key) + '" value="' + esc(val) + '" placeholder="' + esc(displayLabel) + '">';
                 }
                 html += '</div>';
             }
@@ -223,12 +279,11 @@ async function loadConfig() {
         }
         document.getElementById('configFormArea').innerHTML = html;
 
-        // 更新备份保留数量 Badge
         const keepVal = config['BACKUP_KEEP'] || '-';
         const badge = document.getElementById('backupKeepBadge');
         if (badge) badge.textContent = keepVal + ' 份';
     } catch (e) {
-        document.getElementById('configFormArea').innerHTML = '<div class="alert alert-danger">加载配置失败: ' + e.message + '</div>';
+        document.getElementById('configFormArea').innerHTML = '<div class="alert alert-danger">加载配置失败: ' + esc(e.message) + '</div>';
     }
 }
 
@@ -238,7 +293,7 @@ async function saveConfig() {
         'VPS_HOST', 'VPS_PORT', 'VPS_USER', 'VPS_PASS',
         'VPS_CONTAINER', 'VPS_DB_USER', 'VPS_DB_NAME', 'VPS_PROJECT_DIR',
         'B2_ENDPOINT', 'B2_ACCESS_KEY_ID', 'B2_SECRET_ACCESS_KEY', 'B2_BUCKET',
-        'BACKUP_KEEP', 'BACKUP_INTERVAL_HOURS',
+        'BACKUP_KEEP',
     ];
     for (const key of allKeys) {
         const el = document.getElementById('cfg_' + key);
@@ -251,114 +306,247 @@ async function saveConfig() {
     } catch (e) { showToast(e.message, 'danger'); }
 }
 
+function updateActionButtons() {
+    document.querySelectorAll('[data-action]').forEach(btn => {
+        if (btn.id === 'btnRestore') {
+            const confirmed = document.getElementById('restoreConfirm').checked;
+            btn.disabled = isRunning || !confirmed;
+        } else {
+            btn.disabled = isRunning;
+        }
+    });
+    document.querySelectorAll('[data-row-action]').forEach(btn => { btn.disabled = isRunning; });
+}
+
+function setBadge(running, exitCode) {
+    const badge = document.getElementById('scriptStatus');
+    if (running) {
+        badge.textContent = '运行中';
+        badge.className = 'badge bg-warning text-dark';
+    } else if (exitCode === 0) {
+        badge.textContent = '已完成';
+        badge.className = 'badge bg-success';
+    } else if (exitCode !== null && exitCode !== undefined) {
+        badge.textContent = '失败';
+        badge.className = 'badge bg-danger';
+    } else {
+        badge.textContent = '空闲';
+        badge.className = 'badge bg-info text-dark';
+    }
+}
+
+function showLogCard(label) {
+    document.getElementById('logCard').style.display = '';
+    document.getElementById('logScriptName').textContent = label || '';
+}
+
+function resetLogContainer() {
+    document.getElementById('logContainer').innerHTML = '';
+    lastLogCount = 0;
+}
+
+function appendLogs(logs, container) {
+    if (!logs || logs.length === 0) return;
+    if (logs.length < lastLogCount) {
+        // 新任务开始，日志从头来
+        container.innerHTML = '';
+        lastLogCount = 0;
+    }
+    for (const line of logs.slice(lastLogCount)) {
+        const p = document.createElement('p');
+        p.className = 'log-line mb-1 small';
+        p.style.whiteSpace = 'pre-wrap';
+        p.textContent = line;
+        container.appendChild(p);
+    }
+    lastLogCount = logs.length;
+    container.scrollTop = container.scrollHeight;
+}
+
+function ensurePolling() {
+    if (!pollTimer) {
+        pollTimer = setInterval(() => { if (!document.hidden) pollStatus(false); }, 1000);
+    }
+}
+
+function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+async function pollStatus(isInitialPoll) {
+    try {
+        const data = await api('/api/b2-backup/status');
+        const container = document.getElementById('logContainer');
+        isRunning = !!data.running;
+        setBadge(data.running, data.exit_code);
+
+        if (data.running) {
+            showLogCard(data.script_name || '执行中');
+            appendLogs(data.logs, container);
+            ensurePolling();
+        } else if (data.exit_code !== null && data.exit_code !== undefined) {
+            // 展示最近一次任务日志（含页面刷新后）
+            showLogCard(data.script_name || '最近一次任务');
+            appendLogs(data.logs, container);
+            stopPolling();
+            if (!isInitialPoll && !initialPoll) {
+                if (data.exit_code === 0) {
+                    showToast('执行完成', 'success');
+                } else {
+                    showToast('执行失败: ' + (data.error || '详见日志'), 'danger');
+                }
+                loadBackups(); loadSchedule(); loadHistory();
+            }
+            initialPoll = false;
+        } else {
+            stopPolling();
+            initialPoll = false;
+        }
+        updateActionButtons();
+    } catch (e) {
+        console.error('poll error:', e);
+    }
+}
+
+async function startLogPolling(label) {
+    showLogCard(label);
+    resetLogContainer();
+    lastLogCount = 0;
+    initialPoll = false;
+    try {
+        const data = await api('/api/b2-backup/status');
+        isRunning = !!data.running;
+        appendLogs(data.logs, document.getElementById('logContainer'));
+        setBadge(data.running, data.exit_code);
+        updateActionButtons();
+        if (data.running) ensurePolling();
+    } catch (e) { /* ignore */ }
+    ensurePolling();
+}
+
 async function doBackup() {
     try {
-        await api('/api/b2-backup/backup', { method: 'POST' });
-        showToast('B2备份已启动', 'success');
-        startLogPolling('B2备份');
+        const data = await api('/api/b2-backup/backup', { method: 'POST' });
+        showToast(data.message || 'B2备份已启动', 'success');
+        startLogPolling(data.name || 'B2备份');
+    } catch (e) { showToast(e.message, 'danger'); }
+}
+
+async function doVerify(folder) {
+    try {
+        const data = await api('/api/b2-backup/verify', { method: 'POST', body: JSON.stringify({ folder }) });
+        showToast(data.message || '开始校验', 'success');
+        startLogPolling(data.name || 'B2校验');
     } catch (e) { showToast(e.message, 'danger'); }
 }
 
 async function doRestore() {
     const folder = document.getElementById('restoreSelect').value || null;
     const mode = document.getElementById('restoreMode').value;
-    const body = { confirm: true, folder };
+    const force = document.getElementById('forceRestore').checked;
+    const body = { confirm: true, folder, force };
     if (mode === 'db_only') body.db_only = true;
     if (mode === 'config_only') body.config_only = true;
     try {
-        await api('/api/b2-backup/restore', { method: 'POST', body: JSON.stringify(body) });
-        const label = folder || '最新备份';
-        showToast('恢复已启动: ' + label, 'success');
-        startLogPolling('B2恢复');
+        const data = await api('/api/b2-backup/restore', { method: 'POST', body: JSON.stringify(body) });
+        showToast(data.message || '恢复已启动', 'success');
+        startLogPolling(data.name || 'B2恢复');
     } catch (e) { showToast(e.message, 'danger'); }
 }
 
-function startLogPolling(label) {
-    document.getElementById('logCard').style.display = '';
-    document.getElementById('logScriptName').textContent = label;
-    document.getElementById('logContainer').innerHTML = '';
-    lastLogCount = 0;
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(() => { if (!document.hidden) pollStatus(); }, 1000);
-    pollStatus();
-}
-
-let pollInFlight = false;
-
-async function pollStatus() {
-    if (pollInFlight) return;
-    pollInFlight = true;
+async function deleteBackup(folder) {
+    if (!confirm('确定删除备份 ' + folder + ' 吗？删除后无法恢复。')) return;
     try {
-        const data = await api('/api/b2-backup/status');
-        const badge = document.getElementById('scriptStatus');
-        const container = document.getElementById('logContainer');
-        if (data.running) {
-            badge.textContent = '运行中';
-            badge.className = 'badge bg-warning text-dark';
-        } else if (data.exit_code !== null) {
-            badge.textContent = data.exit_code === 0 ? '已完成' : '失败';
-            badge.className = 'badge bg-' + (data.exit_code === 0 ? 'success' : 'danger');
-            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-            showToast('执行完成，退出码: ' + data.exit_code, data.exit_code === 0 ? 'success' : 'danger');
-            loadBackups(); loadSchedule();
-        } else {
-            badge.textContent = '空闲'; badge.className = 'badge bg-info text-dark';
-        }
-        if (data.logs.length > lastLogCount) {
-            for (const line of data.logs.slice(lastLogCount)) {
-                const p = document.createElement('p');
-                p.className = 'log-line';
-                p.textContent = line;
-                container.appendChild(p);
-            }
-            lastLogCount = data.logs.length;
-            container.scrollTop = container.scrollHeight;
-        }
-    } catch (e) { console.error('poll error:', e); }
-    finally { pollInFlight = false; }
+        const data = await api('/api/b2-backup/backups/' + encodeURIComponent(folder) + '?confirm=true', { method: 'DELETE' });
+        showToast(data.message || '已删除', 'success');
+        loadBackups(); loadHistory();
+    } catch (e) { showToast(e.message, 'danger'); }
 }
 
-function clearLog() { document.getElementById('logContainer').innerHTML = ''; lastLogCount = 0; }
+function clearLog() { resetLogContainer(); }
 
 async function loadBackups() {
     const tbody = document.getElementById('backupList');
     const sel = document.getElementById('restoreSelect');
-    tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">加载中...</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-3">加载中...</td></tr>';
     try {
         const data = await api('/api/b2-backup/backups');
         if (data.error) {
-            tbody.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">' + data.error + '</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="6" class="text-center text-danger py-3">' + esc(data.error) + '</td></tr>';
             return;
         }
-        if (data.backups.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">暂无备份</td></tr>';
-            sel.innerHTML = '<option value="">— 最新备份 —</option>';
+        if (!data.backups || data.backups.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-3">暂无备份</td></tr>';
+            sel.innerHTML = '<option value="">— 最新可用备份 —</option>';
             return;
         }
         tbody.innerHTML = data.backups.map(b => {
             const fileNames = b.files.map(f => f.name).join(', ');
-            return '<tr><td><code>' + b.folder + '</code></td><td>' + b.file_count + '</td><td>' + b.total_size_text + '</td><td class="small text-muted">' + fileNames + '</td><td class="text-end"><button class="btn btn-sm btn-outline-danger" onclick="useRestore(\'' + b.folder + '\')"><i class="bi bi-arrow-right-circle"></i> 恢复</button></td></tr>';
+            const status = b.complete
+                ? '<span class="badge bg-success">完整</span>'
+                : '<span class="badge bg-warning text-dark" title="' + esc(b.warning) + '">不完整</span>';
+            const warn = b.warning && b.complete ? '<div class="small text-muted">' + esc(b.warning) + '</div>' : '';
+            let scale = '-';
+            if (b.books != null) {
+                scale = '<span title="books">' + esc(b.books) + ' 本</span>' +
+                    (b.chapters != null ? ' / <span title="audio_chapters">' + esc(b.chapters) + ' 章</span>' : '') +
+                    (b.table_count ? '<div class="small text-muted">' + esc(b.table_count) + ' 张表</div>' : '');
+            }
+            const idSafe = esc(b.folder);
+            const folderArg = "'" + String(b.folder).replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
+            return '<tr>' +
+                '<td><code>' + idSafe + '</code>' + (b.created_at ? '<div class="small text-muted">' + esc(fmtTime(b.created_at)) + '</div>' : '') + '</td>' +
+                '<td>' + status + warn + '</td>' +
+                '<td>' + scale + '</td>' +
+                '<td>' + esc(b.total_size_text) + '</td>' +
+                '<td class="small text-muted">' + esc(fileNames) + '</td>' +
+                '<td class="text-end text-nowrap">' +
+                    '<button class="btn btn-sm btn-outline-info" data-row-action onclick="doVerify(' + folderArg + ')"><i class="bi bi-shield-check"></i> 校验</button> ' +
+                    '<button class="btn btn-sm btn-outline-danger" data-row-action onclick="useRestore(' + folderArg + ')"><i class="bi bi-arrow-right-circle"></i> 恢复</button> ' +
+                    '<button class="btn btn-sm btn-outline-secondary" data-row-action onclick="deleteBackup(' + folderArg + ')"><i class="bi bi-trash"></i></button>' +
+                '</td></tr>';
         }).join('');
         const cur = sel.value;
-        sel.innerHTML = '<option value="">— 最新备份 —</option>' + data.backups.map(b => '<option value="' + b.folder + '">' + b.folder + ' (' + b.total_size_text + ')</option>').join('');
-        sel.value = cur;
+        sel.innerHTML = '<option value="">— 最新可用备份 —</option>' + data.backups
+            .filter(b => b.complete)
+            .map(b => '<option value="' + esc(b.folder) + '">' + esc(b.folder) +
+                (b.complete ? '' : ' (不完整)') + ' · ' + esc(b.total_size_text) + '</option>').join('');
+        if (cur && Array.from(sel.options).some(o => o.value === cur)) sel.value = cur;
+        updateActionButtons();
     } catch (e) {
-        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">' + e.message + '</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="text-center text-danger py-3">' + esc(e.message) + '</td></tr>';
     }
 }
 
 function useRestore(folder) {
     document.querySelector('button[data-bs-target="#tab-backup"]').click();
-    document.getElementById('restoreSelect').value = folder;
+    const sel = document.getElementById('restoreSelect');
+    if (!Array.from(sel.options).some(o => o.value === folder)) {
+        const opt = document.createElement('option');
+        opt.value = folder; opt.textContent = folder;
+        sel.appendChild(opt);
+    }
+    sel.value = folder;
+    document.getElementById('tab-backup').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function loadSchedule() {
     try {
         const data = await api('/api/b2-backup/schedule');
-        document.getElementById('scheduleEnabled').checked = data.enabled;
-        document.getElementById('scheduleInterval').value = data.interval_hours;
+        document.getElementById('scheduleEnabled').checked = !!data.enabled;
+        document.getElementById('scheduleInterval').value = data.interval_hours || 24;
+        document.getElementById('scheduleNextRun').textContent = '下次执行: ' +
+            (data.enabled ? (data.next_run || '即将执行') : '未开启');
         const lastRun = data.last_run ? fmtTime(data.last_run) : '从未执行';
-        document.getElementById('scheduleLastRun').textContent = '上次执行: ' + lastRun;
+        const statusText = data.last_status ? (data.last_status === 'success' ? '成功' : '失败') : '';
+        document.getElementById('scheduleLastRun').textContent = '上次执行: ' + lastRun + (statusText ? ' (' + statusText + ')' : '');
+        const msgEl = document.getElementById('scheduleLastMessage');
+        if (data.last_message) {
+            msgEl.textContent = '结果: ' + data.last_message;
+            msgEl.className = 'small ' + (data.last_status === 'success' ? 'text-success' : 'text-danger');
+        } else {
+            msgEl.textContent = '';
+        }
     } catch (e) { console.error(e); }
 }
 
@@ -367,6 +555,7 @@ async function toggleSchedule(enabled) {
     try {
         await api('/api/b2-backup/schedule', { method: 'POST', body: JSON.stringify({ enabled, interval_hours: interval }) });
         showToast('定时备份已' + (enabled ? '开启' : '关闭'));
+        loadSchedule();
     } catch (e) { showToast(e.message, 'danger'); loadSchedule(); }
 }
 
@@ -374,15 +563,73 @@ async function updateScheduleInterval(hours) {
     try {
         await api('/api/b2-backup/schedule', { method: 'POST', body: JSON.stringify({ interval_hours: parseInt(hours) || 24 }) });
         showToast('间隔已更新为 ' + hours + ' 小时');
+        loadSchedule();
     } catch (e) { showToast(e.message, 'danger'); }
 }
 
+function summarize(entry) {
+    const s = entry.summary || {};
+    if (entry.kind === 'backup' && s.folder) return '备份 ' + s.folder + (s.dump_size ? ' (' + Math.round(s.dump_size / 1048576) + ' MB)' : '');
+    if (entry.kind === 'restore') return '恢复 ' + (s.folder || '') + (s.db_restored ? ' [DB已恢复]' : '') + (s.pre_restore_snapshot ? ' 快照已生成' : '');
+    if (entry.kind === 'verify') return '校验 ' + (s.folder || '') + (s.ok ? ' 通过' : ' 未通过');
+    return entry.error || '';
+}
+
+async function loadHistory() {
+    const tbody = document.getElementById('historyList');
+    try {
+        const data = await api('/api/b2-backup/history?limit=20');
+        historyCache = data.history || [];
+        if (historyCache.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-3">暂无历史记录</td></tr>';
+            return;
+        }
+        const kindLabels = { backup: '备份', restore: '恢复', verify: '校验' };
+        tbody.innerHTML = historyCache.map((h, i) => {
+            const ok = h.ok || h.exit_code === 0;
+            return '<tr>' +
+                '<td class="small">' + esc(h.finished_at ? fmtTime(h.finished_at) : '-') + '</td>' +
+                '<td><span class="badge bg-secondary">' + esc(kindLabels[h.kind] || h.kind || '-') + '</span></td>' +
+                '<td class="small">' + esc(h.name || '') + '</td>' +
+                '<td>' + (ok ? '<span class="badge bg-success">成功</span>' : '<span class="badge bg-danger">失败</span>') + '</td>' +
+                '<td class="small">' + esc(h.duration_seconds != null ? h.duration_seconds + 's' : '-') + '</td>' +
+                '<td class="small text-muted">' + esc(summarize(h)) + '</td>' +
+                '<td class="text-end"><button class="btn btn-sm btn-outline-secondary" onclick="showHistoryLogs(' + i + ')"><i class="bi bi-terminal"></i> 日志</button></td>' +
+                '</tr>';
+        }).join('');
+    } catch (e) {
+        tbody.innerHTML = '<tr><td colspan="7" class="text-center text-danger py-3">' + esc(e.message) + '</td></tr>';
+    }
+}
+
+function showHistoryLogs(idx) {
+    const h = historyCache[idx];
+    if (!h) return;
+    showLogCard((h.name || '') + ' · ' + (h.finished_at ? fmtTime(h.finished_at) : ''));
+    const container = document.getElementById('logContainer');
+    container.innerHTML = '';
+    const logs = h.logs_tail || [];
+    if (logs.length === 0) {
+        container.innerHTML = '<p class="text-muted text-center py-3">无日志</p>';
+        return;
+    }
+    for (const line of logs) {
+        const p = document.createElement('p');
+        p.className = 'log-line mb-1 small';
+        p.style.whiteSpace = 'pre-wrap';
+        p.textContent = line;
+        container.appendChild(p);
+    }
+    lastLogCount = logs.length;
+    document.getElementById('logCard').scrollIntoView({ behavior: 'smooth', block: 'end' });
+}
+
 // 确认框联动
-document.getElementById('restoreConfirm').addEventListener('change', e => {
-    document.getElementById('btnRestore').disabled = !e.target.checked;
-});
+document.getElementById('restoreConfirm').addEventListener('change', updateActionButtons);
+document.getElementById('forceRestore').addEventListener('change', updateActionButtons);
 
 // 初始化
-loadConfig(); loadBackups(); loadSchedule(); pollStatus();
+loadConfig(); loadBackups(); loadSchedule(); loadHistory();
+pollStatus(true).then(() => { updateActionButtons(); });
 </script>
 {% endblock %}

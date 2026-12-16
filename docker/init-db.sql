@@ -214,7 +214,7 @@ INSERT INTO public.global_settings (setting_key, setting_value, description, is_
     ('HF_DATASET_ZIP_URLS', '', 'Hugging Face Datasets ZIP 下载链接', false),
     ('BUCKET_IDS', '', 'Hugging Face Bucket ID 列表', false),
     ('AI_API_BASE_URL', 'http://45.13.214.22:3000/v1', '统一 AI 服务 Base URL（文本与图片生成共用）', false),
-    ('AI_API_KEY', '25459c7763f9d1970de1050b7f9b1fde5b9f91e02b7b8bb6', '统一 AI 服务认证密钥', true),
+    ('AI_API_KEY', '', '统一 AI 服务认证密钥（部署后在全局设置中填写，勿写入仓库）', true),
     ('TG_BOT_TOKEN', '', 'Telegram Bot Token（用于从TG下载已降噪音频缓存，多个Token用英文逗号分隔以支持多Bot轮换下载）', true),
     ('TG_CHAT_ID', '', 'Telegram Chat ID（音频缓存所在的聊天/频道ID）', false)
 ON CONFLICT (setting_key) DO NOTHING;

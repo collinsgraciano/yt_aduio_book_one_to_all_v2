@@ -422,6 +422,35 @@ def _update_book_status_in_database(book_id, status_value):
     )
 
 
+def append_book_status_flag_atomic(book_id, flag):
+    """原子地把 flag 追加到 books.status（逗号分隔的标志集合）。
+
+    用单条 UPDATE 完成“判断是否已存在 + 追加”，避免读出-追加-写回在并发下丢失更新。
+    返回追加后的 status；若 flag 已存在则返回当前 status。
+    """
+    flag = str(flag or "").strip()
+    if not flag:
+        return ""
+    table_sql = get_public_table_identifier("books")
+    row = execute_postgres_fetchone(
+        sql.SQL(
+            "UPDATE {tbl} SET status = CASE WHEN status IS NULL OR btrim(status) = '' "
+            "THEN %s ELSE status || ',' || %s END, updated_at = now() "
+            "WHERE book_id = %s AND (status IS NULL OR btrim(status) = '' "
+            "OR position(',' || %s || ',' in ',' || status || ',') = 0) "
+            "RETURNING status"
+        ).format(tbl=table_sql),
+        (flag, flag, str(book_id), flag),
+    )
+    if row and row.get("status") is not None:
+        return row["status"]
+    current = execute_postgres_fetchone(
+        sql.SQL("SELECT status FROM {} WHERE book_id = %s").format(table_sql),
+        (str(book_id),),
+    )
+    return (current or {}).get("status") or ""
+
+
 def _update_book_tags_in_database(book_id, tags_value):
     table_sql = get_public_table_identifier("books")
     execute_postgres(

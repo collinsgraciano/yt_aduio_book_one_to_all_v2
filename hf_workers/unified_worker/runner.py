@@ -209,6 +209,7 @@ def run_upload_test(params: dict, config: dict) -> dict:
             resp = _requests.get(
                 f"{oauth_base}/{channel_name}/info",
                 timeout=30,
+                headers={"X-Relay-Key": str(config.get("RELAY_API_KEY", "") or "")} if config.get("RELAY_API_KEY") else {},
             )
             data = resp.json()
 

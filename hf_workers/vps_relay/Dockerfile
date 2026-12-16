@@ -11,12 +11,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # 安装 Python 依赖
-COPY requirements.txt .
+# 构建上下文为仓库根目录（见 docker-compose.yml 的 context: .）
+COPY hf_workers/vps_relay/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制应用代码
-COPY app.py .
-COPY shared.py .
+COPY hf_workers/vps_relay/app.py .
+COPY hf_workers/vps_relay/shared.py .
+# 配置类型注册表：与后端/Worker 共用同一份定义
+COPY pipeline/config_registry.py .
 
 # 数据卷（relay_config.json + oauth_tokens）
 RUN mkdir -p /data

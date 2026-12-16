@@ -11,13 +11,13 @@ cd /root/audiobook
 
 # 2. 配置环境变量
 cp .env.example .env
-# 编辑 .env，设置 POSTGRES_PASSWORD, SECRET_KEY, BASE_URL
+# 编辑 .env，设置 POSTGRES_PASSWORD, SECRET_KEY, BASE_URL, APP_PASSWORD, RELAY_WEB_PASSWORD, RELAY_API_KEY
 
 # 3. 一键部署
 bash scripts/deploy/git-server-deploy.sh
 ```
 
-浏览器打开 `http://服务器IP:59386`，默认密码 `inriynisse`。
+浏览器打开 `http://服务器IP:59386`，使用 `.env` 中 `APP_PASSWORD` 设置的密码登录（仓库不提供默认密码）。
 
 ## 日常更新
 
