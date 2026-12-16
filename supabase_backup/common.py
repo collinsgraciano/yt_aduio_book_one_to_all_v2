@@ -131,6 +131,14 @@ def get_vps_snapshot_dir() -> str:
     """VPS 上恢复前安全快照的存放目录。"""
     return _cfg("VPS_SNAPSHOT_DIR", "/root/audiobook_restore_snapshots")
 
+def get_vps_relay_container() -> str:
+    """HF 中继调度器容器名。"""
+    return _cfg("VPS_RELAY_CONTAINER", "hf-vps-relay")
+
+def get_vps_relay_config_path() -> str:
+    """容器内中继配置文件路径（位于 /data 卷挂载点下）。"""
+    return _cfg("VPS_RELAY_CONFIG_PATH", "/data/relay_config.json")
+
 def get_b2_endpoint() -> str:
     return _cfg("B2_ENDPOINT", "")
 

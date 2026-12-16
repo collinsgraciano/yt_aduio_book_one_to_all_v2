@@ -55,3 +55,6 @@ music/
 .codely-cli/
 .workbuddy/
 CODELY.md
+
+# Python venv
+.venv/

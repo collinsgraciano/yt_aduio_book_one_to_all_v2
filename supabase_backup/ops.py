@@ -27,7 +27,8 @@ from pathlib import Path
 from common import (
     get_vps_host, get_vps_port, get_vps_user,
     get_vps_container, get_vps_db_user, get_vps_db_name,
-    get_vps_project_dir, get_vps_snapshot_dir, get_b2_bucket,
+    get_vps_project_dir, get_vps_snapshot_dir,
+    get_vps_relay_container, get_vps_relay_config_path, get_b2_bucket,
     get_backup_keep, missing_b2_keys, missing_vps_keys,
     validate_project_dir, validate_folder_name,
     ssh_connect, run_remote, sftp_read, sftp_write, sftp_put_file, sftp_get_file,
@@ -221,6 +222,105 @@ def _prune_old_backups(keep: int, current_folder: str, log) -> list[str]:
     return deleted
 
 
+def _relay_host_cfg_path(volume_dir: str) -> str:
+    """将容器内 /data/xxx 路径映射为 relay-data 卷在宿主机上的文件路径。"""
+    cfg_path = get_vps_relay_config_path()
+    rel = cfg_path[len("/data/"):] if cfg_path.startswith("/data/") else os.path.basename(cfg_path)
+    return f"{volume_dir.rstrip('/')}/{rel}"
+
+
+def _read_relay_config(ssh) -> bytes:
+    """读取中继运行配置 relay_config.json：优先容器内读取，回退 relay-data 卷文件。"""
+    container = get_vps_relay_container()
+    cfg_path = get_vps_relay_config_path()
+    rc, out, _ = run_remote(
+        ssh, f"docker exec {shlex.quote(container)} cat {shlex.quote(cfg_path)}", timeout=30
+    )
+    if rc == 0 and out.strip():
+        return out.encode("utf-8")
+
+    rc, out, _ = run_remote(ssh, "docker volume ls -q 2>/dev/null || true", timeout=30)
+    for vol in [v.strip() for v in (out or "").splitlines() if v.strip()]:
+        if not (vol == "relay-data" or vol.endswith("_relay-data")):
+            continue
+        rc2, mp, _ = run_remote(ssh, f"docker volume inspect -f '{{{{.Mountpoint}}}}' {shlex.quote(vol)}")
+        if rc2 != 0 or not mp.strip():
+            continue
+        try:
+            data = sftp_read(ssh, _relay_host_cfg_path(mp.strip()))
+        except Exception:  # noqa: BLE001
+            continue
+        if data and data.strip():
+            return data
+    raise RuntimeError(f"容器 {container} 与 relay-data 卷中都未找到 {cfg_path}")
+
+
+def _relay_volume_dir(ssh, project_dir: str, log) -> str:
+    """定位（不存在则创建）relay-data 卷的宿主机目录。"""
+    rc, out, _ = run_remote(ssh, "docker volume ls -q 2>/dev/null || true", timeout=30)
+    vols = [v.strip() for v in (out or "").splitlines() if v.strip()]
+    target = next((v for v in vols if v == "relay-data" or v.endswith("_relay-data")), "")
+    if not target:
+        name = Path(project_dir).name.strip().lower().replace(" ", "_") or "audiobook"
+        target = f"{name}_relay-data"
+        rc, _, err = run_remote(ssh, f"docker volume create {shlex.quote(target)}", timeout=30)
+        if rc != 0:
+            raise RuntimeError(f"创建 relay-data 卷 {target} 失败: {err[:200]}")
+        log(f"  已创建 relay-data 卷: {target}（供中继容器首次启动挂载）")
+    rc, mp, err = run_remote(ssh, f"docker volume inspect -f '{{{{.Mountpoint}}}}' {shlex.quote(target)}")
+    if rc != 0 or not mp.strip():
+        raise RuntimeError(f"无法定位 relay-data 卷 {target} 的目录: {err[:200]}")
+    return mp.strip()
+
+
+def _restore_relay_config(ssh, data: bytes, log, ts: str) -> None:
+    """把 relay_config.json 写回中继容器（运行中优先）或 relay-data 卷，并让中继重载。"""
+    container = get_vps_relay_container()
+    cfg_path = get_vps_relay_config_path()
+    remote_tmp = f"/tmp/audiobook_relay_config_{ts}.json"
+    try:
+        project_dir = validate_project_dir(get_vps_project_dir())
+        sftp_write(ssh, remote_tmp, data)
+        rc, out, _ = run_remote(
+            ssh, f"docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(container)} 2>/dev/null || true"
+        )
+        running = rc == 0 and out.strip() == "true"
+        if running:
+            run_remote(
+                ssh,
+                f"docker exec {shlex.quote(container)} sh -c "
+                + shlex.quote(f"cp -p {cfg_path} {cfg_path}.bak_{ts} 2>/dev/null || true"),
+            )
+            rc, _, err = run_remote(
+                ssh, f"docker cp {shlex.quote(remote_tmp)} {shlex.quote(container)}:{cfg_path}"
+            )
+            if rc != 0:
+                raise RuntimeError(f"docker cp 写入 {container}:{cfg_path} 失败: {err[:200]}")
+            rc, _, err = run_remote(ssh, f"docker restart {shlex.quote(container)}", timeout=120)
+            if rc != 0:
+                log(f"  WARN: relay_config.json 已写入但重启中继容器失败: {err[:200]}")
+            else:
+                log(f"  OK: relay_config.json 已恢复并重启中继容器 {container} 生效")
+        else:
+            mp = _relay_volume_dir(ssh, project_dir, log)
+            host_cfg = _relay_host_cfg_path(mp)
+            run_remote(
+                ssh,
+                f"cp -p {shlex.quote(host_cfg)} {shlex.quote(host_cfg)}.bak_{ts} 2>/dev/null || true",
+            )
+            rc, _, err = run_remote(
+                ssh, f"cp {shlex.quote(remote_tmp)} {shlex.quote(host_cfg)} && chmod 644 {shlex.quote(host_cfg)}"
+            )
+            if rc != 0:
+                raise RuntimeError(f"写入 relay-data 卷 {host_cfg} 失败: {err[:200]}")
+            log("  OK: relay_config.json 已写入 relay-data 卷（中继容器启动时自动加载）")
+    finally:
+        try:
+            run_remote(ssh, f"rm -f {shlex.quote(remote_tmp)}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _build_files_meta(tmp_dir: Path, names: list[tuple[str, bytes | None]]) -> dict:
     """辅助：为内存中的小文件生成 manifest 条目。"""
     meta = {}
@@ -308,6 +408,13 @@ def do_backup(log=print, keep: int | None = None, tmp_dir: str | None = None) ->
             except Exception as e:  # noqa: BLE001
                 config_errors[name] = str(e)
                 log(f"  WARN: 读取 {name} 失败: {e}")
+        try:
+            relay_data = _read_relay_config(ssh)
+            config_bytes["relay_config.json"] = relay_data
+            log(f"  OK: relay_config.json ({format_size(len(relay_data))})")
+        except Exception as e:  # noqa: BLE001
+            config_errors["relay_config.json"] = str(e)
+            log(f"  WARN: 读取 relay_config.json 失败: {e}")
 
         # 4) 上传（manifest 最后上传，作为备份完整的提交标志）
         log("\n--- 4/4 上传到 Backblaze B2 ---")
@@ -319,7 +426,7 @@ def do_backup(log=print, keep: int | None = None, tmp_dir: str | None = None) ->
 
         for name, data in config_bytes.items():
             key = f"{ts}/{name}"
-            content_type = "text/plain" if name == ".env" else "text/yaml"
+            content_type = "text/yaml" if name == "docker-compose.yml" else "text/plain"
             if upload_to_b2(key, data, content_type):
                 uploaded_keys.append(key)
                 log(f"  OK: {name} ({format_size(len(data))})")
@@ -349,7 +456,10 @@ def do_backup(log=print, keep: int | None = None, tmp_dir: str | None = None) ->
                 "table_count": len(info["tables"]),
                 "has_terminator": info["has_terminator"],
             },
-            "config_files": _build_files_meta(work_dir, [(n, config_bytes.get(n)) for n in (".env", "docker-compose.yml")]),
+            "config_files": _build_files_meta(
+                work_dir,
+                [(n, config_bytes.get(n)) for n in (".env", "docker-compose.yml", "relay_config.json")],
+            ),
             "missing_config_files": config_errors,
             "db": {
                 "server_version": db_summary.get("server_version", ""),
@@ -577,13 +687,13 @@ def do_restore(
         # 配置文件内容
         config_files: dict[str, bytes] = {}
         if not db_only:
-            for name in (".env", "docker-compose.yml"):
+            for name in (".env", "docker-compose.yml", "relay_config.json"):
                 if name in names:
                     data = download_from_b2(f"{folder}/{name}")
                     if data is not None:
                         config_files[name] = data
             if not config_files:
-                log("  WARN: 备份中没有 .env / docker-compose.yml，跳过配置文件恢复")
+                log("  WARN: 备份中没有 .env / docker-compose.yml / relay_config.json，跳过配置文件恢复")
                 summary["warnings"].append("备份中没有配置文件")
 
         # 连接 SSH 执行
@@ -683,9 +793,15 @@ def do_restore(
                     project_dir = validate_project_dir(get_vps_project_dir())
                 except ValueError as e:
                     raise RuntimeError(str(e))
-                restored = _restore_config_files(ssh, folder, project_dir, log, config_files)
+                restored = []
+                relay_cfg = config_files.pop("relay_config.json", None)
+                if config_files:
+                    restored = _restore_config_files(ssh, folder, project_dir, log, config_files)
+                if relay_cfg is not None:
+                    _restore_relay_config(ssh, relay_cfg, log, ts)
+                    restored.append("relay_config.json")
                 summary["config_restored"] = restored
-                log("  注意: 配置文件需重启 Web 服务后生效")
+                log("  注意: .env / docker-compose.yml 需重启 Web 服务后生效")
                 log(f"    cd {project_dir} && docker compose up -d --force-recreate web")
 
             log("\n=== 恢复完成 ===")
