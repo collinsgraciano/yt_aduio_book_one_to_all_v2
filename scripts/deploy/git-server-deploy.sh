@@ -178,7 +178,7 @@ fi
 
 # 检查 3: backend/ + pipeline/ + hf_workers/vps_relay/ 源码变更
 SRC_HASH_FILE=".cache_src_hash"
-CUR_SRC_HASH=$(find backend/ pipeline/ docker/ migrations/ hf_workers/vps_relay/ -type f \( -name '*.py' -o -name '*.html' -o -name '*.sql' -o -name '*.j2' -o -name '*.txt' -o -name '*.sh' -o -name '*.css' -o -name '*.js' -o -name '*.woff' -o -name '*.woff2' \) 2>/dev/null | sort | xargs cat 2>/dev/null | md5sum | awk '{print $1}' || echo "none")
+CUR_SRC_HASH=$(find backend/ pipeline/ docker/ migrations/ hf_workers/vps_relay/ supabase_backup/ scripts/ -type f \( -name '*.py' -o -name '*.html' -o -name '*.sql' -o -name '*.j2' -o -name '*.txt' -o -name '*.sh' -o -name '*.css' -o -name '*.js' -o -name '*.woff' -o -name '*.woff2' \) 2>/dev/null | sort | xargs cat 2>/dev/null | md5sum | awk '{print $1}' || echo "none")
 LAST_SRC_HASH=$(cat "$SRC_HASH_FILE" 2>/dev/null || echo "")
 if [ "$CUR_SRC_HASH" != "$LAST_SRC_HASH" ]; then
     NEED_BUILD=true
