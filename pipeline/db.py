@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import datetime as dt_module
 
-from psycopg import connect, sql
+from psycopg import InterfaceError, OperationalError, connect, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -40,6 +40,90 @@ _pool = None
 _POOL_MIN = 1
 _POOL_MAX = 3
 _POOL_TIMEOUT = 10
+
+# libpq TCP keepalive 参数：Worker 经公网/NAT 直连 VPS PostgreSQL 时，
+# 空闲长连接可能被中间网络静默丢弃，启用 keepalive 后可在约 30~60 秒内发现失效连接，
+# 避免下次 execute 长时间卡在 TCP 重传直到超时才报 "server closed the connection unexpectedly"。
+_LIBPQ_KEEPALIVE_PARAMS = (
+    ("keepalives", "1"),
+    ("keepalives_idle", "30"),
+    ("keepalives_interval", "10"),
+    ("keepalives_count", "3"),
+)
+
+# 连接级故障：可丢弃旧连接后重试一次；非连接类错误（约束冲突、SQL 错误、语句超时等）不重试。
+_RETRYABLE_SQLSTATES = {"57P01", "57P02", "57P03"}
+
+
+def ensure_libpq_keepalives(dsn):
+    """为 PostgreSQL DSN 补齐 libpq keepalive 参数（保留已有设置，不覆盖用户显式配置）。"""
+    text = str(dsn or "").strip()
+    if not text:
+        return text
+
+    if text.startswith(("postgresql://", "postgres://")):
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+        parts = urlsplit(text)
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        changed = False
+        for key, value in _LIBPQ_KEEPALIVE_PARAMS:
+            if key not in query:
+                query[key] = value
+                changed = True
+        if not changed:
+            return text
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+    import re
+
+    existing_keys = set(re.findall(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)\s*=", text))
+    extras = [f"{key}={value}" for key, value in _LIBPQ_KEEPALIVE_PARAMS if key not in existing_keys]
+    if not extras:
+        return text
+    return f"{text} {' '.join(extras)}"
+
+
+def _is_transient_connection_error(exc):
+    """判断异常是否为连接级故障（网络断开/服务端终止连接/连接已关闭），值得换连接重试一次。"""
+    if not isinstance(exc, (OperationalError, InterfaceError)):
+        return False
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate:
+        code = str(sqlstate)
+        if not (code.startswith("08") or code in _RETRYABLE_SQLSTATES):
+            return False
+    return True
+
+
+def _run_db_operation(dsn, operation):
+    """取出连接执行 operation(conn)，连接级故障时丢弃旧连接并重试一次。
+
+    重试时重新从连接池取连接（失效连接在归还时会被连接池丢弃/校验拦截）；
+    若未启用连接池则每次新建直连。
+    """
+    for attempt in range(2):
+        try:
+            pool = _get_pool()
+            if pool is not None:
+                with pool.connection() as conn:
+                    try:
+                        return operation(conn)
+                    except Exception as exc:
+                        if _is_transient_connection_error(exc):
+                            try:
+                                if not conn.closed:
+                                    conn.close()
+                            except Exception:
+                                pass
+                        raise
+            with connect(dsn, autocommit=True, row_factory=dict_row) as conn:
+                return operation(conn)
+        except Exception as exc:
+            if attempt == 0 and _is_transient_connection_error(exc):
+                log.warning("PostgreSQL 连接级故障，已丢弃旧连接并重试一次: %s", exc)
+                continue
+            raise
 
 
 def _get_pool():
@@ -66,6 +150,9 @@ def _get_pool():
         min_size=_POOL_MIN,
         max_size=_POOL_MAX,
         timeout=_POOL_TIMEOUT,
+        # psycopg_pool 默认 check=None（不做探活），会把已失效连接直接交给调用方；
+        # 启用取出探活（SELECT 1），失效连接自动丢弃并换新。
+        check=ConnectionPool.check_connection,
         kwargs={
             "autocommit": True,
             "row_factory": dict_row,
@@ -90,7 +177,7 @@ def get_postgres_dsn(optional=False):
     dsn = str(getattr(cfg, "POSTGRES_DSN", "") or "").strip()
     if not dsn and not optional:
         raise RuntimeError("POSTGRES_DSN 未初始化，请先配置 PostgreSQL 连接串。")
-    return dsn
+    return ensure_libpq_keepalives(dsn)
 
 
 def get_public_table_identifier(table_name):
@@ -105,20 +192,13 @@ def execute_postgres_fetchone(statement, params=None, optional=False):
     if not dsn:
         return None
 
-    pool = _get_pool()
-    if pool is not None:
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(statement, params or ())
-                row = cur.fetchone()
-                return dict(row) if row else None
-
-    # 回退：直连
-    with connect(dsn, autocommit=True, row_factory=dict_row) as conn:
+    def _op(conn):
         with conn.cursor() as cur:
             cur.execute(statement, params or ())
             row = cur.fetchone()
             return dict(row) if row else None
+
+    return _run_db_operation(dsn, _op)
 
 
 def execute_postgres_fetchall(statement, params=None, optional=False):
@@ -126,20 +206,13 @@ def execute_postgres_fetchall(statement, params=None, optional=False):
     if not dsn:
         return []
 
-    pool = _get_pool()
-    if pool is not None:
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(statement, params or ())
-                rows = cur.fetchall() or []
-                return [dict(row) for row in rows]
-
-    # 回退：直连
-    with connect(dsn, autocommit=True, row_factory=dict_row) as conn:
+    def _op(conn):
         with conn.cursor() as cur:
             cur.execute(statement, params or ())
             rows = cur.fetchall() or []
             return [dict(row) for row in rows]
+
+    return _run_db_operation(dsn, _op)
 
 
 def execute_postgres(statement, params=None, optional=False):
@@ -147,18 +220,12 @@ def execute_postgres(statement, params=None, optional=False):
     if not dsn:
         return 0
 
-    pool = _get_pool()
-    if pool is not None:
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(statement, params or ())
-                return cur.rowcount
-
-    # 回退：直连
-    with connect(dsn, autocommit=True, row_factory=dict_row) as conn:
+    def _op(conn):
         with conn.cursor() as cur:
             cur.execute(statement, params or ())
             return cur.rowcount
+
+    return _run_db_operation(dsn, _op)
 
 
 def execute_postgres_fetchval(statement, params=None, optional=False):

@@ -171,6 +171,15 @@ _conn_pool = None
 _conn_pool_lock = threading.Lock()
 
 
+def _worker_postgres_dsn() -> str:
+    """Worker 自身连接使用的 DSN：补齐 libpq keepalive 参数（复用 pipeline.db 的规范化逻辑）。"""
+    try:
+        from pipeline.db import ensure_libpq_keepalives
+        return ensure_libpq_keepalives(POSTGRES_DSN)
+    except Exception:
+        return POSTGRES_DSN
+
+
 def _get_pool():
     """懒初始化连接池（进程内单例；初始化失败时返回 None 走直连回退）。"""
     global _conn_pool
@@ -182,10 +191,12 @@ def _get_pool():
         if _conn_pool is None:
             try:
                 _conn_pool = _ConnectionPool(
-                    conninfo=POSTGRES_DSN,
+                    conninfo=_worker_postgres_dsn(),
                     min_size=1,
                     max_size=max(1, int(os.environ.get("WORKER_DB_POOL_MAX", "4"))),
                     timeout=10,
+                    # 公网长连接取出前探活（SELECT 1），失效连接自动丢弃并换新
+                    check=_ConnectionPool.check_connection,
                     open=True,
                     name="unified_worker",
                 )
@@ -205,7 +216,7 @@ def _get_conn():
         with pool.connection() as conn:
             yield conn
     else:
-        with psycopg.connect(POSTGRES_DSN, autocommit=False) as conn:
+        with psycopg.connect(_worker_postgres_dsn(), autocommit=False) as conn:
             yield conn
 
 

@@ -50,6 +50,14 @@ from .audio import (
 MIN_BOOK_DURATION_SECONDS = int(getattr(cfg, "MIN_BOOK_DURATION_SECONDS", 1800) or 1800)
 
 
+class SplitStatePersistenceError(RuntimeError):
+    """断点续跑状态写入数据库失败。
+
+    属于数据库/网络等基础设施故障（不是 AI 封面/SEO 生成失败），
+    调用方应单独归类并允许重试任务，而不是提示成 AI 生成失败。
+    """
+
+
 # ============================================================================
 # 分片计划与签名（原文件行 1175-1289）
 # ============================================================================
@@ -516,7 +524,9 @@ def _save_split_processing_state_raw(book_record, state):
             ),
         )
     except Exception as e:
-        raise RuntimeError(f"写入数据库断点状态失败，请检查表 {table_name}: {e}")
+        raise SplitStatePersistenceError(
+            f"写入数据库断点状态失败，请检查表 {table_name}: {e}"
+        ) from e
 
     return state_ref
 
@@ -652,7 +662,9 @@ def save_split_processing_state(book_record, state):
         book_label = debug_payload.get("book_name") or debug_payload.get("book_id") or "unknown-book"
         log.error("[%s] 保存续跑状态失败，调试详情: %s", book_label, debug_text)
         log.error("[%s] 保存续跑状态异常堆栈: %s", book_label, traceback.format_exc())
-        raise RuntimeError(f"保存续跑状态失败，调试详情: {debug_text} | 原始异常: {e}") from e
+        raise SplitStatePersistenceError(
+            f"保存续跑状态失败，调试详情: {debug_text} | 原始异常: {e}"
+        ) from e
     _maybe_log_split_state_persisted(book_record, state, state_ref)
     return state_ref
 

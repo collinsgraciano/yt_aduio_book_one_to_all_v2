@@ -200,6 +200,7 @@ from .state import (
     get_split_playlist_state,
     get_split_shared_assets,
     save_split_processing_state,
+    SplitStatePersistenceError,
     delete_split_processing_state,
     evaluate_split_completion_state,
     _split_part_is_completed,
@@ -425,6 +426,11 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
             safe_name,
             book_name,
         )
+    except SplitStatePersistenceError as e:
+        # 封面/SEO 已成功生成，但断点状态落库失败：属数据库/网络故障，单独归类，可重试任务
+        result.error = f"数据库断点状态保存失败（AI 封面/SEO 已成功生成，可重试）: {e}"
+        log.error("[%s] %s", book_name, result.error)
+        return result
     except Exception as e:
         result.error = f"AI 封面/SEO 生成失败，已终止后续音频处理: {e}"
         log.error("[%s] %s", book_name, result.error)
@@ -1735,6 +1741,11 @@ def process_book(book_record: dict, run_started_at=None) -> BookResult:
                     safe_name,
                     book_name,
                 )
+            except SplitStatePersistenceError as e:
+                # 封面/SEO 已成功生成，但断点状态落库失败：属数据库/网络故障，单独归类，可重试任务
+                result.error = f"数据库断点状态保存失败（AI 封面/SEO 已成功生成，可重试）: {e}"
+                log.error("[%s] %s", book_name, result.error)
+                return finish()
             except Exception as e:
                 result.error = f"AI 封面/SEO 生成失败，已终止后续音频处理: {e}"
                 log.error("[%s] %s", book_name, result.error)
