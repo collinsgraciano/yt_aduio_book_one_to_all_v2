@@ -164,24 +164,27 @@ async function loadRelayStatus(force = false) {
 
 let testWorkersLoading = false;
 
-async function loadTestWorkers() {
+async function loadTestWorkers(force = false) {
     if (testWorkersLoading) return;
     testWorkersLoading = true;
     const area = document.getElementById('test-workers-area');
     try {
-        const data = await api('/api/tests-hf/workers');
+        const data = await api('/api/tests-hf/workers' + (force ? '?force=true' : ''));
         const workers = data.workers || [];
         if (workers.length === 0) {
             area.innerHTML = '<p class="text-muted mb-0">未配置测试 Worker（请在全局设置中配置 <code>HF_TEST_WORKER_URLS</code>）</p>';
             return;
         }
-        let html = `<p class="small text-muted mb-2">在线 ${data.online}/${data.total}，空闲 ${data.idle}</p>`;
-        html += '<div class="table-responsive"><table class="table table-sm"><thead><tr><th>Worker</th><th>状态</th><th>忙碌</th></tr></thead><tbody>';
+        let html = `<p class="small text-muted mb-2">在线 ${data.online}/${data.total}，流水线空闲 ${data.pipeline_idle ?? '-'}，测试槽位空闲 ${data.idle} <a href="javascript:void(0)" onclick="loadTestWorkers(true)" class="ms-1">刷新</a></p>`;
+        html += '<div class="table-responsive"><table class="table table-sm"><thead><tr><th>Worker</th><th>状态</th><th>流水线槽位</th><th>测试槽位</th></tr></thead><tbody>';
         for (const w of workers) {
             const shortUrl = w.url.replace(/^https?:\/\//, '').substring(0, 40);
             const statusBadge = w.ok ? '<span class="badge bg-success">在线</span>' : '<span class="badge bg-danger">离线</span>';
-            const busyBadge = w.busy === null ? '-' : (w.busy ? '<span class="badge bg-warning">忙碌</span>' : '<span class="badge bg-success">空闲</span>');
-            html += `<tr><td><small><code>${escapeHtml(shortUrl)}</code></small></td><td>${statusBadge}</td><td>${busyBadge}</td></tr>`;
+            const pBusyBadge = (w.pipeline_busy === null || w.pipeline_busy === undefined) ? '-'
+                : (w.pipeline_busy ? '<span class="badge bg-warning">忙碌</span>' : '<span class="badge bg-success">空闲</span>');
+            const pSlots = (w.free_slots === null || w.free_slots === undefined) ? '' : ` <small class="text-muted">${w.free_slots}/${w.total_slots}</small>`;
+            const tBusyBadge = w.busy === null ? '-' : (w.busy ? '<span class="badge bg-warning">忙碌</span>' : '<span class="badge bg-success">空闲</span>');
+            html += `<tr><td><small><code>${escapeHtml(shortUrl)}</code></small></td><td>${statusBadge}</td><td>${pBusyBadge}${pSlots}</td><td>${tBusyBadge}</td></tr>`;
         }
         html += '</tbody></table></div>';
         area.innerHTML = html;

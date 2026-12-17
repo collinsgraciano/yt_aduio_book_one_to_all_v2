@@ -106,17 +106,29 @@ def list_test_workers(force: bool = False):
         workers = []
         for url in urls:
             health = _check_worker_health(url)
+            ok = bool(health and health.get("ok"))
+            # 注意：/health 里的 busy 仅代表「测试槽位已占满」，不反映流水线任务；
+            # 流水线是否在跑要看 free_slots/total_slots（0 表示该 Worker 正在跑流水线任务）。
+            free_slots = health.get("free_slots") if ok else None
+            total_slots = health.get("total_slots") if ok else None
+            pipeline_busy = (free_slots <= 0) if (ok and free_slots is not None) else None
             workers.append({
                 "url": url,
-                "ok": bool(health and health.get("ok")),
+                "ok": ok,
                 "busy": health.get("busy", False) if health else None,
                 "worker_id": health.get("worker_id", "") if health else "",
+                "free_slots": free_slots,
+                "total_slots": total_slots,
+                "pipeline_busy": pipeline_busy,
+                "batch_running": bool(health.get("batch_running")) if ok else None,
             })
         return {
             "workers": workers,
             "total": len(workers),
             "online": sum(1 for w in workers if w["ok"]),
             "idle": sum(1 for w in workers if w["ok"] and not w["busy"]),
+            "pipeline_idle": sum(1 for w in workers if w["ok"] and w["pipeline_busy"] is False),
+            "pipeline_busy": sum(1 for w in workers if w["ok"] and w["pipeline_busy"]),
         }
 
     return get_cached_external_status(
