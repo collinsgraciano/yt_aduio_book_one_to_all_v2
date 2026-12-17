@@ -18,7 +18,7 @@ from fastapi.templating import Jinja2Templates
 
 from .settings import settings as app_settings
 from .auth import AuthMiddleware, COOKIE_NAME, COOKIE_MAX_AGE, create_auth_cookie_value
-from .api import channels, oauth, tasks, books, config, settings as system_api, tests, tests_hf, tasks_hf, scheduled_tasks, b2_backup
+from .api import channels, oauth, tasks, books, config, settings as system_api, tests, tests_hf, tasks_hf, scheduled_tasks, b2_backup, analytics
 
 # ─── 日志配置 ───
 logging.basicConfig(
@@ -86,9 +86,21 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"B2备份调度器启动失败（非致命）: {e}")
 
+    # 启动频道播放量每日同步线程（每天 06:00，启动时补跑当天缺失的快照）
+    try:
+        from .services.analytics_service import start_daily_sync
+        start_daily_sync()
+    except Exception as e:
+        logger.warning(f"频道播放量同步线程启动失败（非致命）: {e}")
+
     yield
 
     # ── 关闭 ──
+    try:
+        from .services.analytics_service import stop_daily_sync
+        stop_daily_sync()
+    except Exception:
+        pass
     # 停止定时任务调度器
     try:
         from .services.scheduler_service import stop_scheduler
@@ -162,6 +174,7 @@ app.include_router(tests_hf.router)
 app.include_router(tasks_hf.router)
 app.include_router(scheduled_tasks.router)
 app.include_router(b2_backup.router)
+app.include_router(analytics.router)
 
 # ─── Jinja2 模板 ───
 templates_dir = Path(__file__).parent / "templates"
@@ -282,6 +295,12 @@ async def page_channel_detail(request: Request, channel_name: str):
     return templates.TemplateResponse("channel_detail.html", {
         "request": request, "channel_name": channel_name,
     })
+
+
+@app.get("/analytics", response_class=HTMLResponse)
+async def page_analytics(request: Request):
+    """频道播放统计。"""
+    return templates.TemplateResponse("analytics.html", {"request": request})
 
 
 @app.get("/tasks", response_class=HTMLResponse)
