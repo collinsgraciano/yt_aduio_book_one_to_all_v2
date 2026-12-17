@@ -292,22 +292,105 @@ def create_scheduled_tasks_batch(
 
 
 # ═══════════════════════════════════════════════════════════
-# 新增频道自动创建定时任务（模板：#18）
+# 新增频道自动创建定时任务（模板默认 #18，可在网页「默认配置」中修改）
 # ═══════════════════════════════════════════════════════════
 
-# 模板任务 ID（scheduled_tasks.schedule_id）：复制其配置覆盖/分类/分组
+# 配置存储键（global_settings）
+AUTO_TASK_CONFIG_KEY = "AUTO_CHANNEL_TASK_CONFIG"
+# 默认值：模板任务 ID（scheduled_tasks.schedule_id）+ 随机时间窗口（每天 01:00–23:00）
 AUTO_TASK_TEMPLATE_ID = 18
-# 自动任务的随机时间窗口：每天 01:00–23:00 内随机一个时间点
 AUTO_TASK_RANDOM_START = "01:00"
 AUTO_TASK_RANDOM_END = "23:00"
 
 
-def build_auto_task_kwargs(template: dict, channel_name: str) -> dict:
+def _default_auto_task_config() -> dict:
+    return {
+        "enabled": True,
+        "template_id": AUTO_TASK_TEMPLATE_ID,
+        "random_start": AUTO_TASK_RANDOM_START,
+        "random_end": AUTO_TASK_RANDOM_END,
+    }
+
+
+def normalize_auto_task_config(cfg: dict | None) -> dict:
+    """校验并规范化自动任务配置；缺失或非法字段回落到默认值（纯函数，便于单测）。"""
+    out = _default_auto_task_config()
+    if not isinstance(cfg, dict):
+        return out
+    if "enabled" in cfg:
+        out["enabled"] = bool(cfg["enabled"])
+    try:
+        tid = int(cfg.get("template_id"))
+        if tid > 0:
+            out["template_id"] = tid
+    except (TypeError, ValueError):
+        pass
+    try:
+        sm, em = validate_random_window(cfg.get("random_start") or "", cfg.get("random_end") or "")
+        out["random_start"] = _format_hhmm(sm)
+        out["random_end"] = _format_hhmm(em)
+    except ValueError:
+        pass
+    return out
+
+
+def get_auto_task_config() -> dict:
+    """读取新增频道自动任务配置（global_settings，缺省回落默认值）。"""
+    row = fetch_one(
+        sql.SQL("SELECT setting_value FROM public.global_settings WHERE setting_key = %s"),
+        (AUTO_TASK_CONFIG_KEY,),
+    )
+    if not row or not row.get("setting_value"):
+        return _default_auto_task_config()
+    val = row["setting_value"]
+    try:
+        if isinstance(val, str):
+            val = json.loads(val)
+    except (json.JSONDecodeError, TypeError):
+        return _default_auto_task_config()
+    return normalize_auto_task_config(val)
+
+
+def save_auto_task_config(cfg: dict) -> dict:
+    """保存新增频道自动任务配置到 global_settings。非法参数抛 ValueError。"""
+    if not isinstance(cfg, dict):
+        raise ValueError("配置格式错误")
+    enabled = bool(cfg.get("enabled", True))
+    try:
+        tid = int(cfg.get("template_id"))
+    except (TypeError, ValueError):
+        raise ValueError("模板任务 ID 应为正整数")
+    if tid <= 0:
+        raise ValueError("模板任务 ID 应为正整数")
+    sm, em = validate_random_window(cfg.get("random_start") or "", cfg.get("random_end") or "")
+    saved = {
+        "enabled": enabled,
+        "template_id": tid,
+        "random_start": _format_hhmm(sm),
+        "random_end": _format_hhmm(em),
+    }
+    execute(
+        sql.SQL("""
+            INSERT INTO public.global_settings (setting_key, setting_value, updated_at)
+            VALUES (%s, %s, now())
+            ON CONFLICT (setting_key)
+            DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = now()
+        """),
+        (AUTO_TASK_CONFIG_KEY, json.dumps(saved, ensure_ascii=False)),
+    )
+    logger.info("保存新增频道自动任务配置: 模板 #%s, 窗口 %s–%s, 启用=%s",
+                tid, saved["random_start"], saved["random_end"], enabled)
+    return saved
+
+
+def build_auto_task_kwargs(template: dict, channel_name: str,
+                           random_start: str = AUTO_TASK_RANDOM_START,
+                           random_end: str = AUTO_TASK_RANDOM_END) -> dict:
     """由模板任务构造 create_scheduled_task 的参数（纯函数，便于单测）。
 
     复制模板的 name / category / group_name / config_overrides；
     config_overrides 中的 PROJECT_FLAG 替换为新频道名；
-    调度规则固定为 daily_random（每天 01:00–23:00 随机时间点），启用状态。
+    调度规则固定为 daily_random（random_start–random_end 窗口内随机时间点），启用状态。
     """
     overrides = template.get("config_overrides") or None
     if overrides and not isinstance(overrides, dict):
@@ -327,27 +410,32 @@ def build_auto_task_kwargs(template: dict, channel_name: str) -> dict:
         "config_overrides": overrides,
         "is_enabled": True,
         "schedule_mode": SCHEDULE_MODE_DAILY_RANDOM,
-        "random_start": AUTO_TASK_RANDOM_START,
-        "random_end": AUTO_TASK_RANDOM_END,
+        "random_start": random_start,
+        "random_end": random_end,
     }
 
 
 def create_auto_task_for_channel(channel_name: str) -> dict | None:
-    """新增频道后自动创建定时任务（以模板任务 #AUTO_TASK_TEMPLATE_ID 为蓝本）。
+    """新增频道后自动创建定时任务（模板与随机窗口读取 global_settings 配置）。
 
-    模板任务不存在时返回 None 并记录告警，不阻塞频道创建。
+    配置关闭、模板任务不存在时返回 None（记录日志），不阻塞频道创建。
     """
+    cfg = get_auto_task_config()
+    if not cfg["enabled"]:
+        logger.info("自动创建定时任务已关闭，跳过频道 %s", channel_name)
+        return None
     template = fetch_one(
         sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"),
-        (AUTO_TASK_TEMPLATE_ID,),
+        (cfg["template_id"],),
     )
     if not template:
-        logger.warning("自动创建定时任务跳过：模板任务 #%s 不存在", AUTO_TASK_TEMPLATE_ID)
+        logger.warning("自动创建定时任务跳过：模板任务 #%s 不存在", cfg["template_id"])
         return None
-    task = create_scheduled_task(**build_auto_task_kwargs(template, channel_name))
+    task = create_scheduled_task(**build_auto_task_kwargs(
+        template, channel_name, cfg["random_start"], cfg["random_end"]))
     logger.info("新增频道 %s 已自动创建定时任务 #%s（模板 #%s，每天 %s–%s 随机时间点）",
-                channel_name, task["schedule_id"], AUTO_TASK_TEMPLATE_ID,
-                AUTO_TASK_RANDOM_START, AUTO_TASK_RANDOM_END)
+                channel_name, task["schedule_id"], cfg["template_id"],
+                cfg["random_start"], cfg["random_end"])
     return task
 
 

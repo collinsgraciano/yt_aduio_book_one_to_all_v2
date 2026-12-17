@@ -45,6 +45,28 @@
             <div class="modal-body">
                 <p class="text-muted small">设置新增频道时各频道级配置的默认值。留空的字段使用系统内置默认值。</p>
                 <div id="defaults-editor"></div>
+                <hr class="my-3">
+                <h6 class="text-primary border-bottom pb-1"><i class="bi bi-clock-history"></i> 新增频道自动创建定时任务</h6>
+                <div class="row align-items-end">
+                    <div class="col-md-3 mb-2">
+                        <label class="form-label small">启用自动创建</label>
+                        <div class="form-check form-switch"><input class="form-check-input" type="checkbox" id="at-enabled"></div>
+                    </div>
+                    <div class="col-md-3 mb-2">
+                        <label class="form-label small">模板任务 ID</label>
+                        <input type="number" min="1" class="form-control form-control-sm" id="at-template-id" placeholder="18">
+                        <small class="text-muted">复制该任务的配置覆盖 / 分类 / 分组</small>
+                    </div>
+                    <div class="col-md-3 mb-2">
+                        <label class="form-label small">随机开始</label>
+                        <input type="time" class="form-control form-control-sm" id="at-random-start">
+                    </div>
+                    <div class="col-md-3 mb-2">
+                        <label class="form-label small">随机结束</label>
+                        <input type="time" class="form-control form-control-sm" id="at-random-end">
+                    </div>
+                </div>
+                <p class="text-muted small mb-0">新增频道后自动创建「每天随机时间点」任务，时间在随机开始–随机结束窗口内随机（不支持跨天）。</p>
             </div>
             <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary" onclick="saveDefaults()">保存</button></div>
         </div>
@@ -174,7 +196,7 @@ async function createChannel() {
             channel_name: name, display_name: display, description: desc, proxy: proxy, oauth_client_secret: secret, group_name: group,
         })});
         const t = res && res.auto_scheduled_task;
-        showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 01:00–23:00 随机）` : '频道创建成功');
+        showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 ${t.random_start}–${t.random_end} 随机）` : '频道创建成功');
         bootstrap.Modal.getInstance(document.getElementById('addModal')).hide();
         loadChannels();
     } catch (e) { showToast('创建失败: ' + e.message, 'danger'); }
@@ -226,8 +248,16 @@ const _SKIP_DEFAULT_KEYS = new Set(['YOUTUBE_CHANNEL_NAME', 'PROJECT_FLAG', 'YOU
 async function loadDefaults() {
     try {
         if (!_defaultsSchema) _defaultsSchema = await api('/api/config/schema');
-        const res = await api('/api/channels/defaults');
+        const [res, atRes] = await Promise.all([
+            api('/api/channels/defaults'),
+            api('/api/channels/auto-task-config'),
+        ]);
         renderDefaultsEditor(res.defaults || {}, _defaultsSchema);
+        const at = atRes.config || {};
+        document.getElementById('at-enabled').checked = at.enabled !== false;
+        document.getElementById('at-template-id').value = at.template_id ?? 18;
+        document.getElementById('at-random-start').value = at.random_start || '01:00';
+        document.getElementById('at-random-end').value = at.random_end || '23:00';
         new bootstrap.Modal(document.getElementById('defaultsModal')).show();
     } catch (e) { showToast('加载默认配置失败: ' + e.message, 'danger'); }
 }
@@ -275,8 +305,17 @@ async function saveDefaults() {
         else if (input.type === 'number') config[key] = parseFloat(input.value);
         else config[key] = input.value;
     }
+    const atCfg = {
+        enabled: document.getElementById('at-enabled').checked,
+        template_id: parseInt(document.getElementById('at-template-id').value, 10),
+        random_start: document.getElementById('at-random-start').value,
+        random_end: document.getElementById('at-random-end').value,
+    };
+    if (!atCfg.template_id || atCfg.template_id < 1) { showToast('模板任务 ID 应为正整数', 'warning'); return; }
+    if (!atCfg.random_start || !atCfg.random_end) { showToast('请填写随机开始/结束时间', 'warning'); return; }
     try {
         await api('/api/channels/defaults', { method: 'PUT', body: JSON.stringify(config) });
+        await api('/api/channels/auto-task-config', { method: 'PUT', body: JSON.stringify(atCfg) });
         showToast('默认配置已保存');
         bootstrap.Modal.getInstance(document.getElementById('defaultsModal')).hide();
     } catch (e) { showToast('保存失败: ' + e.message, 'danger'); }

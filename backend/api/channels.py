@@ -40,6 +40,22 @@ def save_new_channel_defaults(body: dict):
     return {"message": "默认配置已保存", **result}
 
 
+@router.get("/auto-task-config")
+def get_auto_task_config():
+    """获取「新增频道自动创建定时任务」配置。"""
+    return {"config": scheduler_service.get_auto_task_config()}
+
+
+@router.put("/auto-task-config")
+def save_auto_task_config(body: dict):
+    """保存「新增频道自动创建定时任务」配置（模板任务 ID / 随机时间窗口 / 开关）。"""
+    try:
+        saved = scheduler_service.save_auto_task_config(body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"message": "自动任务配置已保存", "config": saved}
+
+
 @router.get("/{channel_name}")
 def get_channel(channel_name: str):
     """获取单个频道详情。"""

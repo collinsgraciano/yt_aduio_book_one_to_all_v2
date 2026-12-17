@@ -102,3 +102,22 @@ def test_build_auto_task_kwargs_from_template():
     # 生成的窗口本身是合法的随机窗口
     sm, em = ss.validate_random_window(kw["random_start"], kw["random_end"])
     assert sm == 60 and em == 23 * 60
+
+
+def test_normalize_auto_task_config():
+    # 空/非法输入回落到默认值
+    assert ss.normalize_auto_task_config(None) == {
+        "enabled": True, "template_id": 18, "random_start": "01:00", "random_end": "23:00",
+    }
+    assert ss.normalize_auto_task_config("bad")["template_id"] == 18
+    # 正常配置原样保留并规范化 HH:MM
+    cfg = ss.normalize_auto_task_config({
+        "enabled": False, "template_id": "19", "random_start": "2:05", "random_end": "22:30",
+    })
+    assert cfg == {"enabled": False, "template_id": 19, "random_start": "02:05", "random_end": "22:30"}
+    # 非法模板 ID / 非法窗口回落到默认值
+    bad = ss.normalize_auto_task_config({
+        "enabled": True, "template_id": -1, "random_start": "23:00", "random_end": "01:00",
+    })
+    assert bad["template_id"] == 18
+    assert (bad["random_start"], bad["random_end"]) == ("01:00", "23:00")
