@@ -1855,6 +1855,9 @@ def api_clear_jobs():
     )
     logger.info("[清理] 清空 %d 条历史任务", count)
     return jsonify({"ok": True, "deleted": count})
+
+
+def _fetch_channel_config(channel: str) -> dict:
     """读取频道级配置（TARGET_CATEGORY, PROJECT_FLAG, MAX_PROCESS_COUNT 等）。
 
     从 channel_configs 表的 config_json 中读取，
