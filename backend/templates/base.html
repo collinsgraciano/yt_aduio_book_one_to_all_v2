@@ -102,15 +102,38 @@ function formatApiError(detail, fallback) {
     return String(detail);
 }
 
+function _sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 async function api(url, options = {}) {
+    const method = String(options.method || 'GET').toUpperCase();
+    // 幂等请求（GET/HEAD）遇到连接层失败（网络抖动、代理断开、服务短暂重启）时自动重试，
+    // 避免偶发一次抖动就弹出「无法连接服务器」；POST/PUT/DELETE 不自动重试，防止重复提交。
+    const maxAttempts = (method === 'GET' || method === 'HEAD') ? 3 : 1;
+    const retryableStatus = new Set([502, 503, 504]);
     let res;
-    try {
-        res = await fetch(url, {
-            headers: { 'Content-Type': 'application/json', ...options.headers },
-            ...options,
-        });
-    } catch (e) {
-        throw new Error('网络错误：无法连接服务器，请检查网络或服务状态');
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            res = await fetch(url, {
+                headers: { 'Content-Type': 'application/json', ...options.headers },
+                ...options,
+            });
+        } catch (e) {
+            if (e && e.name === 'AbortError') throw e; // 调用方主动取消，不重试
+            if (attempt < maxAttempts) {
+                await _sleep(attempt === 1 ? 400 : 900);
+                continue;
+            }
+            throw new Error(maxAttempts > 1
+                ? `网络错误：无法连接服务器（已自动重试 ${maxAttempts - 1} 次仍失败，可能是本机网络/代理抖动或服务正在重启），请稍后再试`
+                : '网络错误：无法连接服务器，请检查网络或服务状态');
+        }
+        if (retryableStatus.has(res.status) && attempt < maxAttempts) {
+            await _sleep(attempt === 1 ? 400 : 900);
+            continue;
+        }
+        break;
     }
     if (res.status === 401) {
         // 登录过期：页面请求由服务端重定向，API 请求在这里统一跳转登录页
