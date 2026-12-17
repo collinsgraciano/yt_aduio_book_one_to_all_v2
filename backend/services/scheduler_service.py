@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 import re
@@ -288,6 +289,66 @@ def create_scheduled_tasks_batch(
                 sum(1 for r in results if r["ok"]),
                 sum(1 for r in results if not r["ok"]))
     return results
+
+
+# ═══════════════════════════════════════════════════════════
+# 新增频道自动创建定时任务（模板：#18）
+# ═══════════════════════════════════════════════════════════
+
+# 模板任务 ID（scheduled_tasks.schedule_id）：复制其配置覆盖/分类/分组
+AUTO_TASK_TEMPLATE_ID = 18
+# 自动任务的随机时间窗口：每天 01:00–23:00 内随机一个时间点
+AUTO_TASK_RANDOM_START = "01:00"
+AUTO_TASK_RANDOM_END = "23:00"
+
+
+def build_auto_task_kwargs(template: dict, channel_name: str) -> dict:
+    """由模板任务构造 create_scheduled_task 的参数（纯函数，便于单测）。
+
+    复制模板的 name / category / group_name / config_overrides；
+    config_overrides 中的 PROJECT_FLAG 替换为新频道名；
+    调度规则固定为 daily_random（每天 01:00–23:00 随机时间点），启用状态。
+    """
+    overrides = template.get("config_overrides") or None
+    if overrides and not isinstance(overrides, dict):
+        try:
+            overrides = json.loads(overrides) if isinstance(overrides, str) else None
+        except (json.JSONDecodeError, TypeError):
+            overrides = None
+    if isinstance(overrides, dict):
+        overrides = dict(overrides)
+        overrides["PROJECT_FLAG"] = channel_name
+    return {
+        "channel_name": channel_name,
+        "cron_expr": "",
+        "name": template.get("name") or "",
+        "category": template.get("category") or "",
+        "group_name": template.get("group_name") or "",
+        "config_overrides": overrides,
+        "is_enabled": True,
+        "schedule_mode": SCHEDULE_MODE_DAILY_RANDOM,
+        "random_start": AUTO_TASK_RANDOM_START,
+        "random_end": AUTO_TASK_RANDOM_END,
+    }
+
+
+def create_auto_task_for_channel(channel_name: str) -> dict | None:
+    """新增频道后自动创建定时任务（以模板任务 #AUTO_TASK_TEMPLATE_ID 为蓝本）。
+
+    模板任务不存在时返回 None 并记录告警，不阻塞频道创建。
+    """
+    template = fetch_one(
+        sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"),
+        (AUTO_TASK_TEMPLATE_ID,),
+    )
+    if not template:
+        logger.warning("自动创建定时任务跳过：模板任务 #%s 不存在", AUTO_TASK_TEMPLATE_ID)
+        return None
+    task = create_scheduled_task(**build_auto_task_kwargs(template, channel_name))
+    logger.info("新增频道 %s 已自动创建定时任务 #%s（模板 #%s，每天 %s–%s 随机时间点）",
+                channel_name, task["schedule_id"], AUTO_TASK_TEMPLATE_ID,
+                AUTO_TASK_RANDOM_START, AUTO_TASK_RANDOM_END)
+    return task
 
 
 def update_scheduled_task(

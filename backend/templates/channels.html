@@ -170,10 +170,11 @@ async function createChannel() {
         secret = JSON.parse(await fileInput.files[0].text());
     }
     try {
-        await api('/api/channels', { method: 'POST', body: JSON.stringify({
+        const res = await api('/api/channels', { method: 'POST', body: JSON.stringify({
             channel_name: name, display_name: display, description: desc, proxy: proxy, oauth_client_secret: secret, group_name: group,
         })});
-        showToast('频道创建成功');
+        const t = res && res.auto_scheduled_task;
+        showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 01:00–23:00 随机）` : '频道创建成功');
         bootstrap.Modal.getInstance(document.getElementById('addModal')).hide();
         loadChannels();
     } catch (e) { showToast('创建失败: ' + e.message, 'danger'); }

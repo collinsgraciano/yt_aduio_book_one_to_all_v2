@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import time
 import requests as _requests
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from ..models.channel import ChannelCreate, ChannelUpdate
-from ..services import channel_service
+from ..services import channel_service, scheduler_service
 
 router = APIRouter(prefix="/api/channels", tags=["频道管理"])
+logger = logging.getLogger(__name__)
 
 
 class ProxyTestBody(BaseModel):
@@ -61,7 +63,13 @@ def create_channel(body: ChannelCreate):
         )
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    return {"message": "频道创建成功", "channel": channel}
+    # 新增频道后自动创建定时任务（模板 #18，每天 01:00–23:00 随机时间点）；失败不影响频道创建
+    auto_task = None
+    try:
+        auto_task = scheduler_service.create_auto_task_for_channel(body.channel_name)
+    except Exception as e:
+        logger.warning("频道 %s 创建后自动创建定时任务失败: %s", body.channel_name, e)
+    return {"message": "频道创建成功", "channel": channel, "auto_scheduled_task": auto_task}
 
 
 @router.put("/{channel_name}")

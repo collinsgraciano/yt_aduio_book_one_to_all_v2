@@ -62,3 +62,43 @@ def test_daily_random_stays_inside_window():
     tomorrow = ss.compute_next_run(task, from_time=base_utc, next_day=True).astimezone(local_tz)
     assert tomorrow.date() == base_local.date().fromordinal(base_local.date().toordinal() + 1)
     assert 9 * 60 <= tomorrow.hour * 60 + tomorrow.minute <= 9 * 60 + 30
+
+
+def test_build_auto_task_kwargs_from_template():
+    template = {
+        "name": "模板任务",
+        "category": "文学小说",
+        "group_name": "A组",
+        "config_overrides": {
+            "PROJECT_FLAG": "雾隐书途",
+            "TARGET_CATEGORY": "文学小说",
+            "MAX_PROCESS_COUNT": 1,
+        },
+        "schedule_mode": "cron",
+        "cron_expr": "0 3 * * *",
+        "is_enabled": False,
+    }
+    kw = ss.build_auto_task_kwargs(template, "新频道X")
+    assert kw["channel_name"] == "新频道X"
+    assert kw["schedule_mode"] == "daily_random"
+    assert (kw["random_start"], kw["random_end"]) == ("01:00", "23:00")
+    assert kw["cron_expr"] == ""
+    assert kw["is_enabled"] is True
+    assert kw["name"] == "模板任务"
+    assert kw["category"] == "文学小说"
+    assert kw["group_name"] == "A组"
+    assert kw["config_overrides"]["PROJECT_FLAG"] == "新频道X"
+    assert kw["config_overrides"]["TARGET_CATEGORY"] == "文学小说"
+    # 不修改模板原始字典
+    assert template["config_overrides"]["PROJECT_FLAG"] == "雾隐书途"
+
+    # config_overrides 为 JSON 字符串 / 缺失时也能处理
+    kw2 = ss.build_auto_task_kwargs({"config_overrides": '{"PROJECT_FLAG": "旧"}'}, "C2")
+    assert kw2["config_overrides"] == {"PROJECT_FLAG": "C2"}
+    kw3 = ss.build_auto_task_kwargs({}, "C3")
+    assert kw3["config_overrides"] is None
+    assert kw3["category"] == "" and kw3["group_name"] == ""
+
+    # 生成的窗口本身是合法的随机窗口
+    sm, em = ss.validate_random_window(kw["random_start"], kw["random_end"])
+    assert sm == 60 and em == 23 * 60
