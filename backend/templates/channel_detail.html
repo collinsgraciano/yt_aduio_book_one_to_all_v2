@@ -286,8 +286,16 @@ async function refreshToken() {
 
 async function saveProxy() {
     const proxy = document.getElementById('ch-proxy-input').value.trim();
+    const put = (force) => api(`/api/channels/${encodeURIComponent(CHANNEL)}`, { method: 'PUT', body: JSON.stringify({ proxy, force: !!force }) });
     try {
-        await api(`/api/channels/${encodeURIComponent(CHANNEL)}`, { method: 'PUT', body: JSON.stringify({ proxy }) });
+        try {
+            await put(false);
+        } catch (e) {
+            const m = /代理已被频道「(.+?)」使用/.exec(e.message || '');
+            if (!m) throw e;
+            if (!confirm(`代理已被频道「${m[1]}」使用。\n\n是否仍要重复使用该代理？\n（确认后将允许两个频道共用同一代理）`)) return;
+            await put(true);
+        }
         showToast('代理已保存');
     } catch (e) { showToast('保存失败: ' + e.message, 'danger'); }
 }

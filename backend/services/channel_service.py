@@ -156,12 +156,13 @@ def _check_proxy_used_by(proxy: str, exclude_channel: str) -> str | None:
 
 
 def create_channel(channel_name: str, display_name: str = "", description: str = "",
-                   oauth_client_secret: dict = None, proxy: str = "", group_name: str = "") -> dict:
-    """新增频道。"""
+                   oauth_client_secret: dict = None, proxy: str = "", group_name: str = "",
+                   force: bool = False) -> dict:
+    """新增频道。force=True 表示用户已确认，允许代理与其他频道重复使用。"""
     if proxy:
         proxy = proxy.strip()
         existing = _check_proxy_used_by(proxy, channel_name)
-        if existing:
+        if existing and not force:
             raise ValueError(f"代理已被频道「{existing}」使用，不允许重复")
 
     row = fetch_one(
@@ -204,8 +205,10 @@ def create_channel(channel_name: str, display_name: str = "", description: str =
 
 
 def update_channel(channel_name: str, display_name: str = None, description: str = None,
-                   is_active: bool = None, proxy: str = None, group_name: str = None) -> int:
-    """更新频道信息。proxy 传 None 表示不更新，传 "" 表示清除代理。"""
+                   is_active: bool = None, proxy: str = None, group_name: str = None,
+                   force: bool = False) -> int:
+    """更新频道信息。proxy 传 None 表示不更新，传 "" 表示清除代理。
+    force=True 表示用户已确认，允许代理与其他频道重复使用。"""
     updates = {}
     if display_name is not None:
         updates["display_name"] = display_name
@@ -217,7 +220,7 @@ def update_channel(channel_name: str, display_name: str = None, description: str
         proxy_val = (proxy or "").strip()
         if proxy_val:
             existing = _check_proxy_used_by(proxy_val, channel_name)
-            if existing:
+            if existing and not force:
                 raise ValueError(f"代理已被频道「{existing}」使用，不允许重复")
         updates["proxy"] = proxy_val or None
     if group_name is not None:

@@ -416,10 +416,20 @@ async function createChannel() {
     if (fileInput.files[0]) {
         secret = JSON.parse(await fileInput.files[0].text());
     }
+    const postCreate = (force) => api('/api/channels', { method: 'POST', body: JSON.stringify({
+        channel_name: name, display_name: display, description: desc, proxy: proxy, oauth_client_secret: secret, group_name: group, force: !!force,
+    })});
     try {
-        const res = await api('/api/channels', { method: 'POST', body: JSON.stringify({
-            channel_name: name, display_name: display, description: desc, proxy: proxy, oauth_client_secret: secret, group_name: group,
-        })});
+        let res;
+        try {
+            res = await postCreate(false);
+        } catch (e) {
+            // 代理已被其他频道使用：用户确认后允许重复使用
+            const m = /代理已被频道「(.+?)」使用/.exec(e.message || '');
+            if (!m) throw e;
+            if (!confirm(`代理已被频道「${m[1]}」使用。\n\n是否仍要重复使用该代理？\n（确认后将允许两个频道共用同一代理）`)) return;
+            res = await postCreate(true);
+        }
         const t = res && res.auto_scheduled_task;
         showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 ${t.random_start}–${t.random_end} 随机）` : '频道创建成功');
         bootstrap.Modal.getInstance(document.getElementById('addModal')).hide();
