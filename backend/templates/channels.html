@@ -11,11 +11,36 @@
     </div>
 </div>
 
-<div class="mb-3 d-flex align-items-center gap-2">
-    <select class="form-select form-select-sm" id="group-filter" style="width:auto;" onchange="renderChannels()">
+<div class="mb-3 d-flex align-items-center gap-2 flex-wrap">
+    <div class="input-group input-group-sm" style="max-width: 380px;">
+        <span class="input-group-text bg-white"><i class="bi bi-search"></i></span>
+        <input type="text" class="form-control" id="channel-search" placeholder="搜索频道名 / 显示名 / 分组 / 描述 / 代理地址" oninput="onChannelSearchInput()" autocomplete="off">
+        <button class="btn btn-outline-secondary" type="button" id="btn-clear-search" onclick="clearChannelSearch()" title="清空搜索"><i class="bi bi-x-lg"></i></button>
+    </div>
+    <select class="form-select form-select-sm" id="group-filter" style="width:auto;" onchange="onGroupFilterChange()">
         <option value="">全部分组</option>
     </select>
+    <div class="form-check mb-0">
+        <input class="form-check-input" type="checkbox" id="channel-select-all" onchange="toggleSelectAllChannels(this)">
+        <label class="form-check-label small text-muted" for="channel-select-all">全选当前结果</label>
+    </div>
+    <span class="text-muted small ms-auto" id="channel-count-info"></span>
 </div>
+
+<!-- 批量操作栏（仅选中频道后出现） -->
+<div class="d-flex justify-content-between align-items-center mb-2 d-none" id="channel-batch-bar">
+    <div class="d-flex align-items-center flex-wrap gap-1">
+        <span class="text-muted small me-2">已选择 <strong id="channel-selected-count">0</strong> 个频道</span>
+        <button class="btn btn-sm btn-outline-success" onclick="batchSetChannelActive(true)" title="批量启用选中频道"><i class="bi bi-play-fill"></i> 启用</button>
+        <button class="btn btn-sm btn-outline-warning" onclick="batchSetChannelActive(false)" title="批量停用选中频道"><i class="bi bi-pause-fill"></i> 停用</button>
+        <button class="btn btn-sm btn-outline-secondary" onclick="openBatchGroupModal()" title="批量修改选中频道分组"><i class="bi bi-tags"></i> 改分组</button>
+        <button class="btn btn-sm btn-danger" onclick="batchDeleteChannels()" title="批量删除选中频道"><i class="bi bi-trash"></i> 删除选中</button>
+        <button class="btn btn-sm btn-outline-secondary" onclick="clearChannelSelection()">取消选择</button>
+    </div>
+</div>
+
+<!-- 批量操作结果明细 -->
+<div id="channel-batch-result"></div>
 
 <div id="channels-container"></div>
 
@@ -87,16 +112,37 @@
     </div>
 </div>
 
+<!-- 批量修改分组 Modal -->
+<div class="modal fade" id="batchGroupModal" tabindex="-1">
+    <div class="modal-dialog modal-sm">
+        <div class="modal-content">
+            <div class="modal-header"><h5 class="modal-title">批量修改分组</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+            <div class="modal-body">
+                <div class="small text-muted mb-2">将选中的 <strong id="batch-group-count">0</strong> 个频道分组改为：</div>
+                <div class="mb-1"><input class="form-control" id="batch-group-input" placeholder="留空则清除分组" list="group-list" autocomplete="off"></div>
+                <div class="form-text small">仅修改分组，不影响频道其他配置；填写新名称会创建新分组。</div>
+            </div>
+            <div class="modal-footer"><button class="btn btn-secondary btn-sm" data-bs-dismiss="modal">取消</button><button class="btn btn-primary btn-sm" id="btn-batch-group-save" onclick="saveBatchGroup()">保存</button></div>
+        </div>
+    </div>
+</div>
+
 {% endblock %}
 
 {% block scripts %}
 <script>
 let _allChannels = [];
+let _selectedChannels = new Set();   // 已勾选的频道名（跨筛选保留）
+let _searchKeyword = '';             // 当前搜索关键词（小写）
+let _visibleChannels = [];           // 当前筛选后可见的频道（按分组顺序扁平化）
 
 async function loadChannels() {
     try {
         const data = await api('/api/channels');
         _allChannels = data.channels || [];
+        // 剔除已不存在的选中项
+        const existing = new Set(_allChannels.map(ch => ch.channel_name));
+        [..._selectedChannels].forEach(n => { if (!existing.has(n)) _selectedChannels.delete(n); });
         updateGroupFilter();
         renderChannels();
     } catch (e) { showToast('加载失败: ' + e.message, 'danger'); }
@@ -106,15 +152,47 @@ function updateGroupFilter() {
     const groups = [...new Set(_allChannels.map(ch => ch.group_name || '').filter(g => g))];
     const sel = document.getElementById('group-filter');
     const cur = sel.value;
-    sel.innerHTML = '<option value="">全部分组</option>' + groups.map(g => `<option value="${g}" ${g === cur ? 'selected' : ''}>${g}</option>`).join('');
+    sel.innerHTML = '<option value="">全部分组</option>' + groups.map(g => `<option value="${_escHtml(g)}">${_escHtml(g)}</option>`).join('');
+    sel.value = groups.includes(cur) ? cur : '';
     const dl = document.getElementById('group-list');
-    dl.innerHTML = groups.map(g => `<option value="${g}">`).join('');
+    dl.innerHTML = groups.map(g => `<option value="${_escHtml(g)}">`).join('');
+}
+
+function onGroupFilterChange() { renderChannels(); }
+
+function onChannelSearchInput() {
+    _searchKeyword = (document.getElementById('channel-search').value || '').trim().toLowerCase();
+    renderChannels();
+}
+
+function clearChannelSearch() {
+    const input = document.getElementById('channel-search');
+    input.value = '';
+    _searchKeyword = '';
+    renderChannels();
+    input.focus();
+}
+
+function resetChannelFilters() {
+    document.getElementById('group-filter').value = '';
+    document.getElementById('channel-search').value = '';
+    _searchKeyword = '';
+    renderChannels();
+}
+
+// 频道名 / 显示名 / 分组 / 描述 / 代理地址 任一字段包含关键词即命中（不区分大小写）
+function channelMatchesKeyword(ch, kw) {
+    if (!kw) return true;
+    const fields = [ch.channel_name, ch.display_name, ch.group_name, ch.description, ch.proxy];
+    return fields.some(f => String(f == null ? '' : f).toLowerCase().includes(kw));
 }
 
 function renderChannels() {
     const filter = document.getElementById('group-filter').value;
+    const kw = _searchKeyword;
     let channels = _allChannels;
     if (filter) channels = channels.filter(ch => (ch.group_name || '') === filter);
+    if (kw) channels = channels.filter(ch => channelMatchesKeyword(ch, kw));
 
     // 按分组组织
     const grouped = {};
@@ -125,58 +203,205 @@ function renderChannels() {
         else { ungrouped.push(ch); }
     }
 
+    _visibleChannels = [];
     const container = document.getElementById('channels-container');
     let html = '';
-
-    // 有分组的频道
+    let idx = 0;
     for (const [group, chs] of Object.entries(grouped)) {
-        html += renderGroupCard(group, chs);
+        _visibleChannels.push(...chs);
+        html += renderGroupCard(group, chs, idx++);
     }
-    // 无分组的频道
     if (ungrouped.length) {
-        html += renderGroupCard('', ungrouped);
+        _visibleChannels.push(...ungrouped);
+        html += renderGroupCard('', ungrouped, idx++);
     }
     if (!channels.length) {
-        html = '<div class="text-center text-muted py-4">暂无频道</div>';
+        const hasFilter = !!filter || !!kw;
+        html = `<div class="text-center text-muted py-5">
+            <div class="fs-3 mb-1"><i class="bi bi-${hasFilter ? 'search' : 'youtube'}"></i></div>
+            <div>${hasFilter ? '没有匹配的频道' : '暂无频道'}</div>
+            ${hasFilter ? '<button class="btn btn-sm btn-outline-secondary mt-2" onclick="resetChannelFilters()"><i class="bi bi-x-circle"></i> 清除筛选条件</button>' : ''}
+        </div>`;
     }
     container.innerHTML = html;
+    syncChannelSelectionUI();
+    updateChannelCountInfo(channels.length, filter, kw);
 }
 
-function renderGroupCard(group, channels) {
-    const title = group || '未分组';
+function updateChannelCountInfo(visibleCount, filter, kw) {
+    const el = document.getElementById('channel-count-info');
+    if (!el) return;
+    const filtered = !!filter || !!kw;
+    el.textContent = filtered
+        ? `共 ${_allChannels.length} 个频道，匹配 ${visibleCount} 个`
+        : `共 ${_allChannels.length} 个频道`;
+}
+
+function renderGroupCard(group, channels, idx) {
+    const title = group ? _escHtml(group) : '未分组';
     const icon = group ? '<i class="bi bi-folder"></i>' : '<i class="bi bi-folder2-open"></i>';
     const badge = `<span class="badge bg-secondary">${channels.length}</span>`;
+    const gid = `grp-${idx}`;
     return `
     <div class="card mb-3">
-        <div class="card-header d-flex justify-content-between align-items-center" style="cursor:pointer;" data-bs-toggle="collapse" data-bs-target="#grp-${group || 'none'}">
+        <div class="card-header d-flex justify-content-between align-items-center" style="cursor:pointer;" data-bs-toggle="collapse" data-bs-target="#${gid}">
             <span>${icon} ${title} ${badge}</span>
             <i class="bi bi-chevron-down"></i>
         </div>
-        <div class="collapse show" id="grp-${group || 'none'}">
+        <div class="collapse show" id="${gid}">
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
-                    <thead><tr><th>频道名</th><th>显示名</th><th>OAuth</th><th>凭证</th><th>成功数</th><th>创建时间</th><th>操作</th></tr></thead>
+                    <thead><tr>
+                        <th style="width:36px;"></th>
+                        <th>频道名</th><th>显示名 / 描述</th><th>分组</th><th>代理</th><th>OAuth</th><th>凭证</th><th>成功数</th><th>创建时间</th><th>操作</th>
+                    </tr></thead>
                     <tbody>
-                        ${channels.map(ch => `
+                        ${channels.map(ch => {
+                            const nameJs = String(ch.channel_name).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+                            const desc = ch.description
+                                ? `<div class="small text-muted text-truncate" style="max-width:260px;" title="${_escHtml(ch.description)}">${_escHtml(ch.description)}</div>`
+                                : '';
+                            const proxy = ch.proxy
+                                ? `<code class="small">${_escHtml(ch.proxy)}</code>`
+                                : '<span class="text-muted small">直连</span>';
+                            return `
                             <tr>
-                                <td><code>${ch.channel_name}</code>${ch.group_name ? ` <span class="badge bg-info">${ch.group_name}</span>` : ''}</td>
-                                <td>${ch.display_name || '-'}</td>
+                                <td><input type="checkbox" class="channel-checkbox" value="${_escHtml(ch.channel_name)}" onchange="onChannelCheckChange(this)"></td>
+                                <td><code>${_escHtml(ch.channel_name)}</code>${ch.is_active === false ? ' <span class="badge bg-secondary">已停用</span>' : ''}</td>
+                                <td>${ch.display_name ? _escHtml(ch.display_name) : '<span class="text-muted">-</span>'}${desc}</td>
+                                <td>${ch.group_name ? `<span class="badge bg-info">${_escHtml(ch.group_name)}</span>` : '<span class="text-muted small">-</span>'}</td>
+                                <td style="max-width:180px;" class="text-break">${proxy}</td>
                                 <td>${ch.oauth_status === 'authorized' ? '<span class="badge bg-success">已授权</span>' : '<span class="badge bg-secondary">未授权</span>'}</td>
                                 <td>${ch.has_credentials ? '<i class="bi bi-check-circle text-success"></i>' : '<i class="bi bi-x-circle text-danger"></i>'}</td>
                                 <td>${ch.total_videos || 0}</td>
                                 <td>${fmtTime(ch.created_at)}</td>
-                                <td>
+                                <td class="text-nowrap">
                                     <a href="/channels/${encodeURIComponent(ch.channel_name)}" class="btn btn-sm btn-outline-primary">详情</a>
-                                    <button class="btn btn-sm btn-outline-secondary" onclick="editGroup('${ch.channel_name}')"><i class="bi bi-folder"></i></button>
-                                    <button class="btn btn-sm btn-outline-danger" onclick="deleteChannel('${ch.channel_name}')">删除</button>
+                                    <button class="btn btn-sm btn-outline-secondary" onclick="editGroup('${nameJs}')" title="修改分组"><i class="bi bi-folder"></i></button>
+                                    <button class="btn btn-sm btn-outline-danger" onclick="deleteChannel('${nameJs}')">删除</button>
                                 </td>
-                            </tr>
-                        `).join('')}
+                            </tr>`;
+                        }).join('')}
                     </tbody>
                 </table>
             </div>
         </div>
     </div>`;
+}
+
+// ── 勾选与批量操作 ──
+
+function syncChannelSelectionUI() {
+    document.querySelectorAll('.channel-checkbox').forEach(cb => {
+        cb.checked = _selectedChannels.has(cb.value);
+    });
+    const allBox = document.getElementById('channel-select-all');
+    if (allBox) {
+        const visibleNames = _visibleChannels.map(ch => ch.channel_name);
+        const selectedVisible = visibleNames.filter(n => _selectedChannels.has(n)).length;
+        allBox.checked = visibleNames.length > 0 && selectedVisible === visibleNames.length;
+        allBox.indeterminate = selectedVisible > 0 && selectedVisible < visibleNames.length;
+        allBox.disabled = visibleNames.length === 0;
+    }
+    const n = _selectedChannels.size;
+    const countEl = document.getElementById('channel-selected-count');
+    if (countEl) countEl.textContent = n;
+    const bar = document.getElementById('channel-batch-bar');
+    if (bar) bar.classList.toggle('d-none', n === 0);
+}
+
+function onChannelCheckChange(cb) {
+    if (cb.checked) _selectedChannels.add(cb.value);
+    else _selectedChannels.delete(cb.value);
+    syncChannelSelectionUI();
+}
+
+function toggleSelectAllChannels(el) {
+    for (const ch of _visibleChannels) {
+        if (el.checked) _selectedChannels.add(ch.channel_name);
+        else _selectedChannels.delete(ch.channel_name);
+    }
+    syncChannelSelectionUI();
+}
+
+function clearChannelSelection() {
+    _selectedChannels.clear();
+    syncChannelSelectionUI();
+}
+
+function setChannelBatchResult(html, type = 'info') {
+    const box = document.getElementById('channel-batch-result');
+    if (box) box.innerHTML = html ? `<div class="alert alert-${type} py-2 px-3 mb-2 small" role="alert">${html}</div>` : '';
+}
+
+async function batchSetChannelActive(isActive) {
+    const names = [..._selectedChannels];
+    if (!names.length) return;
+    const action = isActive ? '启用' : '停用';
+    if (!confirm(`确认${action}选中的 ${names.length} 个频道？`)) return;
+    try {
+        const res = await api('/api/channels/batch-set-active', {
+            method: 'POST',
+            body: JSON.stringify({ channel_names: names, is_active: isActive }),
+        });
+        setChannelBatchResult(`<i class="bi bi-check-circle"></i> 已${action} <strong>${res.updated}</strong> 个频道${res.skipped > 0 ? `（跳过 ${res.skipped} 个）` : ''}`, 'success');
+        showToast(`已${action} ${res.updated} 个频道`);
+        _selectedChannels.clear();
+        loadChannels();
+    } catch (e) { showToast(`批量${action}失败: ` + e.message, 'danger'); }
+}
+
+function openBatchGroupModal() {
+    const names = [..._selectedChannels];
+    if (!names.length) return;
+    const rows = _allChannels.filter(ch => _selectedChannels.has(ch.channel_name));
+    const groups = new Set(rows.map(ch => ch.group_name || ''));
+    document.getElementById('batch-group-count').textContent = names.length;
+    const input = document.getElementById('batch-group-input');
+    input.value = groups.size === 1 ? [...groups][0] : '';
+    const modalEl = document.getElementById('batchGroupModal');
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    modalEl.addEventListener('shown.bs.modal', () => input.focus(), { once: true });
+}
+
+async function saveBatchGroup() {
+    const names = [..._selectedChannels];
+    if (!names.length) return;
+    const btn = document.getElementById('btn-batch-group-save');
+    if (btn && btn.disabled) return;
+    const groupName = document.getElementById('batch-group-input').value.trim();
+    try {
+        if (btn) btn.disabled = true;
+        const res = await api('/api/channels/batch-set-group', {
+            method: 'POST',
+            body: JSON.stringify({ channel_names: names, group_name: groupName }),
+        });
+        bootstrap.Modal.getInstance(document.getElementById('batchGroupModal')).hide();
+        setChannelBatchResult(`<i class="bi bi-tags"></i> 已将 <strong>${res.updated}</strong> 个频道${groupName ? `分组改为「${_escHtml(groupName)}」` : '的分组清除'}`, 'success');
+        showToast(groupName ? `已修改 ${res.updated} 个频道的分组为「${groupName}」` : `已清除 ${res.updated} 个频道的分组`);
+        _selectedChannels.clear();
+        loadChannels();
+    } catch (e) { showToast('批量修改分组失败: ' + e.message, 'danger'); }
+    finally { if (btn) btn.disabled = false; }
+}
+
+async function batchDeleteChannels() {
+    const names = [..._selectedChannels];
+    if (!names.length) return;
+    const preview = names.slice(0, 10).join('、') + (names.length > 10 ? ` 等 ${names.length} 个` : '');
+    if (!confirm(`⚠️ 确认删除选中的 ${names.length} 个频道？\n\n${preview}\n\n将级联清理其凭证、配置、断点状态，并取消其运行中和排队中的任务。此操作不可撤销。`)) return;
+    try {
+        const res = await api('/api/channels/batch-delete', {
+            method: 'POST',
+            body: JSON.stringify({ channel_names: names }),
+        });
+        let msg = `<i class="bi bi-trash"></i> 已删除 <strong>${res.deleted}</strong> 个频道`;
+        if (res.skipped > 0) msg += `，跳过 ${res.skipped} 个${res.skipped_names && res.skipped_names.length ? `（${_escHtml(res.skipped_names.join('、'))}）` : ''}`;
+        setChannelBatchResult(msg, res.skipped > 0 ? 'warning' : 'success');
+        showToast(`已删除 ${res.deleted} 个频道${res.skipped > 0 ? `，跳过 ${res.skipped} 个` : ''}`);
+        _selectedChannels.clear();
+        loadChannels();
+    } catch (e) { showToast('批量删除失败: ' + e.message, 'danger'); }
 }
 
 async function createChannel() {
@@ -198,7 +423,10 @@ async function createChannel() {
         const t = res && res.auto_scheduled_task;
         showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 ${t.random_start}–${t.random_end} 随机）` : '频道创建成功');
         bootstrap.Modal.getInstance(document.getElementById('addModal')).hide();
-        loadChannels();
+        // 新建频道后直接进入频道详情并自动发起授权
+        setTimeout(() => {
+            location.href = `/channels/${encodeURIComponent(name)}?auto_oauth=1`;
+        }, 600);
     } catch (e) { showToast('创建失败: ' + e.message, 'danger'); }
 }
 

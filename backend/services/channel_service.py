@@ -53,13 +53,12 @@ def save_new_channel_defaults(defaults: dict) -> dict:
     return {"saved": len(filtered), "defaults": filtered}
 
 
-def list_channels() -> list[dict]:
-    """获取所有频道列表（含统计信息）。"""
-    rows = fetch_all(
-        sql.SQL("""
+def list_channels(keyword: Optional[str] = None) -> list[dict]:
+    """获取所有频道列表（含统计信息）。keyword 不为空时按频道名/显示名/分组/描述/代理地址模糊匹配。"""
+    base_sql = """
             SELECT
                 c.channel_id, c.channel_name, c.display_name, c.description,
-                c.is_active, c.oauth_status, c.last_auth_at,
+                c.proxy, c.is_active, c.oauth_status, c.last_auth_at,
                 c.created_at, c.updated_at, c.group_name,
                 CASE WHEN yc.channel_name IS NOT NULL THEN true ELSE false END AS has_credentials,
                 COALESCE(cc.config_version, 1) AS config_version,
@@ -69,10 +68,65 @@ def list_channels() -> list[dict]:
             FROM public.channels c
             LEFT JOIN public.youtube_credentials yc ON yc.channel_name = c.channel_name
             LEFT JOIN public.channel_configs cc ON cc.channel_name = c.channel_name
-            ORDER BY c.created_at
-        """)
-    )
+    """
+    params: tuple = ()
+    kw = (keyword or "").strip()
+    if kw:
+        pattern = f"%{kw}%"
+        base_sql += """
+            WHERE (c.channel_name ILIKE %s
+                OR COALESCE(c.display_name, '') ILIKE %s
+                OR COALESCE(c.group_name, '') ILIKE %s
+                OR COALESCE(c.description, '') ILIKE %s
+                OR COALESCE(c.proxy, '') ILIKE %s)
+        """
+        params = (pattern,) * 5
+    rows = fetch_all(sql.SQL(base_sql + " ORDER BY c.created_at"), params)
     return rows
+
+
+def batch_set_channels_active(channel_names: list[str], is_active: bool) -> dict:
+    """批量启用/停用频道。返回 updated / skipped。"""
+    names = list(dict.fromkeys(n for n in (channel_names or []) if n))
+    if not names:
+        raise ValueError("请先选择至少一个频道")
+    count = execute(
+        sql.SQL("UPDATE public.channels SET is_active = %s, updated_at = now() "
+                "WHERE channel_name = ANY(%s)"),
+        (bool(is_active), names),
+    )
+    return {"updated": count, "skipped": len(names) - count}
+
+
+def batch_set_channels_group(channel_names: list[str], group_name: str = "") -> dict:
+    """批量修改频道分组（留空 = 清除分组）。返回 updated / skipped。"""
+    names = list(dict.fromkeys(n for n in (channel_names or []) if n))
+    if not names:
+        raise ValueError("请先选择至少一个频道")
+    count = execute(
+        sql.SQL("UPDATE public.channels SET group_name = %s, updated_at = now() "
+                "WHERE channel_name = ANY(%s)"),
+        ((group_name or "").strip(), names),
+    )
+    return {"updated": count, "skipped": len(names) - count}
+
+
+def batch_delete_channels(channel_names: list[str]) -> dict:
+    """批量删除频道（逐个复用 delete_channel 的级联清理逻辑）。"""
+    names = list(dict.fromkeys(n for n in (channel_names or []) if n))
+    if not names:
+        raise ValueError("请先选择至少一个频道")
+    deleted = 0
+    skipped_names: list[str] = []
+    for name in names:
+        try:
+            if delete_channel(name):
+                deleted += 1
+            else:
+                skipped_names.append(name)
+        except Exception:
+            skipped_names.append(name)
+    return {"deleted": deleted, "skipped": len(skipped_names), "skipped_names": skipped_names}
 
 
 def get_channel(channel_name: str) -> Optional[dict]:

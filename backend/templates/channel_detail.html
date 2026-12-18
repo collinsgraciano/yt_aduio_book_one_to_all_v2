@@ -361,6 +361,13 @@ showToast(`没有新任务可投递（候选 ${total} 本，可能已在队列�
 } catch (e) { showToast('投递失败: ' + e.message, 'danger'); }
 }
 
-loadChannel();
+loadChannel().then(() => {
+    // 从「新建频道」跳转而来：自动触发一次「发起授权」
+    const params = new URLSearchParams(location.search);
+    if (params.get('auto_oauth') === '1') {
+        history.replaceState(null, '', location.pathname);
+        startOAuth();
+    }
+});
 </script>
 {% endblock %}

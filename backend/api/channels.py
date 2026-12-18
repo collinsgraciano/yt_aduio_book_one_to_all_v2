@@ -19,10 +19,24 @@ class ProxyTestBody(BaseModel):
     proxy: str
 
 
+class BatchChannelNamesRequest(BaseModel):
+    channel_names: list[str]
+
+
+class BatchSetActiveRequest(BaseModel):
+    channel_names: list[str]
+    is_active: bool
+
+
+class BatchSetGroupRequest(BaseModel):
+    channel_names: list[str]
+    group_name: str = ""
+
+
 @router.get("")
-def list_channels():
-    """获取所有频道列表。"""
-    channels = channel_service.list_channels()
+def list_channels(q: str = Query(None, description="按频道名/显示名/分组/描述/代理地址模糊搜索")):
+    """获取所有频道列表（可选关键词搜索）。"""
+    channels = channel_service.list_channels(keyword=q)
     return {"channels": channels, "total": len(channels)}
 
 
@@ -54,6 +68,42 @@ def save_auto_task_config(body: dict):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"message": "自动任务配置已保存", "config": saved}
+
+
+@router.post("/batch-set-active")
+def batch_set_channels_active(body: BatchSetActiveRequest):
+    """批量启用/停用频道。"""
+    if not body.channel_names:
+        raise HTTPException(status_code=400, detail="请先选择至少一个频道")
+    try:
+        result = channel_service.batch_set_channels_active(body.channel_names, body.is_active)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "message": f"已{'启用' if body.is_active else '停用'} {result['updated']} 个频道", **result}
+
+
+@router.post("/batch-set-group")
+def batch_set_channels_group(body: BatchSetGroupRequest):
+    """批量修改频道分组（留空 = 清除分组）。"""
+    if not body.channel_names:
+        raise HTTPException(status_code=400, detail="请先选择至少一个频道")
+    try:
+        result = channel_service.batch_set_channels_group(body.channel_names, body.group_name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, **result}
+
+
+@router.post("/batch-delete")
+def batch_delete_channels(body: BatchChannelNamesRequest):
+    """批量删除频道（级联清理凭证、配置、断点状态并取消运行中任务）。"""
+    if not body.channel_names:
+        raise HTTPException(status_code=400, detail="请先选择至少一个频道")
+    try:
+        result = channel_service.batch_delete_channels(body.channel_names)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, **result}
 
 
 @router.get("/{channel_name}")
