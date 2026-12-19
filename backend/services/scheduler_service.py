@@ -627,6 +627,89 @@ def batch_set_scheduled_tasks_group(schedule_ids: list[int], group_name: str) ->
     return {"updated": updated, "skipped": len(schedule_ids) - updated, "total": len(schedule_ids), "group_name": group_name}
 
 
+def batch_set_scheduled_tasks_overrides(
+    schedule_ids: list[int],
+    config_overrides: dict | None = None,
+    mode: str = "merge",
+) -> dict:
+    """批量修改定时任务的运行配置覆盖（config_overrides）。
+
+    - mode="merge"（默认）：把 config_overrides 合并到各任务现有覆盖中；
+      值为 None 表示删除该配置项的覆盖。
+    - mode="replace"：用 config_overrides 整体替换；为空/None 表示清除全部覆盖。
+    只修改运行配置，不影响调度时间、分组等其它字段。
+    """
+    mode = (mode or "merge").strip().lower()
+    if mode not in ("merge", "replace"):
+        raise ValueError("不支持的批量修改方式，仅支持 merge / replace")
+    if config_overrides is not None and not isinstance(config_overrides, dict):
+        raise ValueError("config_overrides 必须是对象")
+    incoming: dict = {}
+    for k, v in (config_overrides or {}).items():
+        key = str(k)
+        if v is None:
+            incoming[key] = None
+            continue
+        if isinstance(v, (dict, list)):
+            raise ValueError(f"配置项 {key} 的值必须是标量（字符串/数字/布尔）")
+        incoming[key] = v
+
+    ids = list(dict.fromkeys(schedule_ids))
+    if not ids:
+        return {"updated": 0, "skipped": 0, "cleared": 0, "total": 0, "mode": mode, "keys": []}
+
+    rows = fetch_all(
+        sql.SQL("SELECT schedule_id, config_overrides FROM public.scheduled_tasks WHERE schedule_id = ANY(%s)"),
+        (ids,),
+    )
+    by_id = {r["schedule_id"]: r for r in rows}
+    updated = skipped = cleared = 0
+    for sid in ids:
+        row = by_id.get(sid)
+        if not row:
+            skipped += 1
+            continue
+        existing = row.get("config_overrides")
+        if isinstance(existing, str):
+            try:
+                existing = json.loads(existing)
+            except Exception:
+                existing = None
+        existing = dict(existing) if isinstance(existing, dict) else {}
+
+        if mode == "replace":
+            new = {k: v for k, v in incoming.items() if v is not None}
+        else:
+            new = dict(existing)
+            for k, v in incoming.items():
+                if v is None:
+                    new.pop(k, None)
+                else:
+                    new[k] = v
+
+        new = new or None
+        old = existing or None
+        if new == old:
+            skipped += 1
+            continue
+        execute(
+            sql.SQL("UPDATE public.scheduled_tasks SET config_overrides = %s, updated_at = now() WHERE schedule_id = %s"),
+            (Jsonb(new) if new else None, sid),
+        )
+        updated += 1
+        if not new:
+            cleared += 1
+    keys = sorted(k for k, v in incoming.items() if v is not None)
+    logger.info(
+        "批量修改定时任务运行配置(%s): 更新 %d, 跳过 %d, 清除 %d / 共 %d，配置项: %s",
+        mode, updated, skipped, cleared, len(ids), keys or "(无)",
+    )
+    return {
+        "updated": updated, "skipped": skipped, "cleared": cleared,
+        "total": len(ids), "mode": mode, "keys": keys,
+    }
+
+
 def batch_run_scheduled_tasks_now(schedule_ids: list[int], limit: int = _BATCH_LIMIT) -> dict:
     """批量立即执行定时任务（逐个投递，不影响各任务下次调度时间）。"""
     ids = list(schedule_ids)

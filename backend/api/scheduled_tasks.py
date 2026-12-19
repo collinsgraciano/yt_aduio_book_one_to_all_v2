@@ -137,6 +137,13 @@ class BatchSetGroupRequest(BaseModel):
     group_name: str = ""
 
 
+class BatchSetOverridesRequest(BaseModel):
+    schedule_ids: list[int]
+    config_overrides: dict | None = None
+    # merge：合并到各任务现有覆盖；replace：整体替换（空对象即清除全部覆盖）
+    mode: str = "merge"
+
+
 class UpdateScheduledTaskRequest(BaseModel):
     channel_name: str | None = None
     cron_expr: str | None = None
@@ -295,6 +302,19 @@ def batch_set_scheduled_tasks_group(body: BatchSetGroupRequest):
     """批量修改定时任务分组（留空 = 清除分组）。"""
     ids = _require_ids(body.schedule_ids)
     result = scheduler_service.batch_set_scheduled_tasks_group(ids, body.group_name)
+    return {"ok": True, **result}
+
+
+@router.post("/batch-set-overrides")
+def batch_set_scheduled_tasks_overrides(body: BatchSetOverridesRequest):
+    """批量修改定时任务的运行配置覆盖（支持 merge 合并 / replace 替换）。"""
+    ids = _require_ids(body.schedule_ids)
+    try:
+        result = scheduler_service.batch_set_scheduled_tasks_overrides(
+            ids, body.config_overrides, body.mode,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return {"ok": True, **result}
 
 

@@ -121,3 +121,48 @@ def test_normalize_auto_task_config():
     })
     assert bad["template_id"] == 18
     assert (bad["random_start"], bad["random_end"]) == ("01:00", "23:00")
+
+
+def test_batch_set_overrides_merge_replace_clear(monkeypatch):
+    rows = {
+        1: {"schedule_id": 1, "config_overrides": {"A": 1, "B": "x"}},
+        2: {"schedule_id": 2, "config_overrides": None},
+    }
+    calls = []
+
+    def fake_fetch_all(statement, params=None):
+        return [dict(rows[i]) for i in (params[0] if params else []) if i in rows]
+
+    def fake_execute(statement, params=None):
+        new_val, sid = params
+        rows[sid]["config_overrides"] = new_val.obj if new_val is not None else None
+        calls.append((sid, params[0]))
+        return 1
+
+    monkeypatch.setattr(ss, "fetch_all", fake_fetch_all)
+    monkeypatch.setattr(ss, "execute", fake_execute)
+
+    # merge：只改 C、删除 A，保留 B；不存在的任务计入 skipped
+    res = ss.batch_set_scheduled_tasks_overrides([1, 2, 99], {"A": None, "C": True}, mode="merge")
+    assert res["updated"] == 2 and res["skipped"] == 1 and res["keys"] == ["C"]
+    assert rows[1]["config_overrides"] == {"B": "x", "C": True}
+    assert rows[2]["config_overrides"] == {"C": True}
+
+    # 合并后无变化的任务计入 skipped
+    calls.clear()
+    res = ss.batch_set_scheduled_tasks_overrides([2], {"C": True}, mode="merge")
+    assert res["updated"] == 0 and res["skipped"] == 1 and not calls
+
+    # replace：整体替换；空对象 = 清除全部覆盖（写入 None）
+    calls.clear()
+    res = ss.batch_set_scheduled_tasks_overrides([1, 2], {"D": 2}, mode="replace")
+    assert res["updated"] == 2 and rows[1]["config_overrides"] == {"D": 2} and rows[2]["config_overrides"] == {"D": 2}
+    calls.clear()
+    res = ss.batch_set_scheduled_tasks_overrides([1, 2], {}, mode="replace")
+    assert res["updated"] == 2 and res["cleared"] == 2 and rows[1]["config_overrides"] is None and rows[2]["config_overrides"] is None
+    assert all(v is None for _, v in calls)
+
+    with pytest.raises(ValueError):
+        ss.batch_set_scheduled_tasks_overrides([1], {"X": [1]}, mode="merge")
+    with pytest.raises(ValueError):
+        ss.batch_set_scheduled_tasks_overrides([1], {}, mode="bad")
