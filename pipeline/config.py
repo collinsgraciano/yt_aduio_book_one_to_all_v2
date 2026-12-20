@@ -26,6 +26,18 @@ POSTGRES_SCHEMA = "public"
 SUPPORTED_AUDIO_EXTENSIONS = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".wma")
 
 # ---------------------------------------------------------------------------
+# 视频时长硬限制（非运行配置项，避免被数据库配置覆盖）
+# ---------------------------------------------------------------------------
+# YouTube 单个视频上限 12 小时；分片规划预留安全余量，抵消元数据漂移与封装误差。
+YOUTUBE_MAX_VIDEO_DURATION_SECONDS = 43200
+YOUTUBE_DURATION_SAFETY_MARGIN_SECONDS = 600
+YOUTUBE_MAX_PLANNED_DURATION_SECONDS = (
+    YOUTUBE_MAX_VIDEO_DURATION_SECONDS - YOUTUBE_DURATION_SAFETY_MARGIN_SECONDS
+)
+# 章节时长字段缺失/无法解析时的保守回退值（秒），避免按 1 秒误判为超短章节。
+UNKNOWN_CHAPTER_DURATION_FALLBACK_SECONDS = 1800
+
+# ---------------------------------------------------------------------------
 # DEFAULT_RUNTIME_CONFIG（原文件行 8-79）
 # ---------------------------------------------------------------------------
 DEFAULT_RUNTIME_CONFIG = {
@@ -57,8 +69,8 @@ DEFAULT_RUNTIME_CONFIG = {
     "MIN_BOOK_DURATION_SECONDS": 1800,
     "SKIP_EXISTING": True,
     "FORCE_REPROCESS": False,
-    "LONG_AUDIO_SPLIT_TRIGGER_HOURS": 12.0,
-    "LONG_AUDIO_PART_TARGET_HOURS": 11.8,
+    "LONG_AUDIO_SPLIT_TRIGGER_HOURS": 11.5,
+    "LONG_AUDIO_PART_TARGET_HOURS": 11.0,
     "BOOK_STATE_TABLE": "book_processing_states",
     "CLEANUP_COMPLETED_SPLIT_STATES": True,
     "PRIORITIZE_INTERRUPTED_BOOKS": True,
@@ -201,8 +213,8 @@ AUDIO_DOWNLOAD_STUCK_LOG_INTERVAL_SECONDS = 30
 MIN_BOOK_DURATION_SECONDS = 1800
 SKIP_EXISTING = True
 FORCE_REPROCESS = False
-LONG_AUDIO_SPLIT_TRIGGER_HOURS = 12.0
-LONG_AUDIO_PART_TARGET_HOURS = 11.8
+LONG_AUDIO_SPLIT_TRIGGER_HOURS = 11.5
+LONG_AUDIO_PART_TARGET_HOURS = 11.0
 BOOK_STATE_TABLE = "book_processing_states"
 CLEANUP_COMPLETED_SPLIT_STATES = True
 PRIORITIZE_INTERRUPTED_BOOKS = True
@@ -304,8 +316,8 @@ def collect_runtime_config_snapshot():
         "project_flag": getattr(sys.modules[__name__], "PROJECT_FLAG", ""),
         "target_category": getattr(sys.modules[__name__], "TARGET_CATEGORY", ""),
         "max_process_count": getattr(sys.modules[__name__], "MAX_PROCESS_COUNT", 10),
-        "long_audio_split_trigger_hours": getattr(sys.modules[__name__], "LONG_AUDIO_SPLIT_TRIGGER_HOURS", 12.0),
-        "long_audio_part_target_hours": getattr(sys.modules[__name__], "LONG_AUDIO_PART_TARGET_HOURS", 11.8),
+        "long_audio_split_trigger_hours": getattr(sys.modules[__name__], "LONG_AUDIO_SPLIT_TRIGGER_HOURS", 11.5),
+        "long_audio_part_target_hours": getattr(sys.modules[__name__], "LONG_AUDIO_PART_TARGET_HOURS", 11.0),
         "book_state_table": getattr(sys.modules[__name__], "BOOK_STATE_TABLE", "book_processing_states"),
         "prioritize_interrupted_books": getattr(sys.modules[__name__], "PRIORITIZE_INTERRUPTED_BOOKS", True),
         "output_root": getattr(sys.modules[__name__], "OUTPUT_ROOT", "/data/output"),
@@ -363,13 +375,13 @@ def validate_runtime_config():
     if not str(getattr(sys.modules[__name__], "CLOUD_RUNTIME_SETTINGS_TABLE", "")).strip():
         errors.append("CLOUD_RUNTIME_SETTINGS_TABLE 为空")
     try:
-        split_trigger_hours = float(getattr(sys.modules[__name__], "LONG_AUDIO_SPLIT_TRIGGER_HOURS", 12.0) or 12.0)
+        split_trigger_hours = float(getattr(sys.modules[__name__], "LONG_AUDIO_SPLIT_TRIGGER_HOURS", 11.5) or 11.5)
     except Exception:
-        split_trigger_hours = 12.0
+        split_trigger_hours = 11.5
     try:
-        part_target_hours = float(getattr(sys.modules[__name__], "LONG_AUDIO_PART_TARGET_HOURS", 11.8) or 11.8)
+        part_target_hours = float(getattr(sys.modules[__name__], "LONG_AUDIO_PART_TARGET_HOURS", 11.0) or 11.0)
     except Exception:
-        part_target_hours = 11.8
+        part_target_hours = 11.0
     if split_trigger_hours <= 0:
         errors.append("LONG_AUDIO_SPLIT_TRIGGER_HOURS 必须大于 0")
     if part_target_hours <= 0:

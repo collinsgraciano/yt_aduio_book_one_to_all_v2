@@ -41,8 +41,8 @@ from .db import (
     _delete_book_from_database,
 )
 from .audio import (
-    estimate_chapter_duration_seconds,
-    get_explicit_chapter_duration_seconds,
+    estimate_effective_chapter_duration_seconds,
+    get_bgm_padding_seconds_per_chapter,
     get_explicit_total_book_duration_seconds,
 )
 
@@ -63,13 +63,33 @@ class SplitStatePersistenceError(RuntimeError):
 # ============================================================================
 
 def build_split_part_plans(chapters_sorted):
-    split_trigger_seconds = max(1, int(float(getattr(cfg, "LONG_AUDIO_SPLIT_TRIGGER_HOURS", 12.0) or 12.0) * 3600))
-    part_target_seconds = max(1, int(float(getattr(cfg, "LONG_AUDIO_PART_TARGET_HOURS", 11.8) or 11.8) * 3600))
+    split_trigger_seconds = max(1, int(float(getattr(cfg, "LONG_AUDIO_SPLIT_TRIGGER_HOURS", 11.5) or 11.5) * 3600))
+    part_target_seconds = max(1, int(float(getattr(cfg, "LONG_AUDIO_PART_TARGET_HOURS", 11.0) or 11.0) * 3600))
+    max_planned_seconds = int(
+        getattr(cfg, "YOUTUBE_MAX_PLANNED_DURATION_SECONDS", 42600) or 42600
+    )
+    if split_trigger_seconds > max_planned_seconds:
+        log.warning(
+            "LONG_AUDIO_SPLIT_TRIGGER_HOURS=%s 超过 YouTube 时长安全上限，已自动收紧到 %s 秒（约 %.2f 小时）。",
+            getattr(cfg, "LONG_AUDIO_SPLIT_TRIGGER_HOURS", 11.5),
+            max_planned_seconds,
+            max_planned_seconds / 3600.0,
+        )
+        split_trigger_seconds = max_planned_seconds
+    if part_target_seconds > max_planned_seconds:
+        log.warning(
+            "LONG_AUDIO_PART_TARGET_HOURS=%s 超过 YouTube 时长安全上限，已自动收紧到 %s 秒（约 %.2f 小时）。",
+            getattr(cfg, "LONG_AUDIO_PART_TARGET_HOURS", 11.0),
+            max_planned_seconds,
+            max_planned_seconds / 3600.0,
+        )
+        part_target_seconds = max_planned_seconds
 
+    bgm_padding_seconds = get_bgm_padding_seconds_per_chapter()
     chapter_items = []
     total_estimated_seconds = 0
     for source_index, chapter in enumerate(chapters_sorted, start=1):
-        estimated_seconds = estimate_chapter_duration_seconds(chapter)
+        estimated_seconds = estimate_effective_chapter_duration_seconds(chapter)
         total_estimated_seconds += estimated_seconds
         chapter_items.append(
             {
@@ -78,6 +98,7 @@ def build_split_part_plans(chapters_sorted):
                 "chapter_id": chapter.get("id", source_index),
                 "title": chapter.get("title", f"chapter_{source_index:04d}"),
                 "estimated_seconds": estimated_seconds,
+                "raw_estimated_seconds": max(0, estimated_seconds - bgm_padding_seconds),
             }
         )
 
@@ -86,6 +107,8 @@ def build_split_part_plans(chapters_sorted):
             "split_mode": False,
             "split_trigger_seconds": split_trigger_seconds,
             "part_target_seconds": part_target_seconds,
+            "max_planned_duration_seconds": max_planned_seconds,
+            "bgm_padding_seconds_per_chapter": bgm_padding_seconds,
             "estimated_total_seconds": total_estimated_seconds,
             "parts": [
                 {
@@ -139,6 +162,8 @@ def build_split_part_plans(chapters_sorted):
         "split_mode": True,
         "split_trigger_seconds": split_trigger_seconds,
         "part_target_seconds": part_target_seconds,
+        "max_planned_duration_seconds": max_planned_seconds,
+        "bgm_padding_seconds_per_chapter": bgm_padding_seconds,
         "estimated_total_seconds": total_estimated_seconds,
         "parts": parts,
     }
@@ -147,10 +172,14 @@ def build_split_part_plans(chapters_sorted):
 def build_split_plan_signature(chapters_sorted, split_plan):
     payload = {
         "project_flag": getattr(cfg, "PROJECT_FLAG", ""),
-        "split_trigger_hours": getattr(cfg, "LONG_AUDIO_SPLIT_TRIGGER_HOURS", 12.0),
-        "part_target_hours": getattr(cfg, "LONG_AUDIO_PART_TARGET_HOURS", 11.8),
+        "split_trigger_hours": getattr(cfg, "LONG_AUDIO_SPLIT_TRIGGER_HOURS", 11.5),
+        "part_target_hours": getattr(cfg, "LONG_AUDIO_PART_TARGET_HOURS", 11.0),
         "enable_deepfilter": getattr(cfg, "ENABLE_DEEPFILTER", True),
         "enable_bgm_mix": getattr(cfg, "ENABLE_BGM_MIX", True),
+        "bgm_ducking_mode": getattr(cfg, "BGM_DUCKING_MODE", "sidechain"),
+        "bgm_intro_outro_seconds": getattr(cfg, "BGM_INTRO_OUTRO_SECONDS", 5),
+        "bgm_padding_seconds_per_chapter": get_bgm_padding_seconds_per_chapter(),
+        "max_planned_duration_seconds": getattr(cfg, "YOUTUBE_MAX_PLANNED_DURATION_SECONDS", 42600),
         "enable_video_generation": getattr(cfg, "ENABLE_VIDEO_GENERATION", True),
         "enable_youtube_upload": getattr(cfg, "ENABLE_YOUTUBE_UPLOAD", True),
         "video_resolution": getattr(cfg, "VIDEO_RESOLUTION", "1080p"),

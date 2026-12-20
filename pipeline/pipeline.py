@@ -106,20 +106,37 @@ def _extract_chapters_from_book_data(book_data: dict) -> list[dict]:
                     item["mp3Url"] = str(ch[k])
                     break
 
-        # 标准化 duration_seconds（掌阅用毫秒）
-        if "duration_seconds" not in item:
+        # 标准化 duration_seconds（掌阅用毫秒；兼容时间字符串与小数）
+        existing_duration = item.get("duration_seconds")
+        has_valid_duration = (
+            isinstance(existing_duration, (int, float))
+            and not isinstance(existing_duration, bool)
+            and float(existing_duration) > 0
+        )
+        if not has_valid_duration:
             for k in _CHAPTER_DURATION_KEYS:
                 val = ch.get(k)
-                if val is not None:
-                    try:
-                        ms = float(val)
-                        # timeMillisecond 是毫秒，需转换为秒
-                        if "Millisecond" in k or ms > 100000:
-                            item["duration_seconds"] = int(ms / 1000)
-                        else:
-                            item["duration_seconds"] = int(ms)
-                    except (ValueError, TypeError):
-                        pass
+                if val is None:
+                    continue
+                key_lower = str(k).lower()
+                is_millisecond_key = "millisecond" in key_lower or key_lower.endswith("ms")
+                seconds = None
+                try:
+                    if isinstance(val, bool):
+                        raise ValueError("bool is not a duration")
+                    raw = float(str(val).strip())
+                    if raw <= 0:
+                        raise ValueError("non-positive duration")
+                    if is_millisecond_key or raw > 100000:
+                        seconds = int(round(raw / 1000.0))
+                    else:
+                        seconds = int(round(raw))
+                except (ValueError, TypeError):
+                    parsed = parse_duration_to_seconds(val)
+                    if parsed > 0:
+                        seconds = parsed
+                if seconds is not None and seconds > 0:
+                    item["duration_seconds"] = seconds
                     break
 
         normalized.append(item)
@@ -139,6 +156,7 @@ from .runtime import (
     write_json_file,
     read_json_file,
     format_seconds_hhmmss,
+    parse_duration_to_seconds,
 )
 from .db import (
     execute_postgres_fetchval,
@@ -156,7 +174,7 @@ from .audio import (
     download_audio_file,
     merge_audio_ffmpeg,
     probe_audio_duration_seconds,
-    estimate_chapter_duration_seconds,
+    estimate_effective_chapter_duration_seconds,
     get_explicit_chapter_duration_seconds,
     get_explicit_total_book_duration_seconds,
     generate_youtube_timestamps,
@@ -173,6 +191,7 @@ from .cover import (
 from .seo import auto_create_youtube_seo
 from .youtube import (
     generate_video,
+    get_youtube_video_max_duration_seconds,
     authenticate_youtube_from_supabase,
     MissingYouTubeCredentialsError,
     upload_to_youtube_detailed,
@@ -453,7 +472,9 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
 
     result.chapter_count = len(chapters_sorted)
     result.youtube_chapters = generate_youtube_timestamps(chapters_sorted)
-    result.estimated_total_duration_seconds = sum(estimate_chapter_duration_seconds(ch) for ch in chapters_sorted)
+    result.estimated_total_duration_seconds = sum(
+        estimate_effective_chapter_duration_seconds(ch) for ch in chapters_sorted
+    )
 
     if not reuse_existing_audio:
         chapter_items = [
@@ -528,6 +549,19 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
         result.audio_ready = True
     else:
         result.success_count = result.chapter_count
+
+    # 成品实测时长兜底：超过 YouTube 12 小时上限直接拒绝封装/上传，避免无效重试
+    if bool(getattr(cfg, "ENABLE_YOUTUBE_UPLOAD", True)) and result.merged_audio_path:
+        actual_duration_seconds = probe_audio_duration_seconds(result.merged_audio_path)
+        max_video_seconds = get_youtube_video_max_duration_seconds()
+        if actual_duration_seconds is not None and actual_duration_seconds > max_video_seconds:
+            result.error = (
+                f"成品音频实际时长 {format_seconds_hhmmss(actual_duration_seconds)} 超过 YouTube 上限 "
+                f"{format_seconds_hhmmss(max_video_seconds)}（12 小时），已拒绝生成视频/上传；"
+                "请调低 LONG_AUDIO_SPLIT_TRIGGER_HOURS / LONG_AUDIO_PART_TARGET_HOURS 后重跑"
+            )
+            log.error("[%s] %s", book_name, result.error)
+            return result
 
     enable_video = bool(getattr(cfg, "ENABLE_VIDEO_GENERATION", True))
     if enable_video:
@@ -924,6 +958,13 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
         )
         audio_path = audio_info["audio_path"]
         actual_duration_seconds = probe_audio_duration_seconds(audio_path) or part_plan.get("estimated_duration_seconds", 0)
+        max_video_seconds = get_youtube_video_max_duration_seconds()
+        if int(actual_duration_seconds or 0) > max_video_seconds:
+            raise RuntimeError(
+                f"分片实际时长 {format_seconds_hhmmss(actual_duration_seconds)} 超过 YouTube 上限 "
+                f"{format_seconds_hhmmss(max_video_seconds)}（12 小时），已拒绝生成视频/上传；"
+                "请调低 LONG_AUDIO_PART_TARGET_HOURS 后重跑"
+            )
 
         part_state["audio_path"] = audio_path
         part_state["youtube_chapters"] = youtube_chapters

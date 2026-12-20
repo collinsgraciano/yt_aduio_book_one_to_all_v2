@@ -219,17 +219,21 @@ def parse_duration_to_seconds(value):
         return 0
 
     try:
-        parts = [int(p) for p in text.split(":")]
+        parts = [float(p) for p in text.split(":")]
     except ValueError:
         return 0
 
     if len(parts) == 3:
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    if len(parts) == 2:
-        return parts[0] * 60 + parts[1]
-    if len(parts) == 1:
-        return parts[0]
-    return 0
+        total = parts[0] * 3600 + parts[1] * 60 + parts[2]
+    elif len(parts) == 2:
+        total = parts[0] * 60 + parts[1]
+    elif len(parts) == 1:
+        total = parts[0]
+    else:
+        return 0
+    if total <= 0:
+        return 0
+    return int(total + 0.5)
 
 
 def format_seconds_hhmmss(total_seconds):

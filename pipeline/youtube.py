@@ -1108,6 +1108,62 @@ def _parse_youtube_token_expiry_ts(value) -> float:
         return 0.0
 
 
+def get_youtube_video_max_duration_seconds():
+    try:
+        return max(1, int(getattr(cfg, "YOUTUBE_MAX_VIDEO_DURATION_SECONDS", 43200) or 43200))
+    except (TypeError, ValueError):
+        return 43200
+
+
+def probe_video_duration_seconds(video_path):
+    """用 ffprobe 探测视频/音频容器时长（秒）；失败返回 None。"""
+    if not video_path or not os.path.exists(video_path):
+        return None
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                video_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+        raw = (result.stdout or "").strip()
+        if not raw:
+            return None
+        return max(0, int(round(float(raw))))
+    except Exception as e:
+        log.warning("ffprobe 探测视频时长失败: %s (%s)", video_path, e)
+        return None
+
+
+def validate_video_duration_for_youtube(video_path, max_duration_seconds=None):
+    """上传前最终校验：视频实际时长超过 YouTube 12 小时上限时直接拒绝上传。"""
+    limit = int(max_duration_seconds or get_youtube_video_max_duration_seconds())
+    duration = probe_video_duration_seconds(video_path)
+    if duration is None:
+        log.warning("无法探测视频时长，跳过上传前时长校验: %s", video_path)
+        return None
+    if duration > limit:
+        hours = duration // 3600
+        minutes = (duration % 3600) // 60
+        seconds = duration % 60
+        limit_hours = limit // 3600
+        raise RuntimeError(
+            f"YouTube 上传失败: 视频实际时长 {duration}s（{hours:02d}:{minutes:02d}:{seconds:02d}）"
+            f"超过 YouTube 上限 {limit}s（{limit_hours} 小时），已拒绝上传"
+        )
+    return duration
+
+
 def _upload_to_youtube_with_client(
     youtube,
     video_path,
@@ -1408,6 +1464,9 @@ def upload_to_youtube_detailed(
 ):
     if not channel_name:
         raise RuntimeError("YouTube 上传失败: 未指定频道名称")
+
+    # 上传前最终防线：超过 12 小时直接拒绝，避免无意义的整文件上传与重试
+    validate_video_duration_for_youtube(video_path)
 
     # ── 中继模式：HF Worker 不持有 YouTube OAuth 凭证，经 VPS 中继上传 ──
     oauth_base = str(getattr(cfg, "YOUTUBE_OAUTH_BASE", "") or "").strip()

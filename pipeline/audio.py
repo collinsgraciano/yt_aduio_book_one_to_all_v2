@@ -293,41 +293,91 @@ def probe_audio_duration_seconds(audio_path):
 
 
 def estimate_chapter_duration_seconds(chapter):
-    if not isinstance(chapter, dict):
-        return 1
+    explicit_seconds = get_explicit_chapter_duration_seconds(chapter)
+    if explicit_seconds is not None and explicit_seconds > 0:
+        return explicit_seconds
+    fallback = int(getattr(cfg, "UNKNOWN_CHAPTER_DURATION_FALLBACK_SECONDS", 1800) or 1800)
+    return max(1, fallback)
 
-    direct_value = chapter.get("duration_seconds")
-    if isinstance(direct_value, (int, float)) and direct_value > 0:
-        return max(1, int(round(float(direct_value))))
 
-    for key in ("long", "duration", "audioDuration", "audio_duration"):
-        value = chapter.get(key)
-        if isinstance(value, (int, float)) and value > 0:
-            return max(1, int(round(float(value))))
-        seconds = parse_duration_to_seconds(value)
-        if seconds > 0:
-            return seconds
+def _coerce_chapter_duration_seconds(key, value):
+    """把单个时长字段值转换为秒；无法解析返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    key_text = str(key or "")
+    key_lower = key_text.lower()
+    is_millisecond_key = "millisecond" in key_lower or key_lower.endswith("ms")
 
-    return 1
+    if isinstance(value, (int, float)):
+        raw = float(value)
+        if raw <= 0:
+            return None
+        if is_millisecond_key:
+            return max(1, int(round(raw / 1000.0)))
+        # 兼容未标准化、但数值明显是毫秒的旧数据
+        if raw > 100000:
+            return max(1, int(round(raw / 1000.0)))
+        return max(1, int(round(raw)))
+
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        raw = float(text)
+    except ValueError:
+        seconds = parse_duration_to_seconds(text)
+        return seconds if seconds > 0 else None
+    if raw <= 0:
+        return None
+    if is_millisecond_key:
+        return max(1, int(round(raw / 1000.0)))
+    if raw > 100000:
+        return max(1, int(round(raw / 1000.0)))
+    return max(1, int(round(raw)))
 
 
 def get_explicit_chapter_duration_seconds(chapter):
     if not isinstance(chapter, dict):
         return None
 
-    direct_value = chapter.get("duration_seconds")
-    if isinstance(direct_value, (int, float)) and direct_value > 0:
-        return max(1, int(round(float(direct_value))))
-
-    for key in ("long", "duration", "audioDuration", "audio_duration"):
-        value = chapter.get(key)
-        if isinstance(value, (int, float)) and value > 0:
-            return max(1, int(round(float(value))))
-        seconds = parse_duration_to_seconds(value)
-        if seconds > 0:
+    for key in (
+        "duration_seconds",
+        "long",
+        "duration",
+        "durationSeconds",
+        "timeMillisecond",
+        "audioDuration",
+        "audio_duration",
+    ):
+        seconds = _coerce_chapter_duration_seconds(key, chapter.get(key))
+        if seconds is not None and seconds > 0:
             return seconds
-
     return None
+
+
+def get_bgm_padding_seconds_per_chapter():
+    """计算 BGM 侧链混音给每一章额外增加的首尾静音总秒数。"""
+    if not bool(getattr(cfg, "ENABLE_BGM_MIX", True)):
+        return 0
+    music_dir = str(getattr(cfg, "MUSIC_DIR", "") or "").strip()
+    if not music_dir or not os.path.exists(music_dir):
+        return 0
+    mode = str(getattr(cfg, "BGM_DUCKING_MODE", "sidechain") or "sidechain").strip().lower()
+    if mode not in ("sidechain", "sidechain_adaptive"):
+        return 0
+    try:
+        intro_outro_seconds = int(getattr(cfg, "BGM_INTRO_OUTRO_SECONDS", 5) or 0)
+    except (TypeError, ValueError):
+        intro_outro_seconds = 0
+    return max(0, intro_outro_seconds) * 2
+
+
+def estimate_effective_chapter_duration_seconds(chapter):
+    """估算章节在成品中的实际时长（元数据时长 + BGM 首尾静音）。"""
+    base_seconds = estimate_chapter_duration_seconds(chapter)
+    if base_seconds <= 0:
+        return 0
+    return base_seconds + get_bgm_padding_seconds_per_chapter()
 
 
 def get_explicit_total_book_duration_seconds(chapters_sorted):

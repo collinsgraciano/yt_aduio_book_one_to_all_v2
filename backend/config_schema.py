@@ -242,11 +242,11 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "LONG_AUDIO_SPLIT_TRIGGER_HOURS": {
         "type": "float", "category": "🔊 音频处理", "label": "分片触发阈值(小时)",
-        "default": 12.0, "min": 1, "max": 48,
+        "default": 11.5, "min": 1, "max": 48,
     },
     "LONG_AUDIO_PART_TARGET_HOURS": {
         "type": "float", "category": "🔊 音频处理", "label": "每片目标时长(小时)",
-        "default": 11.8, "min": 0.5, "max": 48,
+        "default": 11.0, "min": 0.5, "max": 48,
     },
 
     # ═══ 🎨 AI 生成 ═══
