@@ -28,7 +28,7 @@ services:
       - WEB_PASSWORD=${RELAY_WEB_PASSWORD:-}
       # ── 调度参数 ──
       - CHECK_INTERVAL=15
-      - STUCK_TIMEOUT_M=1440
+      - STUCK_TIMEOUT_M=15
       - CLEANUP_INTERVAL=600
       - AUTO_START_SCHEDULER=1
       # ── 配置文件持久化路径 ──

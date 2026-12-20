@@ -1,7 +1,7 @@
 """定时任务调度服务 — 定时触发 HF 外包任务。
 
 在后台线程中定期扫描 scheduled_tasks 表，
-到期的任务自动执行 HF 外包投递（seed_jobs_direct 逻辑）。
+到期的任务自动调用 VPS 中继 /api/seed-jobs 投递 HF 外包任务。
 """
 
 from __future__ import annotations
@@ -805,9 +805,10 @@ def run_scheduled_task_now(schedule_id: int) -> dict:
 # ═══════════════════════════════════════════════════════════
 
 def _execute_scheduled_task(task: dict, manual: bool = False) -> dict:
-    """执行单个定时任务 — 调用 HF 外包投递。
+    """执行单个定时任务 — 调用 VPS 中继 /api/seed-jobs 投递 HF 外包任务。
 
-    优先使用 VPS 中继（seed），失败时回退到直写数据库（seed-direct）。
+    筛选/入队 SQL 仅在中继保留一份实现（不再做「直写数据库」伪降级）；
+    中继不可用时明确记录失败原因，待下次调度重试。
     manual=True 表示手动触发：只更新最近一次执行结果，不改写 next_run_at / last_run_at，
     避免手动执行提前/跳过正式调度。
     """
@@ -842,7 +843,9 @@ def _execute_scheduled_task(task: dict, manual: bool = False) -> dict:
         relay_url = get_vps_relay_url()
         result = None
 
-        if relay_url:
+        if not relay_url:
+            result = {"ok": False, "error": "未配置 VPS_RELAY_URL，无法投递 HF 外包任务"}
+        else:
             try:
                 seed_payload = {"channel_name": channel_name, "category": category}
                 if config_overrides:
@@ -855,17 +858,9 @@ def _execute_scheduled_task(task: dict, manual: bool = False) -> dict:
                     headers=relay_auth_headers(),
                 )
                 result = resp.json()
-                if not result.get("ok", False):
-                    logger.warning("[定时任务 %s] VPS 中继返回失败: %s，回退到直写", schedule_id, result.get("error"))
-                    result = None
             except Exception as e:
-                logger.warning("[定时任务 %s] VPS 中继请求失败: %s，回退到直写", schedule_id, e)
-                result = None
-
-        # 回退：直写数据库
-        if result is None:
-            from ..api.tasks_hf import seed_jobs_direct, SeedJobsRequest
-            result = seed_jobs_direct(SeedJobsRequest(channel_name=channel_name, category=category, config_overrides=config_overrides))
+                logger.warning("[定时任务 %s] VPS 中继请求失败: %s", schedule_id, e)
+                result = {"ok": False, "error": f"VPS 中继投递失败: {type(e).__name__}: {e}"}
 
         # 记录执行结果
         status = "success" if result.get("ok", result.get("inserted", 0) >= 0) else "failed"

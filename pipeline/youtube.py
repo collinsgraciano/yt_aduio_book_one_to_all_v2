@@ -40,6 +40,7 @@ import httplib2
 from psycopg import sql
 
 from . import config as cfg
+from . import youtube_schedule as _yt_schedule
 from .runtime import log, write_json_file, read_json_file, extract_youtube_video_id as _extract_youtube_video_id
 from .db import get_public_table_identifier, execute_postgres_fetchone, execute_postgres, execute_postgres_fetchall
 
@@ -774,114 +775,32 @@ def _get_youtube_daily_publish_limit():
 
 
 def _build_youtube_daily_publish_slots(target_date, base_publish_at_local, daily_limit):
-    base_time = base_publish_at_local.timetz().replace(microsecond=0)
-    day_start = dt_datetime.combine(target_date, base_time, tzinfo=YOUTUBE_SCHEDULE_LOCAL_TIMEZONE).replace(microsecond=0)
-    day_end = day_start.replace(hour=23, minute=55, second=0, microsecond=0)
-    if day_end <= day_start:
-        day_end = day_start + dt_timedelta(minutes=10 * max(0, daily_limit - 1))
-
-    if daily_limit <= 1:
-        return [day_start]
-
-    interval_seconds = max(600, int((day_end - day_start).total_seconds() // max(1, daily_limit - 1)))
-    slots = []
-    for slot_index in range(daily_limit):
-        candidate = day_start + dt_timedelta(seconds=interval_seconds * slot_index)
-        if candidate > day_end:
-            candidate = day_end
-        candidate = candidate.replace(microsecond=0)
-        if slots and candidate <= slots[-1]:
-            candidate = (slots[-1] + dt_timedelta(minutes=10)).replace(microsecond=0)
-        slots.append(candidate)
-    return slots
+    """构建某天的发布槽位列表（共享算法见 pipeline/youtube_schedule.py）。"""
+    return _yt_schedule.build_daily_publish_slots(
+        target_date, base_publish_at_local, daily_limit, tz=YOUTUBE_SCHEDULE_LOCAL_TIMEZONE,
+    )
 
 
 def resolve_youtube_publish_schedule_with_client(youtube, privacy_status="unlisted", schedule_after_hours=0):
+    """排期决策：收集频道事实后交由共享算法计算（与 VPS 中继同一份实现）。"""
     normalized_privacy = str(privacy_status or "unlisted").strip().lower()
     if normalized_privacy != "schedule":
-        return {
-            "publish_at": "",
-            "schedule_reason": "",
-            "local_publish_at": "",
-            "base_publish_at": "",
-            "latest_future_publish_at": "",
-        }
+        return _yt_schedule.resolve_publish_schedule(
+            {}, privacy_status=normalized_privacy, schedule_after_hours=schedule_after_hours,
+        )
 
     hours = max(1, int(schedule_after_hours or 0))
     now_utc = dt_datetime.now(dt_timezone.utc)
-    base_publish_at_utc = (now_utc + dt_timedelta(hours=hours)).replace(microsecond=0)
-    base_publish_at_local = base_publish_at_utc.astimezone(YOUTUBE_SCHEDULE_LOCAL_TIMEZONE).replace(microsecond=0)
-
     facts = _collect_channel_publish_schedule_facts_with_client(youtube, now_utc)
-    latest_future_publish_at = facts.get("latest_future_publish_at")
-    published_count_by_local_date = facts.get("published_count_by_local_date", {})
-    future_count_by_local_date = facts.get("future_count_by_local_date", {})
-    future_publish_times_by_local_date = facts.get("future_publish_times_by_local_date", {})
-    daily_limit = _get_youtube_daily_publish_limit()
-
-    schedule_reason = "base_schedule"
-    final_publish_at_local = base_publish_at_local
-    final_publish_at_utc = base_publish_at_utc
-
-    candidate_day = base_publish_at_local.date()
-    base_day = candidate_day
-    found_slot = False
-    for day_offset in range(370):
-        current_day = candidate_day + dt_timedelta(days=day_offset)
-        local_day_key = current_day.isoformat()
-        reserved_count = int(published_count_by_local_date.get(local_day_key, 0) or 0) + int(
-            future_count_by_local_date.get(local_day_key, 0) or 0
-        )
-        if reserved_count >= daily_limit:
-            continue
-
-        occupied_times = list(future_publish_times_by_local_date.get(local_day_key, []) or [])
-        slots = _build_youtube_daily_publish_slots(current_day, base_publish_at_local, daily_limit)
-        earliest_allowed = base_publish_at_local if current_day == base_day else slots[0]
-        for slot in slots:
-            if slot < earliest_allowed:
-                continue
-            if any(abs((slot - occupied).total_seconds()) < 60 for occupied in occupied_times):
-                continue
-            final_publish_at_local = slot
-            final_publish_at_utc = slot.astimezone(dt_timezone.utc).replace(microsecond=0)
-            schedule_reason = f"daily_slot_{reserved_count + 1}_of_{daily_limit}"
-            found_slot = True
-            break
-
-        if not found_slot and reserved_count < daily_limit:
-            fallback_anchor = max([earliest_allowed] + occupied_times) if occupied_times else earliest_allowed
-            fallback_slot = (fallback_anchor + dt_timedelta(minutes=10)).replace(microsecond=0)
-            if fallback_slot.date() == current_day:
-                final_publish_at_local = fallback_slot
-                final_publish_at_utc = fallback_slot.astimezone(dt_timezone.utc).replace(microsecond=0)
-                schedule_reason = f"daily_fallback_{reserved_count + 1}_of_{daily_limit}"
-                found_slot = True
-
-        if found_slot:
-            break
-
-    publish_at = _format_youtube_datetime_z(final_publish_at_utc)
-    base_publish_at = _format_youtube_datetime_z(base_publish_at_utc)
-    latest_future_text = _format_youtube_datetime_z(latest_future_publish_at) if latest_future_publish_at else ""
-
-    log.info(
-        "📅 YouTube 排期决策：reason=%s | 本地发布时间=%s | UTC发布时间=%s | 基础UTC=%s | 最晚未来定时=%s | 已扫描视频=%d",
-        schedule_reason,
-        final_publish_at_local.isoformat(),
-        publish_at,
-        base_publish_at,
-        latest_future_text or "无",
-        int(facts.get("video_count", 0) or 0),
+    return _yt_schedule.resolve_publish_schedule(
+        facts,
+        privacy_status=normalized_privacy,
+        schedule_after_hours=hours,
+        daily_limit=_get_youtube_daily_publish_limit(),
+        tz=YOUTUBE_SCHEDULE_LOCAL_TIMEZONE,
+        now_utc=now_utc,
+        logger=log,
     )
-
-    return {
-        "publish_at": publish_at,
-        "schedule_reason": schedule_reason,
-        "local_publish_at": final_publish_at_local.isoformat(),
-        "base_publish_at": base_publish_at,
-        "latest_future_publish_at": latest_future_text,
-    }
 
 
 # ============================================================================
@@ -1157,6 +1076,38 @@ def _build_video_upload_request_body(title, description, tags, privacy_status="u
     }
 
 
+def _format_youtube_http_error_detail(error):
+    """提取 HttpError 的 HTTP 状态码与响应体，生成可读的具体失败原因。"""
+    status_code = getattr(getattr(error, "resp", None), "status", None)
+    content = getattr(error, "content", b"")
+    if isinstance(content, bytes):
+        body = content.decode("utf-8", errors="ignore")
+    else:
+        body = str(content or "")
+    body = " ".join(body.split())
+    if len(body) > 600:
+        body = body[:600] + "..."
+    if status_code:
+        return f"HTTP {status_code}: {body or str(error)}"
+    return str(error)
+
+
+def _parse_youtube_token_expiry_ts(value) -> float:
+    """把 token_expiry（ISO8601，可带或缺少时区）解析为 Unix 时间戳秒。"""
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        if text.endswith("Z") or text.endswith("z"):
+            text = text[:-1] + "+00:00"
+        parsed = dt_datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt_timezone.utc)
+        return parsed.timestamp()
+    except Exception:
+        return 0.0
+
+
 def _upload_to_youtube_with_client(
     youtube,
     video_path,
@@ -1169,6 +1120,8 @@ def _upload_to_youtube_with_client(
     schedule_after_hours=0,
     publish_at="",
     schedule_reason="",
+    token_refresher=None,
+    token_state=None,
 ):
     body = _build_video_upload_request_body(
         title=title,
@@ -1181,28 +1134,85 @@ def _upload_to_youtube_with_client(
     )
 
     log.info("🚀 开启跨国深空打孔传送视频大本尊: %s", os.path.basename(video_path))
+    if not video_path or not os.path.exists(video_path):
+        raise RuntimeError(f"YouTube 上传失败: 待上传视频文件不存在: {video_path}")
     media = MediaFileUpload(video_path, chunksize=1024 * 1024 * 20, resumable=True)
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
     response = None
     retry_count = 0
     max_retries = 5
+    token_refresh_retries = 0
+    max_token_refresh_retries = 4
+    network_retry_count = 0
+    max_network_retries = 5
+    proactive_refresh_margin_seconds = 300
     while response is None:
+        # 上传前检查 token 剩余寿命，临期提前向中继换新 token，避免大文件中途 401
+        if callable(token_refresher) and isinstance(token_state, dict):
+            expiry_ts = float(token_state.get("expiry_ts") or 0)
+            if expiry_ts and time.time() >= expiry_ts - proactive_refresh_margin_seconds:
+                log.warning(
+                    "⚠️ 上传过程中 access_token 即将过期（剩余约 %ds），提前刷新 token 后续传...",
+                    max(0, int(expiry_ts - time.time())),
+                )
+                try:
+                    token_refresher(True)
+                    token_refresh_retries = 0
+                except Exception as refresh_error:
+                    log.warning("⚠️ 提前刷新 token 失败（将在 401 时再重试）: %s", refresh_error)
         try:
             status, response = request.next_chunk()
             if status:
                 log.info("   ⏳ [发送塔台播报进度]：%d%%", int(status.progress() * 100))
         except HttpError as e:
             status_code = getattr(getattr(e, "resp", None), "status", None)
+            if status_code == 401:
+                if callable(token_refresher) and token_refresh_retries < max_token_refresh_retries:
+                    token_refresh_retries += 1
+                    log.warning(
+                        "⚠️ 上传途中 access_token 失效 (HTTP 401)，刷新 token 后继续续传（第 %d/%d 次）...",
+                        token_refresh_retries,
+                        max_token_refresh_retries,
+                    )
+                    try:
+                        token_refresher(True)
+                    except Exception as refresh_error:
+                        raise RuntimeError(
+                            f"YouTube 上传失败: 上传途中 HTTP 401，刷新 token 失败: {refresh_error}"
+                        ) from e
+                    time.sleep(min(2 * token_refresh_retries, 10))
+                    continue
+                raise RuntimeError(
+                    f"YouTube 上传失败: 上传途中 access_token 失效且刷新重试耗尽: {_format_youtube_http_error_detail(e)}"
+                ) from e
             if status_code in {500, 502, 503, 504} and retry_count < max_retries:
                 retry_count += 1
-                wait = 2 ** retry_count
+                wait = min(2 ** retry_count, 30)
                 log.warning("⚠️ 上传分片遭遇 HTTP %s，准备第 %d 次重试，等待 %d 秒...", status_code, retry_count, wait)
                 time.sleep(wait)
                 continue
-            raise
+            raise RuntimeError(
+                f"YouTube 上传失败（视频上传阶段）: {_format_youtube_http_error_detail(e)}"
+            ) from e
+        except (httplib2.HttpLib2Error, OSError, TimeoutError, ConnectionError) as e:
+            if network_retry_count < max_network_retries:
+                network_retry_count += 1
+                wait = min(2 ** network_retry_count, 30)
+                log.warning(
+                    "⚠️ 上传网络异常，%d 秒后重试第 %d/%d 次: %s",
+                    wait,
+                    network_retry_count,
+                    max_network_retries,
+                    e,
+                )
+                time.sleep(wait)
+                continue
+            raise RuntimeError(f"YouTube 上传失败（网络异常）: {e}") from e
 
-    video_id = response["id"]
+    video_id = str((response or {}).get("id") or "").strip()
+    if not video_id:
+        raise RuntimeError(f"YouTube 上传失败: YouTube 返回结果缺少 video id: {str(response)[:500]}")
     uploaded_at = dt_datetime.now(dt_timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     youtube_url = f"https://youtu.be/{video_id}"
     log.info("🎉 本身巨盒已被 Youtube 安全收纳进柜里！影视 ID 为: %s", video_id)
@@ -1220,20 +1230,24 @@ def _upload_to_youtube_with_client(
                 thumb_req.execute()
                 log.info("🎉 Youtube 收下了我们的大画幅爆款神眼罩！前置门面搭建收工完毕！")
                 break
-            except HttpError as e:
+            except Exception as e:
                 if attempt < max_thumb_retries:
-                    log.warning("⚠️ 海报被 YouTube 大气网拦下(第 %d 遭打)，下落 5 秒冷凝...", attempt)
+                    log.warning("⚠️ 海报被 YouTube 大气网拦下(第 %d 遭打)，下落 5 秒冷凝: %s", attempt, e)
                     time.sleep(5)
                 else:
                     log.error("❌ 尽管做尽处理，但这块门面历经 %d 轮抛投后依然被封杀: %s", max_thumb_retries, e)
 
-    localization_sync = _sync_video_localizations_with_client(
-        youtube,
-        video_id,
-        title=title,
-        description=description,
-        force_overwrite=False,
-    )
+    try:
+        localization_sync = _sync_video_localizations_with_client(
+            youtube,
+            video_id,
+            title=title,
+            description=description,
+            force_overwrite=False,
+        )
+    except Exception as e:
+        log.warning("Video localization sync failed after upload success for %s (ignored): %s", video_id, e)
+        localization_sync = {"applied_locales": [], "skipped_locales": [], "failed_locales": {"_error": str(e)}}
     if localization_sync.get("applied_locales"):
         log.info(
             "Video localizations applied for %s: %s",
@@ -1276,47 +1290,63 @@ def _upload_via_youtube_relay(
     排期决策，然后直接向 YouTube 上传大文件（不经 VPS 中转）。
 
     流程：
-    1. GET VPS /yt-api/<channel>/token → access_token + publish_at + schedule_reason
+    1. GET VPS /yt-api/<channel>/token → access_token + token_expiry + publish_at + schedule_reason
     2. 用 access_token 构建 YouTube 客户端
-    3. 直连 YouTube Data API 上传视频 + 封面 + 本地化
-    4. 返回与 _upload_to_youtube_with_client 相同格式的 dict，或 False
+    3. 直连 YouTube Data API 上传视频 + 封面 + 本地化；上传期间 token 临期/401 自动
+       通过中继强制刷新（force_refresh=1）并在同一个 resumable upload 会话中续传
+    4. 返回与 _upload_to_youtube_with_client 相同格式的 dict；失败抛出含具体原因的 RuntimeError
     """
     from google.oauth2.credentials import Credentials
-    from googleapiclient.discovery import build
 
     oauth_base = str(getattr(cfg, "YOUTUBE_OAUTH_BASE", "") or "").strip().rstrip("/")
     if not oauth_base:
-        log.error("❌ YOUTUBE_OAUTH_BASE 未配置，无法使用中继上传。")
-        return False
+        raise RuntimeError("YouTube 上传失败: YOUTUBE_OAUTH_BASE 未配置，无法使用中继上传")
+
+    token_url = f"{oauth_base}/{channel_name}/token"
+
+    def _fetch_token(force_refresh=False):
+        params = {
+            "privacy_status": str(privacy_status or "unlisted"),
+            "schedule_after_hours": str(int(schedule_after_hours or 0)),
+            # 每日发布上限由 Worker 按当前频道配置传入，避免中继侧再维护一份
+            "daily_publish_limit": str(_get_youtube_daily_publish_limit()),
+        }
+        if force_refresh:
+            params["force_refresh"] = "1"
+            params["schedule"] = "0"
+        try:
+            resp = requests.get(token_url, params=params, timeout=60, headers=cfg.relay_headers())
+        except Exception as e:
+            raise RuntimeError(f"YouTube 上传失败: 请求 token 中继异常: {e}") from e
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"YouTube 上传失败: token 中继返回 HTTP {resp.status_code}: {resp.text[:400]}"
+            )
+        try:
+            data = resp.json()
+        except Exception as e:
+            raise RuntimeError(f"YouTube 上传失败: token 中继响应不是合法 JSON: {resp.text[:300]}") from e
+        if not data.get("success"):
+            raise RuntimeError(
+                f"YouTube 上传失败: token 中继返回失败: {data.get('error') or str(data)[:300]}"
+            )
+        access_token = str(data.get("access_token") or "").strip()
+        if not access_token:
+            raise RuntimeError("YouTube 上传失败: token 中继未返回 access_token")
+        return data
 
     # ── 1. 向 VPS 请求 access_token + 排期决策 ──
-    token_url = f"{oauth_base}/{channel_name}/token"
-    params = {
-        "privacy_status": str(privacy_status or "unlisted"),
-        "schedule_after_hours": str(int(schedule_after_hours or 0)),
-    }
     log.info("🛰️ [token中继] 向 VPS 请求 access_token: %s", token_url)
-
-    try:
-        resp = requests.get(token_url, params=params, timeout=300, headers=cfg.relay_headers())
-        if resp.status_code != 200:
-            log.error("❌ [token中继] HTTP %d: %s", resp.status_code, resp.text[:500])
-            return False
-        token_data = resp.json()
-        if not token_data.get("success"):
-            log.error("❌ [token中继] VPS 返回失败: %s", token_data.get("error", "未知错误"))
-            return False
-    except Exception as e:
-        log.error("❌ [token中继] 请求 VPS 失败: %s", e)
-        return False
-
-    access_token = token_data.get("access_token", "")
+    token_data = _fetch_token(False)
+    access_token = str(token_data.get("access_token") or "").strip()
     publish_at = token_data.get("publish_at", "")
     schedule_reason = token_data.get("schedule_reason", "")
-    if not access_token:
-        log.error("❌ [token中继] VPS 未返回 access_token")
-        return False
-    log.info("✅ [token中继] access_token 获取成功，排期: %s", publish_at or "无")
+    token_state = {"expiry_ts": _parse_youtube_token_expiry_ts(token_data.get("token_expiry"))}
+    log.info(
+        "✅ [token中继] access_token 获取成功，过期时间: %s，排期: %s",
+        token_data.get("token_expiry") or "unknown",
+        publish_at or "无",
+    )
 
     # ── 2. 用 access_token 构建 YouTube 客户端 ──
     try:
@@ -1326,10 +1356,21 @@ def _upload_via_youtube_relay(
         )
         youtube = _build_youtube_with_proxy(credentials, channel_name)
     except Exception as e:
-        log.error("❌ [token中继] 构建 YouTube 客户端失败: %s", e)
-        return False
+        raise RuntimeError(f"YouTube 上传失败: 构建 YouTube 客户端失败: {e}") from e
 
-    # ── 3. 直连 YouTube 上传（复用已有逻辑）──
+    def _refresh_access_token(force=False):
+        data = _fetch_token(bool(force))
+        new_token = str(data.get("access_token") or "").strip()
+        if not new_token:
+            raise RuntimeError("token 中继未返回新的 access_token")
+        credentials.token = new_token
+        token_state["expiry_ts"] = _parse_youtube_token_expiry_ts(data.get("token_expiry"))
+        log.info(
+            "🔄 [token中继] access_token 刷新成功，新过期时间: %s",
+            data.get("token_expiry") or "unknown",
+        )
+
+    # ── 3. 直连 YouTube 上传（支持上传中刷新 token 续传）──
     try:
         upload_result = _upload_to_youtube_with_client(
             youtube=youtube,
@@ -1343,13 +1384,15 @@ def _upload_via_youtube_relay(
             schedule_after_hours=schedule_after_hours,
             publish_at=publish_at,
             schedule_reason=schedule_reason,
+            token_refresher=_refresh_access_token,
+            token_state=token_state,
         )
         if upload_result:
             log.info("🎉 [token中继] 直连上传成功! video_id=%s", upload_result.get("video_id", ""))
         return upload_result
     except Exception as e:
         log.error("❌ [token中继] 直连上传失败: %s", e)
-        return False
+        raise
 
 
 def upload_to_youtube_detailed(
@@ -1364,8 +1407,7 @@ def upload_to_youtube_detailed(
     schedule_after_hours=0,
 ):
     if not channel_name:
-        log.error("未指定信标频道代码，自动丢弃发行工作。")
-        return False
+        raise RuntimeError("YouTube 上传失败: 未指定频道名称")
 
     # ── 中继模式：HF Worker 不持有 YouTube OAuth 凭证，经 VPS 中继上传 ──
     oauth_base = str(getattr(cfg, "YOUTUBE_OAUTH_BASE", "") or "").strip()
@@ -1382,14 +1424,17 @@ def upload_to_youtube_detailed(
             category_id=category_id,
             schedule_after_hours=schedule_after_hours,
         )
-        if relay_result:
-            remember_existing_channel_video_title_match(channel_name, title, relay_result)
+        if not relay_result:
+            raise RuntimeError(f"YouTube 上传失败: 中继上传未返回结果（channel={channel_name}）")
+        remember_existing_channel_video_title_match(channel_name, title, relay_result)
         return relay_result
 
     # ── 直连模式：本机自跑，持本地凭证直接调用 YouTube API ──
     youtube = authenticate_youtube_from_supabase(channel_name)
     if not youtube:
-        return False
+        raise RuntimeError(
+            f"YouTube 上传失败: 无法初始化频道 {channel_name} 的 YouTube 凭证（请检查 youtube_credentials 或代理配置）"
+        )
 
     try:
         existing_match = find_existing_channel_video_by_exact_title(channel_name, title)
@@ -1416,12 +1461,15 @@ def upload_to_youtube_detailed(
             publish_at=resolved_schedule.get("publish_at", ""),
             schedule_reason=resolved_schedule.get("schedule_reason", ""),
         )
-        if upload_result:
-            remember_existing_channel_video_title_match(channel_name, title, upload_result)
+        if not upload_result:
+            raise RuntimeError(f"YouTube 上传失败: 直连上传未返回结果（channel={channel_name}）")
+        remember_existing_channel_video_title_match(channel_name, title, upload_result)
         return upload_result
     except Exception as e:
         log.error("❌ 主力信封管线在传输时遭受强击崩溃: %s", e)
-        return False
+        if isinstance(e, RuntimeError) and str(e).startswith("YouTube 上传失败"):
+            raise
+        raise RuntimeError(f"YouTube 上传失败（直连模式）: {e}") from e
 
 
 def upload_to_youtube(
@@ -1435,17 +1483,21 @@ def upload_to_youtube(
     category_id="",
     schedule_after_hours=0,
 ):
-    result = upload_to_youtube_detailed(
-        video_path=video_path,
-        title=title,
-        description=description,
-        tags=tags,
-        cover_path=cover_path,
-        channel_name=channel_name,
-        privacy_status=privacy_status,
-        category_id=category_id,
-        schedule_after_hours=schedule_after_hours,
-    )
+    try:
+        result = upload_to_youtube_detailed(
+            video_path=video_path,
+            title=title,
+            description=description,
+            tags=tags,
+            cover_path=cover_path,
+            channel_name=channel_name,
+            privacy_status=privacy_status,
+            category_id=category_id,
+            schedule_after_hours=schedule_after_hours,
+        )
+    except Exception as e:
+        log.error("YouTube upload failed: %s", e)
+        return False
     return result.get("youtube_url") if isinstance(result, dict) else False
 
 

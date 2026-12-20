@@ -98,7 +98,7 @@ services:
       - RELAY_API_KEY=${RELAY_API_KEY:-}
       - WEB_PORT=38080
       - CHECK_INTERVAL=15
-      - STUCK_TIMEOUT_M=1440
+      - STUCK_TIMEOUT_M=15
       - CLEANUP_INTERVAL=600
       - AUTO_START_SCHEDULER=1
       - RELAY_CONFIG_FILE=/data/relay_config.json

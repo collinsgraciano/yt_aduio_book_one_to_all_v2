@@ -194,9 +194,8 @@ WORKER_URLS=https://你的用户名-audiobook-worker-1.hf.space
 | 配置项 | 说明 | 示例值 |
 |--------|------|--------|
 | `VPS_RELAY_URL` | VPS 中继调度器地址 | `http://VPS_IP:38080` |
-| `HF_TEST_WORKER_URLS` | HF 测试 Worker 地址（逗号分隔，与统一 Worker 相同） | `https://你的用户名-audiobook-worker-1.hf.space` |
 
-> **注意**：`HF_TEST_WORKER_URLS` 与 VPS 中继的 `WORKER_URLS` 指向同一个 HF Space，只是后端转发层和 VPS 中继各自独立读取配置。
+> **注意**：Worker 地址唯一数据源为 VPS 中继面板配置的 `worker_urls`；后端转发层通过 `GET /api/worker-urls` 读取，不再单独维护 `HF_TEST_WORKER_URLS`。
 
 保存后即可在前端使用 HF 外包功能。
 
@@ -212,7 +211,7 @@ WORKER_URLS=https://你的用户名-audiobook-worker-1.hf.space
 
 2. **自动调度**：VPS 中继调度器后台运行，自动将 `pending` 任务派发给空闲 HF Worker
    - 调度间隔默认 15 秒
-   - Worker 超时默认 1440 分钟（24 小时）
+   - Worker 心跳超时默认 15 分钟（可由面板调整）
 
 3. **查看进度**：点击侧栏「HF外包任务」查看任务队列
    - 统计卡片：待处理 / 处理中 / 已完成 / 失败
@@ -296,12 +295,12 @@ HF Worker → GET VPS:38080/yt-api/<channel>/token
 | `WEB_PORT` | - | 38080 | 管理面板端口 |
 | `WEB_PASSWORD` | - | - | 管理面板密码（空=无密码，可在面板修改） |
 | `CHECK_INTERVAL` | - | 15 | 调度器检查间隔（秒，可在面板修改） |
-| `STUCK_TIMEOUT_M` | - | 1440 | Worker 超时阈值（分钟，可在面板修改） |
+| `STUCK_TIMEOUT_M` | - | 15 | Worker 心跳超时阈值（分钟，可在面板修改） |
 | `CLEANUP_INTERVAL` | - | 600 | 清理间隔（秒，可在面板修改） |
 | `AUTO_START_SCHEDULER` | - | 1 | 启动时自动开启调度器 |
 | `RELAY_CONFIG_FILE` | - | /data/relay_config.json | 面板配置持久化路径 |
 
-> **提示**：除 `POSTGRES_DSN`、`WEB_PORT`、`AUTO_START_SCHEDULER` 外，其余配置均可在 Web 面板「⚙️ 配置管理」中实时修改并持久化保存，无需重启容器。面板还支持流水线参数覆盖（DeepFilter、TG 下载、YouTube 排期等），修改后分发给 HF Worker 生效。
+> **提示**：除 `POSTGRES_DSN`、`WEB_PORT`、`AUTO_START_SCHEDULER` 外，其余配置均可在 Web 面板「⚙️ 配置管理」中实时修改并持久化保存，无需重启容器。流水线参数（DeepFilter、TG 下载、YouTube 排期等）统一在网页管理端「全局设置 / 频道配置」维护，中继面板不再保存副本。
 
 ### HF 统一 Worker
 
@@ -325,7 +324,7 @@ HF Worker → GET VPS:38080/yt-api/<channel>/token
 | 端点 | 方法 | 说明 |
 |------|------|------|
 | `/api/tasks-hf/seed` | POST | 投递 TG 缓存完整书到 HF 队列 |
-| `/api/tasks-hf/seed-direct` | POST | 直接写入 hf_jobs（不经 VPS 中继） |
+| `/api/tasks-hf/seed-direct` | POST | 兼容旧端点的别名，行为同 `/seed`（统一转发中继） |
 | `/api/tasks-hf/status` | GET | 查询 HF 任务全局状态 |
 | `/api/tasks-hf/jobs` | GET | 分页查询 HF 任务列表 |
 | `/api/tasks-hf/jobs/{id}` | GET | 查询单个 HF 任务详情 |

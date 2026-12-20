@@ -25,6 +25,7 @@ import logging
 import threading
 import traceback
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -69,6 +70,32 @@ app = Flask(__name__)
 
 # 屏蔽 werkzeug 每次请求的 INFO 日志（GET / HTTP/1.1 200 等干扰信息）
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
+
+# ── 任务日志尾部捕获（随结果写回 hf_jobs.result.log_tail，便于页面排查失败原因）──
+_LOG_TAIL_MAX = 120          # 每个任务线程保留的最多日志行数
+_LOG_TAIL_RESULT_LINES = 60  # 写回结果的最多日志行数
+_log_tail_local = threading.local()
+
+
+class _JobLogTailHandler(logging.Handler):
+    """仅捕获当前任务线程产生的日志，避免多任务并发时互相串日志。"""
+
+    def emit(self, record):
+        buf = getattr(_log_tail_local, "buf", None)
+        if buf is None:
+            return
+        try:
+            buf.append(self.format(record))
+        except Exception:
+            pass
+
+
+_job_log_tail_handler = _JobLogTailHandler()
+_job_log_tail_handler.setLevel(logging.INFO)
+_job_log_tail_handler.setFormatter(
+    logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
+)
+logging.getLogger().addHandler(_job_log_tail_handler)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -270,29 +297,45 @@ def _get_conn():
 
 
 def _claim_next_pipeline_job() -> dict | None:
-    """原子认领一个流水线任务（FOR UPDATE SKIP LOCKED）。"""
+    """原子认领一个流水线任务：按频道公平轮转 + 频道内 FIFO（FOR UPDATE SKIP LOCKED）。
+
+    选择「各频道最早 pending 任务中 created_at 最早」的频道，再认领该频道最早的 pending 任务。
+    这样某频道大量堆积时不会饿死其他频道，同时单频道内保持先入先出。
+    """
     with _get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """UPDATE public.hf_jobs
-                   SET status = 'processing', worker_id = %s, claimed_at = now(), heartbeat_at = now()
-                   WHERE ctid IN (
-                       SELECT ctid FROM public.hf_jobs
-                       WHERE job_type = 'tg_cache_pipeline' AND status = 'pending'
-                       ORDER BY created_at
-                       LIMIT 1
-                       FOR UPDATE SKIP LOCKED
-                   )
-                   RETURNING job_id, book_id, channel_name, params""",
-                (WORKER_ID,),
+                """SELECT channel_name
+                   FROM public.hf_jobs
+                   WHERE job_type = 'tg_cache_pipeline' AND status = 'pending'
+                   GROUP BY channel_name
+                   ORDER BY MIN(created_at), channel_name
+                   LIMIT 16"""
             )
-            row = cur.fetchone()
-            if not row:
-                return None
-            colnames = [d.name for d in cur.description]
-            job = dict(zip(colnames, row))
-        conn.commit()
-    return job
+            channels = [row[0] for row in cur.fetchall()]
+            for channel in channels:
+                cur.execute(
+                    """UPDATE public.hf_jobs
+                       SET status = 'processing', worker_id = %s, claimed_at = now(), heartbeat_at = now()
+                       WHERE ctid IN (
+                           SELECT ctid FROM public.hf_jobs
+                           WHERE job_type = 'tg_cache_pipeline' AND status = 'pending'
+                             AND channel_name IS NOT DISTINCT FROM %s
+                           ORDER BY created_at, job_id
+                           LIMIT 1
+                           FOR UPDATE SKIP LOCKED
+                       )
+                       RETURNING job_id, book_id, channel_name, params""",
+                    (WORKER_ID, channel),
+                )
+                row = cur.fetchone()
+                if row:
+                    colnames = [d.name for d in cur.description]
+                    job = dict(zip(colnames, row))
+                    conn.commit()
+                    return job
+            conn.commit()
+    return None
 
 
 def _fetch_book_record(book_id: str) -> dict | None:
@@ -626,6 +669,49 @@ def _sync_bgm_music():
 # ═══════════════════════════════════════════════════════════
 # ═══════════════════════════════════════════════════════════
 
+def _serialize_failed_split_parts(result) -> list[dict]:
+    failed_parts = []
+    for item in (getattr(result, "part_results", None) or []):
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status == "completed":
+            continue
+        failed_parts.append(
+            {
+                "part_index": item.get("part_index"),
+                "status": item.get("status") or "",
+                "last_stage": item.get("last_stage") or "",
+                "error": str(item.get("error") or "")[:800],
+                "youtube_url": item.get("youtube_url") or "",
+                "video_id": item.get("video_id") or "",
+            }
+        )
+    return failed_parts
+
+
+def _build_pipeline_failure_result(result, book_id: str, book_name: str, duration: int) -> dict:
+    part_count = int(getattr(result, "part_count", 1) or 1)
+    completed_part_count = int(getattr(result, "completed_part_count", 0) or 0)
+    is_split = bool(getattr(result, "split_mode", False)) or part_count > 1
+    return {
+        "book_id": book_id,
+        "book_name": book_name,
+        "success": False,
+        "error": str(getattr(result, "error", "") or ""),
+        "duration_seconds": duration,
+        "pending_resume": bool(getattr(result, "pending_resume", False)),
+        "part_count": part_count,
+        "completed_part_count": completed_part_count,
+        "youtube_url": getattr(result, "youtube_url", "") or "",
+        "audio_ready": bool(getattr(result, "audio_ready", False)),
+        "video_ready": bool(getattr(result, "video_ready", False)),
+        "upload_ready": bool(getattr(result, "upload_ready", False)),
+        "failed_parts": _serialize_failed_split_parts(result) if is_split else [],
+        "state_path": getattr(result, "state_path", "") or "",
+    }
+
+
 def _pipeline_process_one_job(job: dict) -> tuple[str, dict, str]:
     """处理一个流水线任务，返回 (status, result, error_message)。"""
     global _pipeline_current_progress
@@ -638,7 +724,7 @@ def _pipeline_process_one_job(job: dict) -> tuple[str, dict, str]:
     _pipeline_current_progress = f"读取书籍 {book_id}"
     book_record = _fetch_book_record(book_id)
     if not book_record:
-        return "failed", {}, f"书籍 {book_id} 不存在"
+        return "failed", {"book_id": book_id, "success": False, "error": f"书籍 {book_id} 不存在"}, f"书籍 {book_id} 不存在"
 
     book_name = book_record.get("book_name") or f"book_{book_id}"
     _pipeline_current_progress = f"处理: {book_name}"
@@ -689,42 +775,59 @@ def _pipeline_process_one_job(job: dict) -> tuple[str, dict, str]:
 
         # 获取 PROJECT_FLAG（用于写入 books.status 防重复处理）
         project_flag = str(config.get("PROJECT_FLAG", "") or "").strip()
-
-        if hasattr(result, "error") and result.error:
-            youtube_url = getattr(result, "youtube_url", "") or ""
-            if youtube_url:
-                # 上传成功（虽有错误但已上传），写入 PROJECT_FLAG 到 books.status
-                _finalize_project_flag(book_record, result, book_name, project_flag)
-                result_dict = {
-                    "youtube_url": youtube_url, "book_name": book_name, "book_id": book_id,
-                    "video_path": getattr(result, "video_path", ""), "duration_seconds": duration,
-                }
-                # 注意：不修改 book_status，它只反映 TG 章节状态，与 YouTube 上传无关
-                return "done", result_dict, ""
-            else:
-                # 注意：不修改 book_status，它只反映 TG 章节状态，与 YouTube 上传无关
-                return "failed", {"book_name": book_name, "duration_seconds": duration}, str(result.error)
-
         youtube_url = getattr(result, "youtube_url", "") or ""
-        result_dict = {
-            "youtube_url": youtube_url, "book_name": book_name, "book_id": book_id,
-            "video_path": getattr(result, "video_path", ""),
-            "publish_at": getattr(result, "youtube_publish_at", ""),
-            "schedule_reason": getattr(result, "youtube_schedule_reason", ""),
-            "duration_seconds": duration,
-        }
-        # 上传成功，写入 PROJECT_FLAG 到 books.status（防止重复处理）
-        _finalize_project_flag(book_record, result, book_name, project_flag)
+        pending_resume = bool(getattr(result, "pending_resume", False))
+        task_success = bool(getattr(result, "success", False)) and not pending_resume
+
+        if task_success:
+            # 仅在整本书所有必需阶段（含全部分片上传与播放列表）真正完成后才写 PROJECT_FLAG
+            _finalize_project_flag(book_record, result, book_name, project_flag)
+            # 注意：不修改 book_status，它只反映 TG 章节状态，与 YouTube 上传无关
+            result_dict = {
+                "success": True,
+                "pending_resume": False,
+                "youtube_url": youtube_url,
+                "book_name": book_name,
+                "book_id": book_id,
+                "video_path": getattr(result, "video_path", ""),
+                "publish_at": getattr(result, "youtube_publish_at", ""),
+                "schedule_reason": getattr(result, "youtube_schedule_reason", ""),
+                "part_count": int(getattr(result, "part_count", 1) or 1),
+                "completed_part_count": int(getattr(result, "completed_part_count", 0) or 0),
+                "duration_seconds": duration,
+            }
+            _pipeline_current_progress = f"完成: {book_name} → {youtube_url}"
+            return "done", result_dict, ""
+
+        # 任务未全部完成：绝不写 PROJECT_FLAG，并返回分片进度与具体失败原因（成功上传的分片保留，续跑时跳过）
+        error_message = str(getattr(result, "error", "") or "").strip() or "任务尚未全部完成"
+        failure_result = _build_pipeline_failure_result(result, book_id, book_name, duration)
+        if youtube_url:
+            _pipeline_current_progress = f"部分完成/待续跑: {book_name} → 已完成分片 {failure_result['completed_part_count']}/{failure_result['part_count']}"
+        logger.error(
+            "[流水线] 任务未全部完成 job=%s book=%s 分片=%s/%s pending_resume=%s error=%s",
+            job_id,
+            book_name,
+            failure_result["completed_part_count"],
+            failure_result["part_count"],
+            failure_result["pending_resume"],
+            error_message[:1000],
+        )
         # 注意：不修改 book_status，它只反映 TG 章节状态，与 YouTube 上传无关
-        _pipeline_current_progress = f"完成: {book_name} → {youtube_url}"
-        return "done", result_dict, ""
+        return "failed", failure_result, error_message
 
     except Exception as e:
         duration = int(time.time() - start_time)
         err = f"process_book 异常: {e}\n{traceback.format_exc()}"
         logger.error(err)
         # 注意：不修改 book_status，它只反映 TG 章节状态，与 YouTube 上传无关
-        return "failed", {"book_name": book_name, "duration_seconds": duration}, err
+        return "failed", {
+            "book_id": book_id,
+            "book_name": book_name,
+            "success": False,
+            "error": err[:4000],
+            "duration_seconds": duration,
+        }, err
 
 
 def _pipeline_process_job_wrapper(job: dict):
@@ -738,6 +841,9 @@ def _pipeline_process_job_wrapper(job: dict):
     status = "failed"
     result: dict = {}
     error_message = ""
+
+    log_tail: deque = deque(maxlen=_LOG_TAIL_MAX)
+    _log_tail_local.buf = log_tail
 
     book_record = None
     with _lock:
@@ -762,8 +868,16 @@ def _pipeline_process_job_wrapper(job: dict):
         logger.error(error_message)
         status = "failed"
     finally:
+        _log_tail_local.buf = None
         duration = int(time.time() - start_time)
+        if log_tail and isinstance(result, dict):
+            result["log_tail"] = list(log_tail)[-_LOG_TAIL_RESULT_LINES:]
         result["duration_seconds"] = duration
+        if status != "done":
+            result.setdefault("book_id", book_id)
+            result.setdefault("success", False)
+            if error_message:
+                result.setdefault("error", error_message[:4000])
 
         try:
             written = _record_result(job_id, status, result, error_message)

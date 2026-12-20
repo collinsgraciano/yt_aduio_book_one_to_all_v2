@@ -20,6 +20,8 @@ COPY hf_workers/vps_relay/app.py .
 COPY hf_workers/vps_relay/shared.py .
 # 配置类型注册表：与后端/Worker 共用同一份定义
 COPY pipeline/config_registry.py .
+# YouTube 排期共享算法：与后端/Worker 共用同一份实现
+COPY pipeline/youtube_schedule.py .
 
 # 数据卷（relay_config.json + oauth_tokens）
 RUN mkdir -p /data

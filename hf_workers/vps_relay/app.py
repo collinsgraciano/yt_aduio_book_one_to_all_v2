@@ -30,6 +30,7 @@ import requests
 import psycopg
 from psycopg import sql as pg_sql
 from psycopg.types.json import Jsonb
+from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, request, jsonify, Response, redirect
 from googleapiclient.errors import HttpError
 
@@ -44,14 +45,18 @@ WORKER_URLS = [
 WEB_PORT = int(os.environ.get("WEB_PORT", "38080"))
 WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "")
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "15"))
-STUCK_TIMEOUT_M = int(os.environ.get("STUCK_TIMEOUT_M", "1440"))
+# 心跳超时判定：Worker 每 60s 续约 heartbeat_at，正常任务不会超时；15 分钟无心跳即视为 Worker 已挂
+STUCK_TIMEOUT_M = int(os.environ.get("STUCK_TIMEOUT_M", "15"))
 CLEANUP_INTERVAL = int(os.environ.get("CLEANUP_INTERVAL", "600"))
 YT_OAUTH_DIR = os.environ.get("YT_OAUTH_DIR", "/data/oauth_tokens")
 
 # 面板配置文件（运行时可修改，不依赖环境变量重启）
 _CONFIG_FILE = os.environ.get("RELAY_CONFIG_FILE", "/data/relay_config.json")
+# 配置迁移版本：v2 = 移除已迁移到后端的 pipeline_* 覆盖键 + 旧默认卡死超时 1440m 迁移为 15m
+_CONFIG_VERSION = 2
 _runtime_config_lock = threading.Lock()
 _runtime_config: dict = {
+    "config_version": _CONFIG_VERSION,
     # ── 中继自身配置 ──
     "worker_urls": WORKER_URLS,
     "scheduler_running": False,
@@ -63,18 +68,8 @@ _runtime_config: dict = {
     # ── Worker 槽位配置（分发给 HF Worker，动态生效；0 = 跟随 Worker 自身环境变量）──
     "worker_pipeline_slots": int(os.environ.get("WORKER_PIPELINE_SLOTS", "0")),
     "worker_test_slots": int(os.environ.get("WORKER_TEST_SLOTS", "0")),
-    # ── 流水线配置覆盖（分发给 HF Worker）──
-    "pipeline_enable_deepfilter": False,        # TG 缓存模式跳过降噪
-    "pipeline_enable_tg_audio_cache": True,
-    "pipeline_only_tg_cached_books": True,
-    "pipeline_tg_serial_download": True,
-    "pipeline_tg_download_interval_seconds": 3,
-    "pipeline_skip_existing": True,
-    "pipeline_force_reprocess": False,
-    "pipeline_quiet_runtime_output": False,
-    "pipeline_cleanup_intermediate_files_after_success": True,
-    "pipeline_youtube_schedule_after_hours": 24,
-    "pipeline_youtube_daily_publish_limit": 3,
+    # 注：流水线行为配置（降噪/TG缓存/强制重跑/YouTube 每日上限等）统一由后端「全局设置」
+    # 与频道配置（global_settings / channel_configs）管理，中继不再保存副本，避免双份配置漂移。
 }
 
 logging.basicConfig(
@@ -255,16 +250,48 @@ def _extract_proxy_pass(proxy_url: str) -> str:
 # ═══════════════════════════════════════════════════════════
 
 def _load_runtime_config():
+    """加载面板持久化配置；自动清洗废弃键并执行版本迁移。
+
+    - 仅接受当前 _runtime_config 中声明的键（防止旧 pipeline_* 覆盖配置回灌）
+    - v1 → v2：旧版持久化的 stuck_timeout_m=1440（旧默认值）迁移为新默认 15 分钟
+    """
     global _runtime_config
+    if not os.path.exists(_CONFIG_FILE):
+        return
     try:
-        if os.path.exists(_CONFIG_FILE):
-            with open(_CONFIG_FILE, "r", encoding="utf-8") as f:
-                saved = json.load(f)
-            with _runtime_config_lock:
-                for k, v in saved.items():
-                    _runtime_config[k] = v
+        with open(_CONFIG_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
     except Exception as e:
         logger.warning("加载 relay_config 失败: %s", e)
+        return
+    if not isinstance(saved, dict):
+        logger.warning("relay_config 格式非法，忽略: %s", _CONFIG_FILE)
+        return
+
+    try:
+        saved_version = int(saved.get("config_version", 1) or 1)
+    except (TypeError, ValueError):
+        saved_version = 1
+    dropped = sorted(k for k in saved if k not in _runtime_config)
+    migrated_timeout = False
+    with _runtime_config_lock:
+        for k, v in saved.items():
+            if k in _runtime_config and k != "config_version":
+                _runtime_config[k] = v
+        if saved_version < _CONFIG_VERSION:
+            if str(saved.get("stuck_timeout_m", "")).strip() in ("1440", "1440.0"):
+                _runtime_config["stuck_timeout_m"] = STUCK_TIMEOUT_M
+                migrated_timeout = True
+            _runtime_config["config_version"] = _CONFIG_VERSION
+    if saved_version < _CONFIG_VERSION or dropped:
+        logger.info(
+            "relay_config 迁移: version %s→%s, 超时迁移=%s, 丢弃废弃键=%s",
+            saved_version,
+            _CONFIG_VERSION,
+            migrated_timeout,
+            dropped,
+        )
+        _save_runtime_config()
 
 
 def _save_runtime_config():
@@ -479,46 +506,110 @@ def tg_relay(path):
 # 2. YouTube OAuth 中继 — 持本地凭证代理 YouTube API
 # ═══════════════════════════════════════════════════════════
 
-def _load_youtube_client(channel_name: str):
-    """从数据库读取频道凭证并构建 YouTube 客户端（支持频道级代理）。"""
+# access_token 剩余有效期低于此阈值时，中继强制刷新后再分发给 Worker，
+# 避免大视频上传途中 token 过期导致 401 中断。
+YT_TOKEN_REFRESH_MARGIN_S = int(os.environ.get("YT_TOKEN_REFRESH_MARGIN_S", "1200"))
+_YT_REFRESH_LOCKS: dict[str, threading.Lock] = {}
+_YT_REFRESH_LOCKS_GUARD = threading.Lock()
+
+
+def _get_yt_channel_refresh_lock(channel_name: str) -> threading.Lock:
+    key = str(channel_name or "").strip()
+    with _YT_REFRESH_LOCKS_GUARD:
+        lock = _YT_REFRESH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _YT_REFRESH_LOCKS[key] = lock
+        return lock
+
+
+def _yt_expiry_remaining_seconds(credentials) -> float | None:
+    """返回凭证剩余有效秒数（未知时返回 None）。"""
+    expiry = getattr(credentials, "expiry", None)
+    if not expiry:
+        return None
+    try:
+        if getattr(expiry, "tzinfo", None) is not None:
+            expiry = expiry.astimezone(timezone.utc).replace(tzinfo=None)
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        return (expiry - now_utc).total_seconds()
+    except Exception:
+        return None
+
+
+def _load_youtube_client(channel_name: str, force_refresh: bool = False):
+    """从数据库读取频道凭证并构建 YouTube 客户端（支持频道级代理）。
+
+    force_refresh=True 或 access_token 剩余有效期不足 YT_TOKEN_REFRESH_MARGIN_S 时，
+    使用 refresh_token 强制换新并回写数据库。按频道加锁避免并发重复刷新互相覆盖。
+    """
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request as GoogleAuthRequest
     from google_auth_httplib2 import AuthorizedHttp
     from googleapiclient.discovery import build
     import httplib2
 
-    row = _fetch_one(
-        "SELECT token_json FROM public.youtube_credentials WHERE channel_name = %s LIMIT 1",
-        (channel_name,),
-    )
-    if not row or not row.get("token_json"):
-        raise RuntimeError(f"频道 {channel_name} 无 YouTube 凭证")
-
-    token_info = row["token_json"]
-    if isinstance(token_info, str):
-        token_info = json.loads(token_info)
-
-    credentials = Credentials.from_authorized_user_info(
-        token_info, scopes=["https://www.googleapis.com/auth/youtube"]
-    )
-
-    # 读取频道代理
     proxy_url = _get_channel_proxy(channel_name)
-
-    if credentials.expired and credentials.refresh_token:
-        if proxy_url:
-            logger.info("🔀 频道 '%s' 刷新 Token 使用代理: %s", channel_name, proxy_url)
-            _session = requests.Session()
-            _session.proxies = {"http": proxy_url, "https": proxy_url}
-            credentials.refresh(GoogleAuthRequest(session=_session))
-        else:
-            credentials.refresh(GoogleAuthRequest())
-        # 回写刷新后的 token
-        refreshed = json.loads(credentials.to_json())
-        _execute(
-            "UPDATE public.youtube_credentials SET token_json = %s, updated_at = now() WHERE channel_name = %s",
-            (Jsonb(refreshed), channel_name),
+    lock = _get_yt_channel_refresh_lock(channel_name)
+    with lock:
+        row = _fetch_one(
+            "SELECT token_json FROM public.youtube_credentials WHERE channel_name = %s LIMIT 1",
+            (channel_name,),
         )
+        if not row or not row.get("token_json"):
+            raise RuntimeError(f"频道 {channel_name} 无 YouTube 凭证")
+
+        token_info = row["token_json"]
+        if isinstance(token_info, str):
+            token_info = json.loads(token_info)
+
+        credentials = Credentials.from_authorized_user_info(
+            token_info, scopes=["https://www.googleapis.com/auth/youtube"]
+        )
+
+        remaining_s = _yt_expiry_remaining_seconds(credentials)
+        near_expiry = remaining_s is not None and remaining_s <= YT_TOKEN_REFRESH_MARGIN_S
+        needs_refresh = bool(force_refresh or credentials.expired or near_expiry or not credentials.token)
+        if needs_refresh and credentials.refresh_token:
+            reason_parts = []
+            if force_refresh:
+                reason_parts.append("force_refresh")
+            if credentials.expired:
+                reason_parts.append("expired")
+            if near_expiry:
+                reason_parts.append(f"remaining={int(remaining_s)}s<={YT_TOKEN_REFRESH_MARGIN_S}s")
+            if not credentials.token:
+                reason_parts.append("empty_token")
+            logger.info(
+                "[YT中继] 刷新 channel=%s access_token（原因: %s）",
+                channel_name,
+                ",".join(reason_parts) or "unknown",
+            )
+            if proxy_url:
+                logger.info("🔀 频道 '%s' 刷新 Token 使用代理: %s", channel_name, proxy_url)
+                _session = requests.Session()
+                _session.proxies = {"http": proxy_url, "https": proxy_url}
+                credentials.refresh(GoogleAuthRequest(session=_session))
+            else:
+                credentials.refresh(GoogleAuthRequest())
+            # 回写刷新后的 token
+            refreshed = json.loads(credentials.to_json())
+            _execute(
+                "UPDATE public.youtube_credentials SET token_json = %s, updated_at = now() WHERE channel_name = %s",
+                (Jsonb(refreshed), channel_name),
+            )
+            logger.info(
+                "[YT中继] 刷新完成 channel=%s 新剩余有效期=%ss",
+                channel_name,
+                int(_yt_expiry_remaining_seconds(credentials) or 0),
+            )
+        elif needs_refresh:
+            logger.warning(
+                "[YT中继] 频道 '%s' token 需刷新但缺少 refresh_token（force=%s remaining=%s）",
+                channel_name,
+                force_refresh,
+                remaining_s,
+            )
 
     if proxy_url:
         if httplib2.socks is None:
@@ -540,14 +631,25 @@ def _load_youtube_client(channel_name: str):
 
 
 # ═══════════════════════════════════════════════════════════
-# YouTube 中继辅助：排期决策 + 播放列表同步
-# 自包含实现，仅依赖 google API 客户端 + 标准库，复刻 pipeline/youtube.py 直连逻辑
+# YouTube 中继辅助：排期事实收集 + 播放列表同步
+# 排期算法复用共享模块 pipeline/youtube_schedule.py（镜像内 /app/youtube_schedule.py）
 # ═══════════════════════════════════════════════════════════
 
 try:
     _YT_SCHEDULE_TZ = ZoneInfo("Asia/Shanghai")
 except Exception:
     _YT_SCHEDULE_TZ = timezone(timedelta(hours=8))
+
+# 共享排期算法（与本机 pipeline/youtube.py 同一份实现；镜像内位于 /app/youtube_schedule.py）
+try:
+    from youtube_schedule import resolve_publish_schedule as _yt_resolve_publish_schedule_shared
+except ImportError:  # 直接从源码目录运行时回退到 pipeline 包
+    _pipeline_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "pipeline"
+    )
+    if _pipeline_dir not in _sys.path:
+        _sys.path.insert(0, _pipeline_dir)
+    from youtube_schedule import resolve_publish_schedule as _yt_resolve_publish_schedule_shared
 
 def _yt_parse_datetime(value):
     """解析 YouTube API 日期时间为 UTC datetime。"""
@@ -563,16 +665,6 @@ def _yt_parse_datetime(value):
         return parsed.astimezone(timezone.utc)
     except Exception:
         return None
-
-
-def _yt_format_datetime_z(value):
-    """格式化为 YouTube API 接受的 ISO8601 Z 格式。"""
-    if not value:
-        return ""
-    parsed = value if isinstance(value, datetime) else _yt_parse_datetime(value)
-    if not parsed:
-        return ""
-    return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _yt_get_uploads_playlist_id(youtube):
@@ -683,96 +775,65 @@ def _yt_collect_schedule_facts(youtube, now_utc):
     }
 
 
-def _yt_build_daily_slots(target_date, base_publish_at_local, daily_limit):
-    """构建某天的发布槽位列表。"""
-    base_time = base_publish_at_local.timetz().replace(microsecond=0)
-    day_start = datetime.combine(target_date, base_time, tzinfo=_YT_SCHEDULE_TZ).replace(microsecond=0)
-    day_end = day_start.replace(hour=23, minute=55, second=0, microsecond=0)
-    if day_end <= day_start:
-        day_end = day_start + timedelta(minutes=10 * max(0, daily_limit - 1))
-    if daily_limit <= 1:
-        return [day_start]
-    interval = max(600, int((day_end - day_start).total_seconds() // max(1, daily_limit - 1)))
-    slots = []
-    for idx in range(daily_limit):
-        candidate = day_start + timedelta(seconds=interval * idx)
-        if candidate > day_end:
-            candidate = day_end
-        candidate = candidate.replace(microsecond=0)
-        if slots and candidate <= slots[-1]:
-            candidate = (slots[-1] + timedelta(minutes=10)).replace(microsecond=0)
-        slots.append(candidate)
-    return slots
+def _yt_get_daily_publish_limit(channel: str, request_value=None) -> int:
+    """解析 YouTube 每日发布上限：请求参数（Worker 按频道配置传入）> 频道配置 > 全局设置 > 3。
 
-
-def _yt_resolve_publish_schedule(youtube, privacy_status="unlisted", schedule_after_hours=0):
-    """完整的 YouTube 排期决策（复刻 pipeline/youtube.py resolve_youtube_publish_schedule_with_client）。
-
-    当 privacy_status == 'schedule' 时，扫描频道已有视频的定时发布情况，
-    在每日发布上限内寻找最近的可用槽位，避免同日超额。
+    与后端 build_runtime_config 的优先级保持一致，中继不再维护独立副本。
     """
+    candidates = [request_value]
+    if channel:
+        try:
+            row = _fetch_one(
+                "SELECT setting_value FROM public.channel_runtime_settings "
+                "WHERE channel_name = %s AND setting_key = 'YOUTUBE_DAILY_PUBLISH_LIMIT'",
+                (channel,),
+            )
+            if row:
+                candidates.append(row.get("setting_value"))
+        except Exception:
+            pass
+        try:
+            ch_config = _fetch_channel_config(channel)
+            candidates.append(ch_config.get("YOUTUBE_DAILY_PUBLISH_LIMIT"))
+        except Exception:
+            pass
+    try:
+        candidates.append(_fetch_global_setting("YOUTUBE_DAILY_PUBLISH_LIMIT"))
+    except Exception:
+        pass
+    for value in candidates:
+        if value is None or str(value).strip() == "":
+            continue
+        try:
+            return max(1, int(value))
+        except (TypeError, ValueError):
+            continue
+    return 3
+
+
+def _yt_resolve_publish_schedule(youtube, privacy_status="unlisted", schedule_after_hours=0,
+                                 daily_limit=3):
+    """YouTube 排期决策：收集频道事实后交由共享算法计算（与 pipeline/youtube.py 同一份实现）。"""
     normalized = str(privacy_status or "unlisted").strip().lower()
     if normalized != "schedule":
         return {"publish_at": "", "schedule_reason": ""}
 
     hours = max(1, int(schedule_after_hours or 0))
     now_utc = datetime.now(timezone.utc)
-    base_publish_at_utc = (now_utc + timedelta(hours=hours)).replace(microsecond=0)
-    base_publish_at_local = base_publish_at_utc.astimezone(_YT_SCHEDULE_TZ).replace(microsecond=0)
-
     facts = _yt_collect_schedule_facts(youtube, now_utc)
-    published_count = facts.get("published_count_by_local_date", {})
-    future_count = facts.get("future_count_by_local_date", {})
-    future_times = facts.get("future_publish_times_by_local_date", {})
-    daily_limit = int(_cfg("pipeline_youtube_daily_publish_limit", 3))
-
-    schedule_reason = "base_schedule"
-    final_publish_at_local = base_publish_at_local
-    final_publish_at_utc = base_publish_at_utc
-
-    candidate_day = base_publish_at_local.date()
-    base_day = candidate_day
-    found_slot = False
-    for day_offset in range(370):
-        current_day = candidate_day + timedelta(days=day_offset)
-        local_day_key = current_day.isoformat()
-        reserved = int(published_count.get(local_day_key, 0)) + int(future_count.get(local_day_key, 0))
-        if reserved >= daily_limit:
-            continue
-
-        occupied = list(future_times.get(local_day_key, []) or [])
-        slots = _yt_build_daily_slots(current_day, base_publish_at_local, daily_limit)
-        earliest = base_publish_at_local if current_day == base_day else slots[0]
-        for slot in slots:
-            if slot < earliest:
-                continue
-            if any(abs((slot - occ).total_seconds()) < 60 for occ in occupied):
-                continue
-            final_publish_at_local = slot
-            final_publish_at_utc = slot.astimezone(timezone.utc).replace(microsecond=0)
-            schedule_reason = f"daily_slot_{reserved + 1}_of_{daily_limit}"
-            found_slot = True
-            break
-
-        if not found_slot and reserved < daily_limit:
-            fallback_anchor = max([earliest] + occupied) if occupied else earliest
-            fallback_slot = (fallback_anchor + timedelta(minutes=10)).replace(microsecond=0)
-            if fallback_slot.date() == current_day:
-                final_publish_at_local = fallback_slot
-                final_publish_at_utc = fallback_slot.astimezone(timezone.utc).replace(microsecond=0)
-                schedule_reason = f"daily_fallback_{reserved + 1}_of_{daily_limit}"
-                found_slot = True
-
-        if found_slot:
-            break
-
-    publish_at = _yt_format_datetime_z(final_publish_at_utc)
-    logger.info(
-        "[YT中继] 排期决策: reason=%s publish_at=%s base=%s videos_scanned=%d",
-        schedule_reason, publish_at, _yt_format_datetime_z(base_publish_at_utc),
-        int(facts.get("video_count", 0)),
+    result = _yt_resolve_publish_schedule_shared(
+        facts,
+        privacy_status=normalized,
+        schedule_after_hours=hours,
+        daily_limit=daily_limit,
+        tz=_YT_SCHEDULE_TZ,
+        now_utc=now_utc,
+        logger=logger,
     )
-    return {"publish_at": publish_at, "schedule_reason": schedule_reason}
+    return {
+        "publish_at": result.get("publish_at", ""),
+        "schedule_reason": result.get("schedule_reason", ""),
+    }
 
 
 # ── 播放列表同步辅助 ──
@@ -1143,8 +1204,9 @@ def yt_relay(channel, action):
     - GET  /yt-api/<channel>/info            获取频道信息（上传测试用）
     - POST /yt-api/<channel>/playlist-sync   同步播放列表（轻量元数据，VPS 代行）
     """
+    force_refresh = str(request.args.get("force_refresh", "")).strip().lower() in {"1", "true", "yes", "on"}
     try:
-        youtube = _load_youtube_client(channel)
+        youtube = _load_youtube_client(channel, force_refresh=force_refresh)
     except Exception as e:
         logger.error("[YT中继] 凭证加载失败: %s", e)
         return jsonify({"success": False, "error": str(e)}), 500
@@ -1179,6 +1241,14 @@ def _yt_relay_token(youtube, channel):
         access_token = creds.token
         expiry = creds.expiry
         expiry_str = expiry.isoformat() if expiry else ""
+        remaining_s = _yt_expiry_remaining_seconds(creds)
+        if remaining_s is not None and remaining_s <= 120:
+            logger.warning(
+                "[YT中继] 警告: channel=%s 分发 token 剩余有效期仅 %ds（force_refresh=%s）",
+                channel,
+                int(remaining_s),
+                request.args.get("force_refresh", ""),
+            )
 
         # 频道信息
         resp = youtube.channels().list(part="snippet", mine=True, maxResults=1).execute()
@@ -1187,15 +1257,21 @@ def _yt_relay_token(youtube, channel):
         channel_title = (items[0].get("snippet", {}) or {}).get("title", "") if items else ""
 
         # 排期决策（VPS 有 YouTube 客户端，直接扫描频道已有视频）
+        # schedule=0 用于上传中途刷新 token：只需新 token，不需要重新扫描频道/重算排期
         privacy_status = request.args.get("privacy_status", "schedule")
         schedule_after_hours = int(request.args.get("schedule_after_hours", "0") or "0")
+        schedule_enabled = str(request.args.get("schedule", "1")).strip().lower() not in {"0", "false", "no", "off"}
         publish_at = ""
         schedule_reason = ""
 
         normalized_privacy = str(privacy_status or "unlisted").strip().lower()
-        if normalized_privacy == "schedule":
+        if normalized_privacy == "schedule" and schedule_enabled:
+            daily_limit = _yt_get_daily_publish_limit(
+                channel, request.args.get("daily_publish_limit", ""),
+            )
             schedule_info = _yt_resolve_publish_schedule(
                 youtube, privacy_status=normalized_privacy, schedule_after_hours=schedule_after_hours,
+                daily_limit=daily_limit,
             )
             publish_at = schedule_info.get("publish_at", "")
             schedule_reason = schedule_info.get("schedule_reason", "")
@@ -1205,12 +1281,18 @@ def _yt_relay_token(youtube, channel):
             "success": True,
             "access_token": access_token,
             "token_expiry": expiry_str,
+            "token_remaining_seconds": int(remaining_s) if remaining_s is not None else None,
             "channel_id": channel_id,
             "channel_title": channel_title,
             "publish_at": publish_at,
             "schedule_reason": schedule_reason,
         }
-        logger.info("[YT中继] token 分发成功: channel=%s expiry=%s", channel, expiry_str)
+        logger.info(
+            "[YT中继] token 分发成功: channel=%s expiry=%s remaining=%ss",
+            channel,
+            expiry_str,
+            int(remaining_s) if remaining_s is not None else "unknown",
+        )
         return jsonify(result)
 
     except Exception as e:
@@ -1353,6 +1435,12 @@ def worker_slots():
     })
 
 
+@app.route("/api/worker-urls", methods=["GET"])
+def worker_urls():
+    """分发 Worker 地址列表（后端测试转发层读取，作为唯一数据源，避免两处维护）。"""
+    return jsonify({"worker_urls": list(_cfg("worker_urls") or [])})
+
+
 @app.route("/api/test-config", methods=["GET"])
 def test_config():
     """分发测试实验配置（测试 Worker 拉取）。"""
@@ -1412,9 +1500,13 @@ def result_callback():
         if not updated_rows:
             logger.info("[回调] job=%s 已非本 Worker 的 processing（可能已终态或被重新入队），跳过 hf_jobs 写入", job_id)
 
-        # 更新 books.status（流水线任务成功时）
+        # 更新 books.status（仅对真正完成的流水线任务写入，作为 Worker 写入失败时的安全网）
         # 注意：不修改 book_status，它只反映 TG 章节状态（所有章节已DF降噪并上传TG），与 YouTube 上传无关
-        if status == "done" and result:
+        result_incomplete = isinstance(result, dict) and (
+            bool(result.get("pending_resume"))
+            or result.get("success") is False
+        )
+        if status == "done" and result and not result_incomplete:
             job = _fetch_one("SELECT book_id, channel_name FROM public.hf_jobs WHERE job_id = %s", (job_id,))
             if job and job.get("book_id"):
                 book_id = job["book_id"]
@@ -1490,36 +1582,112 @@ _scheduler_runtime = {
 }
 
 
-def _check_worker_health(worker_url: str) -> dict | None:
-    """检查 Worker 健康状态，返回 {ok, free_slots, total_slots} 或 None。"""
+# ── Worker 健康检查缓存 + 失败退避 ──
+_HEALTH_CACHE_TTL_S = 3.0      # /health 结果缓存（面板 5s 轮询 + 调度循环共用，避免重复探测）
+_STATUS_CACHE_TTL_S = 5.0      # /status 详情缓存（面板展示用）
+_WORKER_FAIL_BACKOFF_BASE_S = 30.0
+_WORKER_FAIL_BACKOFF_MAX_S = 300.0
+_health_cache_lock = threading.Lock()
+_health_cache: dict[str, tuple[float, dict | None]] = {}
+_status_cache: dict[str, tuple[float, dict | None]] = {}
+_worker_fail_state: dict[str, dict] = {}
+
+
+def _check_worker_health(worker_url: str, use_cache: bool = True) -> dict | None:
+    """检查 Worker 健康状态，返回 {ok, free_slots, total_slots, ...} 或 None。
+
+    use_cache=True 时命中 3 秒内的缓存结果，避免面板轮询与调度循环重复请求外部 Worker。
+    """
+    now = time.time()
+    if use_cache:
+        with _health_cache_lock:
+            hit = _health_cache.get(worker_url)
+            if hit and (now - hit[0]) < _HEALTH_CACHE_TTL_S:
+                return hit[1]
+    result = None
     try:
         resp = requests.get(f"{worker_url}/health", timeout=8, headers=relay_headers())
         if resp.status_code == 200:
-            return resp.json()
+            result = resp.json()
     except Exception:
         pass
-    return None
+    with _health_cache_lock:
+        _health_cache[worker_url] = (time.time(), result)
+    return result
 
 
-def _fetch_worker_status(worker_url: str) -> dict | None:
+def _check_workers_health_parallel(worker_urls: list[str], use_cache: bool = True) -> dict[str, dict | None]:
+    """并发探测多个 Worker 的 /health，返回 {url: health|None}。"""
+    if not worker_urls:
+        return {}
+    workers = min(8, len(worker_urls))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda u: _check_worker_health(u, use_cache=use_cache), worker_urls))
+    return dict(zip(worker_urls, results))
+
+
+def _fetch_worker_status(worker_url: str, use_cache: bool = True) -> dict | None:
     """获取 Worker 详细状态（/status 端点），包含当前任务、进度、槽位详情。"""
+    now = time.time()
+    if use_cache:
+        with _health_cache_lock:
+            hit = _status_cache.get(worker_url)
+            if hit and (now - hit[0]) < _STATUS_CACHE_TTL_S:
+                return hit[1]
+    result = None
     try:
         resp = requests.get(f"{worker_url}/status", timeout=10, headers=relay_headers())
         if resp.status_code == 200:
-            return resp.json()
+            result = resp.json()
     except Exception:
         pass
-    return None
+    with _health_cache_lock:
+        _status_cache[worker_url] = (time.time(), result)
+    return result
+
+
+def _worker_backoff_remaining(worker_url: str) -> float:
+    """返回该 Worker 剩余退避秒数（0 表示不在退避期）。"""
+    with _health_cache_lock:
+        state = _worker_fail_state.get(worker_url)
+        if not state:
+            return 0.0
+        return max(0.0, float(state.get("skip_until", 0.0)) - time.time())
+
+
+def _mark_worker_failure(worker_url: str, reason: str = ""):
+    """记录一次失败并指数退避（30s → 60s → 120s → 240s，上限 300s）。"""
+    now = time.time()
+    with _health_cache_lock:
+        state = _worker_fail_state.setdefault(worker_url, {"fails": 0, "skip_until": 0.0, "reason": ""})
+        state["fails"] = int(state.get("fails", 0)) + 1
+        backoff = min(_WORKER_FAIL_BACKOFF_MAX_S, _WORKER_FAIL_BACKOFF_BASE_S * (2 ** (state["fails"] - 1)))
+        state["skip_until"] = now + backoff
+        state["reason"] = reason
+    logger.warning("[调度] Worker %s 失败 %d 次（%s），退避 %.0fs", worker_url, state["fails"], reason or "-", backoff)
+
+
+def _mark_worker_success(worker_url: str):
+    with _health_cache_lock:
+        state = _worker_fail_state.get(worker_url)
+        if state and (state.get("fails") or state.get("skip_until")):
+            logger.info("[调度] Worker %s 恢复正常，清除退避", worker_url)
+        _worker_fail_state.pop(worker_url, None)
+
+
+def _trigger_worker_process_detail(worker_url: str) -> int | None:
+    """触发 Worker 认领并处理一个任务，返回 HTTP 状态码（异常返回 None）。"""
+    try:
+        resp = requests.post(f"{worker_url}/process", timeout=30, headers=relay_headers())
+        return resp.status_code
+    except Exception as e:
+        logger.debug("触发 Worker %s 失败: %s", worker_url, e)
+        return None
 
 
 def _trigger_worker_process(worker_url: str) -> bool:
-    """触发 Worker 认领并处理一个任务。"""
-    try:
-        resp = requests.post(f"{worker_url}/process", timeout=30, headers=relay_headers())
-        return resp.status_code == 200
-    except Exception as e:
-        logger.debug("触发 Worker %s 失败: %s", worker_url, e)
-        return False
+    """触发 Worker 认领并处理一个任务（bool 包装，供 /api/trigger 使用）。"""
+    return _trigger_worker_process_detail(worker_url) == 200
 
 
 def _reset_stuck_jobs():
@@ -1590,15 +1758,18 @@ def _scheduler_loop():
             _scheduler_runtime["last_pending"] = pending
 
             if pending > 0:
-                # 检查所有 Worker 健康状态，收集空闲 Worker 及其空闲槽位数
+                # 并发检查所有 Worker 健康状态（3s 缓存），跳过失败退避期内的 Worker
                 worker_urls = _cfg("worker_urls") or []
+                health_map = _check_workers_health_parallel(worker_urls)
                 free_workers: list[tuple[str, int]] = []  # [(url, free_slots)]
                 for url in worker_urls:
-                    if _scheduler_stop.is_set():
-                        break
-                    health = _check_worker_health(url)
-                    if not health or not health.get("ok"):
+                    if _worker_backoff_remaining(url) > 0:
                         continue
+                    health = health_map.get(url)
+                    if not health or not health.get("ok"):
+                        _mark_worker_failure(url, "健康检查失败")
+                        continue
+                    _mark_worker_success(url)
                     free = int(health.get("free_slots", 0) or 0)
                     if free <= 0:
                         continue
@@ -1615,8 +1786,15 @@ def _scheduler_loop():
                             break
                         # 一个 Worker 可能有多个空闲槽位：逐个触发，每次认领 1 个任务
                         for _ in range(min(free, remaining)):
-                            if not _trigger_worker_process(url):
+                            code = _trigger_worker_process_detail(url)
+                            if code == 404:
+                                # 槽位空闲但已无 pending（竞态），不算失败
+                                remaining = 0
                                 break
+                            if code != 200:
+                                _mark_worker_failure(url, f"/process HTTP {code}")
+                                break
+                            _mark_worker_success(url)
                             remaining -= 1
                             logger.info("[调度] 触发 Worker %s 认领任务 (pending=%d, 该Worker空闲=%d, 剩余=%d)", url, pending, free, remaining)
                             trig_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1673,11 +1851,18 @@ def api_status():
         stats[status] = row["cnt"] if row else 0
 
     # Worker 健康 + 详细状态（统一 Worker，同时展示流水线 + 测试槽位）
-    workers = []
-    for url in (_cfg("worker_urls") or []):
-        health = _check_worker_health(url)
-        detail = _fetch_worker_status(url) if health and health.get("ok") else None
-        workers.append({"url": url, "health": health, "detail": detail})
+    # 健康检查并发 + 3s/5s 缓存，避免面板轮询重复探测外部 Worker
+    urls = list(_cfg("worker_urls") or [])
+    health_map = _check_workers_health_parallel(urls)
+    detail_map: dict[str, dict | None] = {}
+    if urls:
+        with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
+            details = list(pool.map(
+                lambda u: _fetch_worker_status(u) if (health_map.get(u) or {}).get("ok") else None,
+                urls,
+            ))
+        detail_map = dict(zip(urls, details))
+    workers = [{"url": url, "health": health_map.get(url), "detail": detail_map.get(url)} for url in urls]
 
     # Worker 业绩
     worker_stats = _fetch_all("SELECT * FROM public.hf_worker_stats ORDER BY last_job_at DESC NULLS LAST LIMIT 20")
@@ -1703,20 +1888,12 @@ _SENSITIVE_KEYS = {"web_password"}
 
 # 布尔类型字段列表
 _BOOL_KEYS = {
-    "pipeline_enable_deepfilter", "pipeline_enable_tg_audio_cache",
-    "pipeline_only_tg_cached_books", "pipeline_tg_serial_download",
-    "pipeline_skip_existing", "pipeline_force_reprocess",
-    "pipeline_quiet_runtime_output",
-    "pipeline_cleanup_intermediate_files_after_success",
     "scheduler_random_worker",
 }
 
 # 整数类型字段列表
 _INT_KEYS = {
     "check_interval", "stuck_timeout_m", "cleanup_interval",
-    "pipeline_tg_download_interval_seconds",
-    "pipeline_youtube_schedule_after_hours",
-    "pipeline_youtube_daily_publish_limit",
     "worker_pipeline_slots", "worker_test_slots",
 }
 
@@ -1752,6 +1929,9 @@ def api_config():
     for key, val in data.items():
         if key == "scheduler_running":
             continue  # 调度器状态不通过 config 接口修改
+        if key not in _runtime_config or key == "config_version":
+            logger.warning("[配置] 忽略未知/只读配置键: %s", key)
+            continue
         if key == "worker_urls":
             if isinstance(val, str):
                 val = [u.strip() for u in val.split(",") if u.strip()]
@@ -1965,8 +2145,20 @@ def api_seed_jobs():
         except (ValueError, TypeError):
             max_process_count = 0
 
-    # 读取运行时配置
-    force_reprocess = bool(_cfg("pipeline_force_reprocess", False))
+    # FORCE_REPROCESS：定时任务覆盖 > 频道配置 > 全局设置（统一由后端配置管理，中继不再单独维护）
+    if config_overrides and isinstance(config_overrides, dict) and "FORCE_REPROCESS" in config_overrides:
+        force_reprocess_raw = config_overrides.get("FORCE_REPROCESS")
+    elif "FORCE_REPROCESS" in ch_config:
+        force_reprocess_raw = ch_config.get("FORCE_REPROCESS")
+    else:
+        try:
+            force_reprocess_raw = _fetch_global_setting("FORCE_REPROCESS")
+        except Exception:
+            force_reprocess_raw = None
+    if isinstance(force_reprocess_raw, bool):
+        force_reprocess = force_reprocess_raw
+    else:
+        force_reprocess = str(force_reprocess_raw or "").strip().lower() in ("true", "1", "yes", "on")
 
     logger.info(
         "[投递] 频道=%s category=%s project_flag=%s max_process_count=%s force_reprocess=%s",
@@ -2309,7 +2501,7 @@ th{background:#252836;color:#8b8dff}
     </div>
     <div class="cfg-row">
       <label>卡住任务超时（分钟）</label>
-      <input type="number" id="cfg-stuck-timeout-m" min="60" value="1440">
+      <input type="number" id="cfg-stuck-timeout-m" min="1" value="15">
     </div>
     <div class="cfg-row">
       <label>清理间隔（秒）</label>
@@ -2320,50 +2512,13 @@ th{background:#252836;color:#8b8dff}
       <div class="toggle on" id="cfg-scheduler-random-worker" onclick="toggleSwitch(this)"></div>
     </div>
 
-    <div class="cfg-section-title">流水线配置覆盖（分发给 HF Worker）</div>
+    <div class="cfg-section-title">配置说明</div>
     <div class="cfg-row">
-      <label>启用 DeepFilter 降噪</label>
-      <div class="toggle" id="cfg-pipeline-enable-deepfilter" onclick="toggleSwitch(this)"></div>
-    </div>
-    <div class="cfg-row">
-      <label>启用 TG 音频缓存</label>
-      <div class="toggle on" id="cfg-pipeline-enable-tg-audio-cache" onclick="toggleSwitch(this)"></div>
-    </div>
-    <div class="cfg-row">
-      <label>仅处理 TG 缓存完整书</label>
-      <div class="toggle on" id="cfg-pipeline-only-tg-cached-books" onclick="toggleSwitch(this)"></div>
-    </div>
-    <div class="cfg-row">
-      <label>TG 串行下载</label>
-      <div class="toggle on" id="cfg-pipeline-tg-serial-download" onclick="toggleSwitch(this)"></div>
-    </div>
-    <div class="cfg-row">
-      <label>TG 下载间隔（秒）</label>
-      <input type="number" id="cfg-pipeline-tg-download-interval-seconds" min="0" value="3">
-    </div>
-    <div class="cfg-row">
-      <label>跳过已存在</label>
-      <div class="toggle on" id="cfg-pipeline-skip-existing" onclick="toggleSwitch(this)"></div>
-    </div>
-    <div class="cfg-row">
-      <label>强制重新处理</label>
-      <div class="toggle" id="cfg-pipeline-force-reprocess" onclick="toggleSwitch(this)"></div>
-    </div>
-    <div class="cfg-row">
-      <label>安静运行时输出</label>
-      <div class="toggle" id="cfg-pipeline-quiet-runtime-output" onclick="toggleSwitch(this)"></div>
-    </div>
-    <div class="cfg-row">
-      <label>成功后清理中间文件</label>
-      <div class="toggle on" id="cfg-pipeline-cleanup-intermediate-files-after-success" onclick="toggleSwitch(this)"></div>
-    </div>
-    <div class="cfg-row">
-      <label>YouTube 定时发布延迟（小时）</label>
-      <input type="number" id="cfg-pipeline-youtube-schedule-after-hours" min="1" value="24">
-    </div>
-    <div class="cfg-row">
-      <label>YouTube 每日发布上限</label>
-      <input type="number" id="cfg-pipeline-youtube-daily-publish-limit" min="1" value="3">
+      <div class="hint" style="min-width:auto;line-height:1.7">
+        流水线行为配置（降噪 / TG 缓存 / 跳过已存在 / 强制重新处理 / YouTube 定时发布延迟与每日上限等）统一在
+        <b>网页管理系统 → 全局设置 / 频道配置</b> 中维护，中继按需实时读取，不再保存副本。<br>
+        卡住任务超时判定依据 Worker 每 60 秒续约的心跳，默认 15 分钟无心跳即重新入队。
+      </div>
     </div>
 
     <div class="save-bar">
@@ -2580,22 +2735,10 @@ async function loadConfig(){
     document.getElementById('cfg-worker-pipeline-slots').value = d.worker_pipeline_slots ?? 0;
     document.getElementById('cfg-worker-test-slots').value = d.worker_test_slots ?? 0;
     document.getElementById('cfg-check-interval').value = d.check_interval ?? 15;
-    document.getElementById('cfg-stuck-timeout-m').value = d.stuck_timeout_m ?? 1440;
+    document.getElementById('cfg-stuck-timeout-m').value = d.stuck_timeout_m ?? 15;
     document.getElementById('cfg-cleanup-interval').value = d.cleanup_interval ?? 600;
     // 布尔字段
-    setToggle('cfg-pipeline-enable-deepfilter', d.pipeline_enable_deepfilter);
-    setToggle('cfg-pipeline-enable-tg-audio-cache', d.pipeline_enable_tg_audio_cache);
-    setToggle('cfg-pipeline-only-tg-cached-books', d.pipeline_only_tg_cached_books);
-    setToggle('cfg-pipeline-tg-serial-download', d.pipeline_tg_serial_download);
-    setToggle('cfg-pipeline-skip-existing', d.pipeline_skip_existing);
-    setToggle('cfg-pipeline-force-reprocess', d.pipeline_force_reprocess);
-    setToggle('cfg-pipeline-quiet-runtime-output', d.pipeline_quiet_runtime_output);
-    setToggle('cfg-pipeline-cleanup-intermediate-files-after-success', d.pipeline_cleanup_intermediate_files_after_success);
     setToggle('cfg-scheduler-random-worker', d.scheduler_random_worker);
-    // pipeline 数值
-    document.getElementById('cfg-pipeline-tg-download-interval-seconds').value = d.pipeline_tg_download_interval_seconds ?? 3;
-    document.getElementById('cfg-pipeline-youtube-schedule-after-hours').value = d.pipeline_youtube_schedule_after_hours ?? 24;
-    document.getElementById('cfg-pipeline-youtube-daily-publish-limit').value = d.pipeline_youtube_daily_publish_limit ?? 3;
   }catch(e){console.error('loadConfig error:', e)}
 }
 function setToggle(id, val){
@@ -2612,20 +2755,9 @@ async function saveConfig(){
     worker_pipeline_slots: parseInt(document.getElementById('cfg-worker-pipeline-slots').value) || 0,
     worker_test_slots: parseInt(document.getElementById('cfg-worker-test-slots').value) || 0,
     check_interval: parseInt(document.getElementById('cfg-check-interval').value) || 15,
-    stuck_timeout_m: parseInt(document.getElementById('cfg-stuck-timeout-m').value) || 1440,
+    stuck_timeout_m: parseInt(document.getElementById('cfg-stuck-timeout-m').value) || 15,
     cleanup_interval: parseInt(document.getElementById('cfg-cleanup-interval').value) || 600,
-    pipeline_enable_deepfilter: getToggle('cfg-pipeline-enable-deepfilter'),
-    pipeline_enable_tg_audio_cache: getToggle('cfg-pipeline-enable-tg-audio-cache'),
-    pipeline_only_tg_cached_books: getToggle('cfg-pipeline-only-tg-cached-books'),
-    pipeline_tg_serial_download: getToggle('cfg-pipeline-tg-serial-download'),
-    pipeline_tg_download_interval_seconds: parseInt(document.getElementById('cfg-pipeline-tg-download-interval-seconds').value) || 3,
-    pipeline_skip_existing: getToggle('cfg-pipeline-skip-existing'),
-    pipeline_force_reprocess: getToggle('cfg-pipeline-force-reprocess'),
-    pipeline_quiet_runtime_output: getToggle('cfg-pipeline-quiet-runtime-output'),
-    pipeline_cleanup_intermediate_files_after_success: getToggle('cfg-pipeline-cleanup-intermediate-files-after-success'),
     scheduler_random_worker: getToggle('cfg-scheduler-random-worker'),
-    pipeline_youtube_schedule_after_hours: parseInt(document.getElementById('cfg-pipeline-youtube-schedule-after-hours').value) || 24,
-    pipeline_youtube_daily_publish_limit: parseInt(document.getElementById('cfg-pipeline-youtube-daily-publish-limit').value) || 3,
   };
   try{
     const r = await fetch(API+'/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});

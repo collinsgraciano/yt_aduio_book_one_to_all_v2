@@ -4,11 +4,11 @@
 - 选空闲测试 Worker → 转发请求 → 透传响应
 - 不导入 pipeline，不获取串行锁，不消耗 VPS 算力
 
-测试 Worker URL 配置：
-  1. global_settings 表的 HF_TEST_WORKER_URLS 键
-  2. 环境变量 HF_TEST_WORKER_URLS（逗号分隔）
+Worker 地址唯一数据源：VPS 中继 GET /api/worker-urls（由中继面板「Worker 地址」维护）。
+仅在中继不可用时回退读取旧配置（global_settings.HF_TEST_WORKER_URLS / 环境变量），
+避免与中继面板重复维护两份地址列表。
 
-VPS 中继地址（用于 Worker 健康检查 fallback 等）：
+VPS 中继地址：
   1. global_settings 表的 VPS_RELAY_URL 键
   2. 环境变量 VPS_RELAY_URL
 """
@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import os
 import logging
+import threading
+import time
 
 import requests
 from fastapi import APIRouter
@@ -43,20 +45,58 @@ _HEALTH_TIMEOUT = 8
 # 配置读取
 # ═══════════════════════════════════════════════════════════
 
-def _get_test_worker_urls() -> list[str]:
-    """获取测试 Worker URL 列表（global_settings 优先，环境变量兜底）。"""
+_worker_urls_cache: dict = {"urls": [], "ts": 0.0}
+_worker_urls_lock = threading.Lock()
+_WORKER_URLS_CACHE_TTL = 10.0
+
+
+def _normalize_worker_urls(items) -> list[str]:
     urls: list[str] = []
-    try:
-        from ..services.config_service import get_global_setting
-        raw = get_global_setting("HF_TEST_WORKER_URLS") or ""
-        if raw:
-            urls = [u.strip() for u in raw.split(",") if u.strip()]
-    except Exception:
-        pass
-    if not urls:
-        raw = os.environ.get("HF_TEST_WORKER_URLS", "")
-        urls = [u.strip() for u in raw.split(",") if u.strip()]
+    for item in items or []:
+        url = str(item or "").strip().rstrip("/")
+        if url and url not in urls:
+            urls.append(url)
     return urls
+
+
+def _get_test_worker_urls(force: bool = False) -> list[str]:
+    """获取 Worker URL 列表（中继 /api/worker-urls 唯一数据源，短缓存）。"""
+    now = time.monotonic()
+    with _worker_urls_lock:
+        if not force and (now - _worker_urls_cache["ts"]) < _WORKER_URLS_CACHE_TTL:
+            return list(_worker_urls_cache["urls"])
+
+    urls: list[str] = []
+    relay_url = _get_vps_relay_url()
+    if relay_url:
+        try:
+            resp = requests.get(
+                f"{relay_url}/api/worker-urls",
+                timeout=5,
+                headers=relay_auth_headers(),
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                urls = _normalize_worker_urls(data.get("worker_urls") if isinstance(data, dict) else [])
+        except Exception as e:
+            logger.debug("从中继获取 Worker 地址失败: %s", e)
+
+    if not urls:
+        # 兼容旧部署兜底：仅在中继不可用/未返回时读取遗留配置
+        raw = ""
+        try:
+            from ..services.config_service import get_global_setting
+            raw = get_global_setting("HF_TEST_WORKER_URLS") or ""
+        except Exception:
+            pass
+        if not raw:
+            raw = os.environ.get("HF_TEST_WORKER_URLS", "")
+        urls = _normalize_worker_urls(raw.split(",") if raw else [])
+
+    with _worker_urls_lock:
+        _worker_urls_cache["urls"] = list(urls)
+        _worker_urls_cache["ts"] = time.monotonic()
+    return list(urls)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -78,7 +118,7 @@ def _pick_idle_test_worker() -> tuple[str | None, str]:
     """选取一个空闲的测试 Worker，返回 (worker_url, message)。"""
     urls = _get_test_worker_urls()
     if not urls:
-        return None, "未配置 HF 测试 Worker URL（请在全局设置中配置 HF_TEST_WORKER_URLS）"
+        return None, "未配置 HF Worker 地址（请在中继面板维护 Worker 地址列表）"
 
     for url in urls:
         health = _check_worker_health(url)

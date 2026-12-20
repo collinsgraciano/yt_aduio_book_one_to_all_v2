@@ -63,7 +63,7 @@
         <div class="form-check form-switch mb-3">
             <input class="form-check-input" type="checkbox" id="use-hf">
             <label class="form-check-label" for="use-hf"><i class="bi bi-cloud-arrow-up"></i> 使用 HF 外包执行（远程 Worker）</label>
-            <small class="text-muted d-block">启用后将请求转发到 HF 测试 Worker，不消耗本机算力。需在全局设置中配置 <code>HF_TEST_WORKER_URLS</code></small>
+            <small class="text-muted d-block">启用后将请求转发到 HF 测试 Worker，不消耗本机算力。Worker 地址由中继面板统一维护（<code>/api/worker-urls</code>）</small>
         </div>
         <button class="btn btn-success" id="btn-run" onclick="runTest()">
             <i class="bi bi-play-fill"></i> 运行测试

@@ -607,6 +607,7 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
                     result.upload_ready = bool(result.youtube_url)
             except Exception as e:
                 log.error("[%s] YouTube 上传异常: %s", book_name, e)
+                result.error = str(e) if str(e).startswith("YouTube 上传失败") else f"YouTube 上传失败: {e}"
         else:
             log.warning("[%s] 缺少可上传的 MP4，跳过 YouTube 上传。", book_name)
 
@@ -634,6 +635,7 @@ def build_part_result_record(part_plan, part_state):
         "youtube_title": part_state.get("youtube_title", ""),
         "playlist_item_id": part_state.get("playlist_item_id", ""),
         "status": part_state.get("status", "pending"),
+        "last_stage": part_state.get("last_stage", ""),
         "error": part_state.get("error", ""),
     }
 
@@ -983,19 +985,89 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
             if upload_result:
                 log.info("[%s] Split part %d/%d reuses a saved YouTube upload receipt.", book_name, part_index, part_count)
             else:
-                upload_result = upload_to_youtube_detailed(
-                    video_path=part_state["video_path"],
-                    title=final_title,
-                    description=final_desc,
-                    tags=final_tags,
-                    cover_path=result.cover_image_path,
-                    channel_name=channel,
-                    privacy_status=privacy,
-                    category_id=cat_id,
-                    schedule_after_hours=sched_hours,
-                )
-            if not upload_result:
-                raise RuntimeError("YouTube upload did not complete")
+                max_upload_attempts = 3
+                upload_retry_backoffs = [10, 30]
+                last_upload_error = None
+                upload_result = {}
+                for attempt in range(1, max_upload_attempts + 1):
+                    # 重试前先按标题查一次频道：若上一次请求实际已上传成功但响应丢失，直接复用，避免重复上传
+                    if attempt > 1 and not force_reprocess:
+                        try:
+                            recovered_match = find_existing_channel_video_by_exact_title(
+                                channel, final_title, force_refresh=True
+                            )
+                        except Exception as lookup_err:
+                            log.warning(
+                                "[%s] 分片 %d/%d 重试前查询频道已上传视频失败: %s",
+                                book_name,
+                                part_index,
+                                part_count,
+                                lookup_err,
+                            )
+                            recovered_match = {}
+                        if recovered_match:
+                            upload_result = {
+                                "video_id": str(recovered_match.get("video_id") or ""),
+                                "youtube_url": str(recovered_match.get("youtube_url") or ""),
+                                "uploaded_at": str(recovered_match.get("uploaded_at") or ""),
+                                "title": str(recovered_match.get("title") or final_title),
+                                "publish_at": str(recovered_match.get("publish_at") or ""),
+                                "schedule_reason": str(
+                                    recovered_match.get("schedule_reason") or "existing_title_match"
+                                ),
+                            }
+                            log.info(
+                                "[%s] 分片 %d/%d 重试前检测到频道内已存在同标题视频，直接复用: %s",
+                                book_name,
+                                part_index,
+                                part_count,
+                                upload_result.get("youtube_url"),
+                            )
+                            last_upload_error = None
+                            break
+                    try:
+                        upload_result = upload_to_youtube_detailed(
+                            video_path=part_state["video_path"],
+                            title=final_title,
+                            description=final_desc,
+                            tags=final_tags,
+                            cover_path=result.cover_image_path,
+                            channel_name=channel,
+                            privacy_status=privacy,
+                            category_id=cat_id,
+                            schedule_after_hours=sched_hours,
+                        )
+                        last_upload_error = None if upload_result else RuntimeError("YouTube 上传未返回结果")
+                    except Exception as upload_err:
+                        upload_result = {}
+                        last_upload_error = upload_err
+                        log.error(
+                            "[%s] 分片 %d/%d 第 %d/%d 次上传 YouTube 失败: %s",
+                            book_name,
+                            part_index,
+                            part_count,
+                            attempt,
+                            max_upload_attempts,
+                            upload_err,
+                        )
+                    if upload_result:
+                        break
+                    if attempt < max_upload_attempts:
+                        wait_seconds = upload_retry_backoffs[min(attempt - 1, len(upload_retry_backoffs) - 1)]
+                        log.warning(
+                            "[%s] 分片 %d/%d 将在 %d 秒后重试上传（%d/%d）...",
+                            book_name,
+                            part_index,
+                            part_count,
+                            wait_seconds,
+                            attempt,
+                            max_upload_attempts,
+                        )
+                        time.sleep(wait_seconds)
+                if not upload_result:
+                    raise RuntimeError(
+                        f"YouTube 上传失败: 分片上传重试 {max_upload_attempts} 次仍未成功: {last_upload_error}"
+                    )
 
             persist_youtube_upload_receipt(
                 upload_receipt_path,
@@ -1033,13 +1105,18 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
 
         return build_part_result_record(part_plan, part_state)
     except Exception as e:
+        stage = str(part_state.get("last_stage") or "").strip() or "unknown"
+        detail = str(e).strip() or e.__class__.__name__
+        if not detail.startswith("分片 "):
+            detail = f"分片 {part_index}/{part_count} 失败（阶段: {stage}）: {detail}"
+        detail = detail[:2000]
         part_state["status"] = "failed"
-        part_state["error"] = str(e)
+        part_state["error"] = detail
         state["last_stage"] = f"part_{part_index}_failed"
-        state["last_error"] = str(e)
+        state["last_error"] = detail
         state_ref = save_split_processing_state(book_record, state)
         result.state_path = state_ref
-        raise
+        raise RuntimeError(detail) from e
 
 
 # ---------------------------------------------------------------------------
@@ -1111,9 +1188,10 @@ def process_split_book(result, book_record, book_data, chapters_sorted, book_dir
     elif state.get("status") == "completed" and playlist_required and not playlist_completed:
         log.info("[%s] 检测到分片上传已完成但播放列表尚未补齐，将继续恢复 playlist。", book_name)
 
+    part_failures = []
     for part_plan in split_plan.get("parts", []):
         part_state = get_split_part_state(state, part_plan["part_index"]) or {}
-        if part_state.get("status") == "completed":
+        if _split_part_is_completed(part_state):
             continue
 
         try:
@@ -1129,56 +1207,85 @@ def process_split_book(result, book_record, book_data, chapters_sorted, book_dir
                 book_name,
                 category,
             )
+            if getattr(result, "stop_requested", False):
+                break
         except Exception as e:
-            result.error = str(e)
-            break
+            err_text = str(e).strip() or e.__class__.__name__
+            part_failures.append((part_plan.get("part_index"), err_text))
+            log.error(
+                "[%s] 分片 %s/%s 处理失败，记录后继续处理其余分片: %s",
+                book_name,
+                part_plan.get("part_index"),
+                result.part_count,
+                err_text,
+            )
+            if getattr(result, "stop_requested", False):
+                break
+            continue
 
     state = reload_split_processing_state(book_record, fallback_state=state, book_name=book_name)
     sync_result_from_split_state(result, state, split_plan)
 
     if result.completed_part_count >= result.part_count:
         if playlist_required:
-            try:
-                playlist_state = get_split_playlist_state(state)
-                playlist_state["status"] = "syncing"
-                state["pending_resume"] = True
-                state["last_stage"] = "playlist_pending"
-                state_ref = save_split_processing_state(book_record, state)
-                result.state_path = state_ref
+            playlist_state = get_split_playlist_state(state)
+            playlist_state["status"] = "syncing"
+            state["pending_resume"] = True
+            state["last_stage"] = "playlist_pending"
+            state_ref = save_split_processing_state(book_record, state)
+            result.state_path = state_ref
 
-                sync_split_playlist(result, state, split_plan, book_record, book_name)
-                state = reload_split_processing_state(book_record, fallback_state=state, book_name=book_name)
-                sync_result_from_split_state(result, state, split_plan)
-                if not bool(getattr(result, "playlist_completed", False)):
+            playlist_attempts = 3
+            playlist_backoffs = [10, 30]
+            last_playlist_error = ""
+            for attempt in range(1, playlist_attempts + 1):
+                try:
+                    sync_split_playlist(result, state, split_plan, book_record, book_name)
+                    state = reload_split_processing_state(book_record, fallback_state=state, book_name=book_name)
+                    sync_result_from_split_state(result, state, split_plan)
+                    if bool(getattr(result, "playlist_completed", False)):
+                        last_playlist_error = ""
+                        break
                     playlist_state = get_split_playlist_state(state)
-                    incomplete_error = (
+                    last_playlist_error = (
                         "Playlist sync returned without completion: "
                         f"playlist_id={str(playlist_state.get('playlist_id') or '')} "
                         f"playlist_status={str(playlist_state.get('status') or '')} "
                         f"playlist_url={str(playlist_state.get('playlist_url') or '')} "
                         f"ordered_video_ids={[item.get('video_id') for item in build_ordered_split_video_records(state, split_plan)]}"
                     )
-                    playlist_state["status"] = "failed"
-                    playlist_state["last_error"] = incomplete_error
-                    state["pending_resume"] = True
-                    state["last_stage"] = "playlist_failed"
-                    state["last_error"] = incomplete_error
-                    state_ref = save_split_processing_state(book_record, state)
-                    result.state_path = state_ref
-                    result.pending_resume = True
-                    result.error = incomplete_error
-                    return result
-            except Exception as e:
+                except Exception as e:
+                    state = reload_split_processing_state(book_record, fallback_state=state, book_name=book_name)
+                    sync_result_from_split_state(result, state, split_plan)
+                    last_playlist_error = str(e).strip() or e.__class__.__name__
+                log.error(
+                    "[%s] 播放列表同步第 %d/%d 次失败: %s",
+                    book_name,
+                    attempt,
+                    playlist_attempts,
+                    last_playlist_error,
+                )
+                if attempt < playlist_attempts:
+                    wait_seconds = playlist_backoffs[min(attempt - 1, len(playlist_backoffs) - 1)]
+                    log.warning(
+                        "[%s] 播放列表同步将在 %d 秒后重试（%d/%d）...",
+                        book_name,
+                        wait_seconds,
+                        attempt,
+                        playlist_attempts,
+                    )
+                    time.sleep(wait_seconds)
+            if not bool(getattr(result, "playlist_completed", False)):
                 playlist_state = get_split_playlist_state(state)
                 playlist_state["status"] = "failed"
-                playlist_state["last_error"] = str(e)
+                playlist_state["last_error"] = last_playlist_error
                 state["pending_resume"] = True
                 state["last_stage"] = "playlist_failed"
-                state["last_error"] = str(e)
+                state["last_error"] = last_playlist_error
                 state_ref = save_split_processing_state(book_record, state)
                 result.state_path = state_ref
                 result.pending_resume = True
-                result.error = str(e)
+                result.error = last_playlist_error
                 return result
 
         state["pending_resume"] = False
@@ -1203,8 +1310,26 @@ def process_split_book(result, book_record, book_data, chapters_sorted, book_dir
                 f"playlist_url={str(playlist_state.get('playlist_url') or '')} "
                 f"completed_part_count={result.completed_part_count}/{result.part_count}"
             )
+    elif not result.stop_requested:
+        remaining_details = []
+        for part_plan in split_plan.get("parts", []):
+            ps = get_split_part_state(state, part_plan["part_index"]) or {}
+            if _split_part_is_completed(ps):
+                continue
+            ps_stage = str(ps.get("last_stage") or "").strip()
+            ps_error = str(ps.get("error") or "").strip() or "未完成"
+            if len(ps_error) > 600:
+                ps_error = ps_error[:600] + "..."
+            stage_label = f"（阶段: {ps_stage}）" if ps_stage else ""
+            remaining_details.append(
+                f"part {part_plan['part_index']}/{result.part_count}{stage_label}: {ps_error}"
+            )
+        result.error = (
+            f"长音频分片尚未全部上传完成（已完成 {result.completed_part_count}/{result.part_count}）；"
+            + "；".join(remaining_details)
+        )[:4000]
     elif not result.error:
-        result.error = "长音频分片处理中断，已记录进度，等待下次续跑"
+        result.error = "用户手动停止"
 
     return result
 

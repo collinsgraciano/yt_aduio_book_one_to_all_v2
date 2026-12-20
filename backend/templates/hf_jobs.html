@@ -172,7 +172,7 @@ async function loadTestWorkers(force = false) {
         const data = await api('/api/tests-hf/workers' + (force ? '?force=true' : ''));
         const workers = data.workers || [];
         if (workers.length === 0) {
-            area.innerHTML = '<p class="text-muted mb-0">未配置测试 Worker（请在全局设置中配置 <code>HF_TEST_WORKER_URLS</code>）</p>';
+            area.innerHTML = '<p class="text-muted mb-0">未配置 Worker（请在中继面板维护 Worker 地址）</p>';
             return;
         }
         let html = `<p class="small text-muted mb-2">在线 ${data.online}/${data.total}，流水线空闲 ${data.pipeline_idle ?? '-'}，测试槽位空闲 ${data.idle} <a href="javascript:void(0)" onclick="loadTestWorkers(true)" class="ms-1">刷新</a></p>`;
