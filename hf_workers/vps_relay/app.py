@@ -60,6 +60,9 @@ _runtime_config: dict = {
     "cleanup_interval": CLEANUP_INTERVAL,
     "web_password": WEB_PASSWORD,
     "scheduler_random_worker": True,  # 随机选择空闲 Worker 分配任务
+    # ── Worker 槽位配置（分发给 HF Worker，动态生效；0 = 跟随 Worker 自身环境变量）──
+    "worker_pipeline_slots": int(os.environ.get("WORKER_PIPELINE_SLOTS", "0")),
+    "worker_test_slots": int(os.environ.get("WORKER_TEST_SLOTS", "0")),
     # ── 流水线配置覆盖（分发给 HF Worker）──
     "pipeline_enable_deepfilter": False,        # TG 缓存模式跳过降噪
     "pipeline_enable_tg_audio_cache": True,
@@ -1338,6 +1341,18 @@ def pipeline_config():
     return jsonify(config)
 
 
+@app.route("/api/worker-slots", methods=["GET"])
+def worker_slots():
+    """分发 Worker 槽位上限配置（HF Worker 定时拉取，动态调整并发槽位）。
+
+    返回 0 表示「跟随 Worker 自身环境变量」，Worker 收到 0 时不修改当前上限。
+    """
+    return jsonify({
+        "pipeline_slots": _clamp_slots(_cfg("worker_pipeline_slots", 0)),
+        "test_slots": _clamp_slots(_cfg("worker_test_slots", 0)),
+    })
+
+
 @app.route("/api/test-config", methods=["GET"])
 def test_config():
     """分发测试实验配置（测试 Worker 拉取）。"""
@@ -1575,9 +1590,9 @@ def _scheduler_loop():
             _scheduler_runtime["last_pending"] = pending
 
             if pending > 0:
-                # 检查所有 Worker 健康状态，收集空闲 Worker
+                # 检查所有 Worker 健康状态，收集空闲 Worker 及其空闲槽位数
                 worker_urls = _cfg("worker_urls") or []
-                free_workers = []
+                free_workers: list[tuple[str, int]] = []  # [(url, free_slots)]
                 for url in worker_urls:
                     if _scheduler_stop.is_set():
                         break
@@ -1587,25 +1602,29 @@ def _scheduler_loop():
                     free = int(health.get("free_slots", 0) or 0)
                     if free <= 0:
                         continue
-                    free_workers.append(url)
+                    free_workers.append((url, free))
 
                 if free_workers:
-                    # 随机或顺序选择一个空闲 Worker
+                    # 随机或顺序遍历空闲 Worker
                     if _cfg("scheduler_random_worker", True) and len(free_workers) > 1:
                         import random
-                        target_url = random.choice(free_workers)
-                    else:
-                        target_url = free_workers[0]
-
-                    if _trigger_worker_process(target_url):
-                        logger.info("[调度] 触发 Worker %s 认领任务 (pending=%d, 空闲=%d)", target_url, pending, len(free_workers))
-                        trig_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        _scheduler_runtime["last_trigger_ts"] = time.time()
-                        _scheduler_runtime["last_trigger_str"] = trig_str
-                        _scheduler_runtime["last_trigger_worker"] = target_url
-                        _scheduler_runtime["trigger_count"] += 1
-                        # 触发后短暂等待，避免同时触发多个
-                        time.sleep(2)
+                        random.shuffle(free_workers)
+                    remaining = pending
+                    for url, free in free_workers:
+                        if remaining <= 0 or _scheduler_stop.is_set():
+                            break
+                        # 一个 Worker 可能有多个空闲槽位：逐个触发，每次认领 1 个任务
+                        for _ in range(min(free, remaining)):
+                            if not _trigger_worker_process(url):
+                                break
+                            remaining -= 1
+                            logger.info("[调度] 触发 Worker %s 认领任务 (pending=%d, 该Worker空闲=%d, 剩余=%d)", url, pending, free, remaining)
+                            trig_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            _scheduler_runtime["last_trigger_ts"] = time.time()
+                            _scheduler_runtime["last_trigger_str"] = trig_str
+                            _scheduler_runtime["last_trigger_worker"] = url
+                            _scheduler_runtime["trigger_count"] += 1
+                            time.sleep(1)
 
         except Exception as e:
             logger.error("[调度] 循环异常: %s", e)
@@ -1698,7 +1717,20 @@ _INT_KEYS = {
     "pipeline_tg_download_interval_seconds",
     "pipeline_youtube_schedule_after_hours",
     "pipeline_youtube_daily_publish_limit",
+    "worker_pipeline_slots", "worker_test_slots",
 }
+
+# 槽位配置合法范围（0 = 跟随 Worker 环境变量，1~16 = 显式上限）
+_WORKER_SLOT_KEYS = {"worker_pipeline_slots", "worker_test_slots"}
+_SLOTS_MAX = 16
+
+
+def _clamp_slots(val) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(_SLOTS_MAX, n))
 
 
 @app.route("/api/config", methods=["GET", "POST"])
@@ -1737,9 +1769,12 @@ def api_config():
             continue
         if key in _INT_KEYS:
             try:
-                _set_cfg(key, int(val))
+                ival = int(val)
             except (ValueError, TypeError):
-                pass
+                continue
+            if key in _WORKER_SLOT_KEYS:
+                ival = _clamp_slots(ival)
+            _set_cfg(key, ival)
             continue
         # 其他字段直接写入
         _set_cfg(key, val)
@@ -2249,6 +2284,16 @@ th{background:#252836;color:#8b8dff}
   <h2>⚙️ 配置管理</h2>
   <div id="config-form">
 
+    <div class="cfg-section-title">Worker 槽位配置（动态生效，约 30 秒内同步到全部 Worker，无需重启）</div>
+    <div class="cfg-row">
+      <label>每 Worker 流水线槽位（0=跟随环境变量，1~16）</label>
+      <input type="number" id="cfg-worker-pipeline-slots" min="0" max="16" value="0">
+    </div>
+    <div class="cfg-row">
+      <label>每 Worker 测试槽位（0=跟随环境变量，1~16）</label>
+      <input type="number" id="cfg-worker-test-slots" min="0" max="16" value="0">
+    </div>
+
     <div class="cfg-section-title">中继自身配置</div>
     <div class="cfg-row">
       <label>Worker URLs</label>
@@ -2532,6 +2577,8 @@ async function loadConfig(){
     // 敏感字段
     document.getElementById('cfg-web-password').value = d.web_password || '';
     // 数值字段
+    document.getElementById('cfg-worker-pipeline-slots').value = d.worker_pipeline_slots ?? 0;
+    document.getElementById('cfg-worker-test-slots').value = d.worker_test_slots ?? 0;
     document.getElementById('cfg-check-interval').value = d.check_interval ?? 15;
     document.getElementById('cfg-stuck-timeout-m').value = d.stuck_timeout_m ?? 1440;
     document.getElementById('cfg-cleanup-interval').value = d.cleanup_interval ?? 600;
@@ -2562,6 +2609,8 @@ async function saveConfig(){
   const data = {
     worker_urls: document.getElementById('cfg-worker-urls').value,
     web_password: document.getElementById('cfg-web-password').value,
+    worker_pipeline_slots: parseInt(document.getElementById('cfg-worker-pipeline-slots').value) || 0,
+    worker_test_slots: parseInt(document.getElementById('cfg-worker-test-slots').value) || 0,
     check_interval: parseInt(document.getElementById('cfg-check-interval').value) || 15,
     stuck_timeout_m: parseInt(document.getElementById('cfg-stuck-timeout-m').value) || 1440,
     cleanup_interval: parseInt(document.getElementById('cfg-cleanup-interval').value) || 600,

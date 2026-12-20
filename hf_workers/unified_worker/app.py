@@ -155,6 +155,55 @@ _test_slots_in_use = 0
 _test_current_job: dict | None = None
 _test_current_progress: str = ""
 
+# 运行时槽位上限（可由中继 /api/worker-slots 动态调整，无需重启）
+_pipeline_slots_limit = PIPELINE_SLOTS
+_test_slots_limit = TEST_SLOTS
+_SLOTS_MIN, _SLOTS_MAX = 1, 16
+_SLOTS_SYNC_INTERVAL_S = 30
+
+
+def _apply_slot_limits(pipeline_slots=None, test_slots=None) -> tuple[int, int]:
+    """更新槽位上限（线程安全）。
+
+    传入 None 或 <=0 表示「不修改」（跟随 Worker 自身环境变量）。
+    返回更新后的 (流水线上限, 测试上限)。
+    """
+    global _pipeline_slots_limit, _test_slots_limit
+    with _lock:
+        if pipeline_slots is not None:
+            try:
+                n = int(pipeline_slots)
+            except (TypeError, ValueError):
+                n = 0
+            if n > 0:
+                _pipeline_slots_limit = max(_SLOTS_MIN, min(_SLOTS_MAX, n))
+        if test_slots is not None:
+            try:
+                n = int(test_slots)
+            except (TypeError, ValueError):
+                n = 0
+            if n > 0:
+                _test_slots_limit = max(_SLOTS_MIN, min(_SLOTS_MAX, n))
+        return _pipeline_slots_limit, _test_slots_limit
+
+
+def _slots_sync_loop():
+    """定期从中继拉取槽位上限配置并动态应用。"""
+    last: tuple[int, int] | None = None
+    while True:
+        if VPS_RELAY_URL:
+            try:
+                resp = requests.get(f"{VPS_RELAY_URL}/api/worker-slots", timeout=10, headers=_relay_headers())
+                if resp.status_code == 200:
+                    data = resp.json()
+                    limits = _apply_slot_limits(data.get("pipeline_slots"), data.get("test_slots"))
+                    if limits != last:
+                        logger.info("[槽位] 槽位上限同步: 流水线=%d 测试=%d", limits[0], limits[1])
+                        last = limits
+            except Exception as e:
+                logger.debug("[槽位] 同步槽位配置失败: %s", e)
+        time.sleep(_SLOTS_SYNC_INTERVAL_S)
+
 # ═══════════════════════════════════════════════════════════
 # 数据库工具（共享）
 # ═══════════════════════════════════════════════════════════
@@ -756,7 +805,7 @@ def _batch_loop():
     try:
         while not _batch_stop.is_set():
             with _lock:
-                if _pipeline_slots_in_use >= PIPELINE_SLOTS:
+                if _pipeline_slots_in_use >= _pipeline_slots_limit:
                     reserved = False
                 else:
                     _pipeline_slots_in_use += 1
@@ -788,7 +837,7 @@ def _batch_loop():
 
             while not _batch_stop.is_set():
                 with _lock:
-                    if _pipeline_slots_in_use < PIPELINE_SLOTS:
+                    if _pipeline_slots_in_use < _pipeline_slots_limit:
                         break
                 time.sleep(1)
     finally:
@@ -827,20 +876,20 @@ def _execute_test(job_type: str, params: dict, config: dict) -> dict:
 def health():
     """健康检查（VPS 调度器 + 后端转发层共用）。"""
     with _lock:
-        p_free = PIPELINE_SLOTS - _pipeline_slots_in_use
-        t_free = TEST_SLOTS - _test_slots_in_use
+        p_free = _pipeline_slots_limit - _pipeline_slots_in_use
+        t_free = _test_slots_limit - _test_slots_in_use
     return jsonify({
         "ok": True,
         "worker_id": WORKER_ID,
         # 流水线槽位（VPS 调度器检查 free_slots/total_slots）
         "free_slots": max(0, p_free),
-        "total_slots": PIPELINE_SLOTS,
+        "total_slots": _pipeline_slots_limit,
         "batch_running": _batch_running,
         # 测试槽位（后端转发层检查 busy）
         "test_free_slots": max(0, t_free),
-        "test_total_slots": TEST_SLOTS,
-        "busy": _test_slots_in_use >= TEST_SLOTS,
-        "test_busy": _test_slots_in_use >= TEST_SLOTS,
+        "test_total_slots": _test_slots_limit,
+        "busy": _test_slots_in_use >= _test_slots_limit,
+        "test_busy": _test_slots_in_use >= _test_slots_limit,
     })
 
 
@@ -848,8 +897,8 @@ def health():
 def status():
     """详细状态。"""
     with _lock:
-        p_free = PIPELINE_SLOTS - _pipeline_slots_in_use
-        t_free = TEST_SLOTS - _test_slots_in_use
+        p_free = _pipeline_slots_limit - _pipeline_slots_in_use
+        t_free = _test_slots_limit - _test_slots_in_use
     return jsonify({
         "ok": True,
         "worker_id": WORKER_ID,
@@ -857,7 +906,7 @@ def status():
         # 流水线
         "pipeline": {
             "free_slots": max(0, p_free),
-            "total_slots": PIPELINE_SLOTS,
+            "total_slots": _pipeline_slots_limit,
             "current_job": _pipeline_current_job,
             "current_progress": _pipeline_current_progress,
             "batch_running": _batch_running,
@@ -866,7 +915,7 @@ def status():
         # 测试
         "test": {
             "free_slots": max(0, t_free),
-            "total_slots": TEST_SLOTS,
+            "total_slots": _test_slots_limit,
             "current_job": _test_current_job,
             "current_progress": _test_current_progress,
         },
@@ -882,7 +931,7 @@ def process():
     """触发认领并处理一个流水线任务（VPS 调度器调用）。"""
     global _pipeline_slots_in_use, _pipeline_current_job
     with _lock:
-        if _pipeline_slots_in_use >= PIPELINE_SLOTS:
+        if _pipeline_slots_in_use >= _pipeline_slots_limit:
             return jsonify({"ok": False, "error": "流水线槽位已满"}), 409
         _pipeline_slots_in_use += 1
 
@@ -957,7 +1006,7 @@ def run_sync():
         return jsonify({"ok": False, "error": f"未知的测试类型: {job_type}"}), 400
 
     with _lock:
-        if _test_slots_in_use >= TEST_SLOTS:
+        if _test_slots_in_use >= _test_slots_limit:
             return jsonify({"ok": False, "error": "测试槽位已满，请稍后重试"}), 409
         _test_slots_in_use += 1
         _test_current_job = {"job_type": job_type, "channel_name": channel}
@@ -1216,6 +1265,9 @@ if __name__ == "__main__":
 
     # 后台心跳线程：为正在处理的流水线任务续约 heartbeat_at
     threading.Thread(target=_heartbeat_loop, daemon=True, name="heartbeat").start()
+
+    # 后台槽位同步线程：定期从中继拉取槽位上限（动态生效）
+    threading.Thread(target=_slots_sync_loop, daemon=True, name="slots-sync").start()
 
     port = int(os.environ.get("PORT", "7860"))
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
