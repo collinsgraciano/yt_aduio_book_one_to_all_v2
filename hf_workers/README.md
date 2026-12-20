@@ -48,14 +48,13 @@
 
 ### 统一 Worker 设计
 
-流水线 Worker 和测试 Worker 合并为**单个 HF Space**，通过双槽位组隔离资源：
+流水线 Worker 和测试 Worker 合并为**单个 HF Space**，流水线与测试共享统一槽位池：
 
-| 槽位组 | 数量 | 用途 | 调度方式 |
+| 槽位配置 | 默认 | 用途 | 调度方式 |
 |--------|------|------|----------|
-| `PIPELINE_SLOTS` | 默认 2 | 重型流水线任务（TG下载→混音→AI→封装→上传） | 队列认领（异步） |
-| `TEST_SLOTS` | 默认 2 | 轻量测试实验（AI/上传/TG下载/BGM混音） | 同步执行（前端直等） |
+| `WORKER_SLOTS` | 2 | 共享槽位池：重型流水线任务（TG下载→混音→AI→封装→上传）与轻量测试实验（AI/上传/TG下载/BGM混音）共用 | 流水线队列认领 / 测试同步执行 |
 
-两组独立计数，互不阻塞：流水线任务运行时仍可接受测试请求。
+同一槽位池内流水线与测试任务共享全部槽位（默认每台 Worker 2 个并发，3 台共 6 个并发实例）；`WORKER_SLOTS=0` 表示不限制。
 
 ---
 
@@ -68,7 +67,7 @@ hf_workers/
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── unified_worker/       # HF 统一 Worker（部署在 HF Space）
-│   ├── app.py            # Flask 应用：双槽位管理 + 流水线/测试端点
+│   ├── app.py            # Flask 应用：共享槽位池 + 流水线/测试端点
 │   ├── runner.py         # 测试执行器：AI/上传/TG下载/BGM混音
 │   ├── Dockerfile        # 构建上下文为项目根目录
 │   └── requirements.txt
@@ -157,7 +156,7 @@ git push
 ```bash
 # 等待 HF Space 构建完成（约 5-10 分钟），然后：
 curl https://你的用户名-audiobook-worker-1.hf.space/health
-# 应返回: {"ok": true, "worker_id": "hf_xxxx", "free_slots": 2, "test_free_slots": 2, ...}
+# 应返回: {"ok": true, "worker_id": "hf_xxxx", "free_slots": 2, "total_slots": 2, "in_use_slots": 0, ...}
 ```
 
 ### 第三步：配置 VPS 中继的 Worker 地址
@@ -309,8 +308,7 @@ HF Worker → GET VPS:38080/yt-api/<channel>/token
 | `POSTGRES_DSN` | ✅ | PostgreSQL 连接串（HF Space Secrets） |
 | `VPS_RELAY_URL` | ✅ | VPS 中继地址（如 `http://VPS_IP:38080`） |
 | `PORT` | - | 监听端口（HF 默认 7860） |
-| `PIPELINE_SLOTS` | - | 流水线并发槽位数（默认 2；0 = 不限制） |
-| `TEST_SLOTS` | - | 测试并发槽位数（默认 2；0 = 不限制） |
+| `WORKER_SLOTS` | - | 共享槽位池并发上限（默认 2；0 = 不限制；流水线/测试共用） |
 | `OUTPUT_ROOT` | - | 输出目录（默认 `/tmp/output`） |
 | `MUSIC_DIR` | - | BGM 音乐目录（默认 `/data/music`，启动时自动从 HF Datasets 下载） |
 | `MUSIC_ZIP_URL` | - | BGM 音乐 zip 包地址（默认 HF Datasets 上的 `Parisian Breeze.zip`） |

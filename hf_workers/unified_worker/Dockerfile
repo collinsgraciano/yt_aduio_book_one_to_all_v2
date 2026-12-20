@@ -1,9 +1,10 @@
 # ═══════════════════════════════════════════════════════════
 # 统一 Worker Dockerfile — Hugging Face Space 部署
 # ═══════════════════════════════════════════════════════════
-# 合并流水线 Worker + 测试 Worker，通过双槽位组隔离资源：
-#   pipeline_slots: 队列认领，重型任务（TG下载→混音→AI→封装→上传）
-#   test_slots:     同步执行，轻量测试（AI/上传/TG下载/BGM混音）
+# 合并流水线 Worker + 测试 Worker，流水线与测试共享统一槽位池：
+#   WORKER_SLOTS:   共享并发上限（默认 2，0=不限制）
+#   流水线：队列认领，重型任务（TG下载→混音→AI→封装→上传）
+#   测试：  同步执行，轻量测试（AI/上传/TG下载/BGM混音）
 #
 # HF Space 约定：
 #   - 监听 0.0.0.0:7860
@@ -98,8 +99,7 @@ ENV PYTHONUNBUFFERED=1 \
     PORT=7860 \
     OUTPUT_ROOT=/tmp/output \
     MUSIC_DIR=/data/music \
-    PIPELINE_SLOTS=2 \
-    TEST_SLOTS=2 \
+    WORKER_SLOTS=2 \
     DEEP_FILTER_PATH=/opt/deepfilter/deep-filter-0.5.6-x86_64-unknown-linux-musl
 
 EXPOSE 7860

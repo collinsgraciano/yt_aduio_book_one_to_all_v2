@@ -147,8 +147,8 @@ def list_test_workers(force: bool = False):
         for url in urls:
             health = _check_worker_health(url)
             ok = bool(health and health.get("ok"))
-            # 注意：/health 里的 busy 仅代表「测试槽位已占满」，不反映流水线任务；
-            # 流水线是否在跑要看 free_slots/total_slots（0 表示该 Worker 正在跑流水线任务）。
+            # 统一槽位池：free_slots/total_slots 反映流水线+测试共享容量（total_slots=0 表示不限制）。
+            # 流水线是否在跑参考 free_slots/in_use_slots（池内剩余或占用情况）。
             free_slots = health.get("free_slots") if ok else None
             total_slots = health.get("total_slots") if ok else None
             in_use_slots = health.get("in_use_slots") if ok else None

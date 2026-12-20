@@ -53,8 +53,8 @@ YT_OAUTH_DIR = os.environ.get("YT_OAUTH_DIR", "/data/oauth_tokens")
 # 面板配置文件（运行时可修改，不依赖环境变量重启）
 _CONFIG_FILE = os.environ.get("RELAY_CONFIG_FILE", "/data/relay_config.json")
 # 配置迁移版本：v2 = 移除已迁移到后端的 pipeline_* 覆盖键 + 旧默认卡死超时 1440m 迁移为 15m
-# v3 = Worker 槽位 0 语义由「跟随环境变量」改为「不限制」，旧持久化的 0 迁移为新默认 2
-_CONFIG_VERSION = 3
+# v3 = Worker 槽位 0 语义由「跟随环境变量」改为「不限制」；v4 = 流水线/测试槽位合并为统一共享槽位池
+_CONFIG_VERSION = 4
 _DEFAULT_WORKER_SLOTS = 2
 _runtime_config_lock = threading.Lock()
 _runtime_config: dict = {
@@ -67,9 +67,12 @@ _runtime_config: dict = {
     "cleanup_interval": CLEANUP_INTERVAL,
     "web_password": WEB_PASSWORD,
     "scheduler_random_worker": True,  # 随机选择空闲 Worker 分配任务
-    # ── Worker 槽位配置（分发给 HF Worker，动态生效；0 = 不限制，1~16 = 上限，默认 2）──
-    "worker_pipeline_slots": int(os.environ.get("WORKER_PIPELINE_SLOTS", str(_DEFAULT_WORKER_SLOTS))),
-    "worker_test_slots": int(os.environ.get("WORKER_TEST_SLOTS", str(_DEFAULT_WORKER_SLOTS))),
+    # ── Worker 槽位配置（分发给 HF Worker，动态生效；流水线/测试共享同一槽位池）──
+    # 0 = 不限制，1~16 = 并发上限，默认 2（3 台 Worker × 2 = 6 个并发实例）
+    "worker_slots": int(os.environ.get(
+        "WORKER_SLOTS",
+        os.environ.get("WORKER_PIPELINE_SLOTS", str(_DEFAULT_WORKER_SLOTS)),
+    )),
     # 注：流水线行为配置（降噪/TG缓存/强制重跑/YouTube 每日上限等）统一由后端「全局设置」
     # 与频道配置（global_settings / channel_configs）管理，中继不再保存副本，避免双份配置漂移。
 }
@@ -256,7 +259,8 @@ def _load_runtime_config():
 
     - 仅接受当前 _runtime_config 中声明的键（防止旧 pipeline_* 覆盖配置回灌）
     - v1 → v2：旧版持久化的 stuck_timeout_m=1440（旧默认值）迁移为新默认 15 分钟
-    - v2 → v3：Worker 槽位 0 语义由「跟随环境变量」改为「不限制」，旧持久化的 0 迁移为新默认 2
+    - v3 → v4：旧版分设的 worker_pipeline_slots / worker_test_slots 合并为统一共享槽位池 worker_slots；
+      更早的 0（旧语义=跟随 Worker 环境变量，实际默认 1）迁移为新默认 2
     """
     global _runtime_config
     if not os.path.exists(_CONFIG_FILE):
@@ -286,11 +290,18 @@ def _load_runtime_config():
             if str(saved.get("stuck_timeout_m", "")).strip() in ("1440", "1440.0"):
                 _runtime_config["stuck_timeout_m"] = STUCK_TIMEOUT_M
                 migrated_timeout = True
-            if saved_version < 3:
-                for slot_key in ("worker_pipeline_slots", "worker_test_slots"):
-                    if str(_runtime_config.get(slot_key, "")).strip() in ("0", "0.0"):
-                        _runtime_config[slot_key] = _DEFAULT_WORKER_SLOTS
-                        migrated_slots = True
+            if saved_version < 4:
+                legacy = saved.get("worker_pipeline_slots")
+                if legacy is None:
+                    legacy = saved.get("worker_test_slots")
+                try:
+                    lv = int(legacy) if legacy is not None else _DEFAULT_WORKER_SLOTS
+                except (TypeError, ValueError):
+                    lv = _DEFAULT_WORKER_SLOTS
+                if saved_version < 3 and lv == 0:
+                    lv = _DEFAULT_WORKER_SLOTS  # 旧 0=跟随环境变量（默认 1）→ 新默认 2
+                _runtime_config["worker_slots"] = max(0, min(16, lv))
+                migrated_slots = True
             _runtime_config["config_version"] = _CONFIG_VERSION
     if saved_version < _CONFIG_VERSION or dropped:
         logger.info(
@@ -1437,11 +1448,14 @@ def pipeline_config():
 def worker_slots():
     """分发 Worker 槽位上限配置（HF Worker 定时拉取，动态调整并发槽位）。
 
-    返回 0 表示「不限制」（无并发上限），1~16 表示明确上限。
+    流水线与测试共享统一槽位池；slots=0 表示「不限制」（无并发上限），1~16 表示明确上限。
+    pipeline_slots / test_slots 为旧版 Worker 兼容字段（同值）。
     """
+    slots = _clamp_slots(_cfg("worker_slots", _DEFAULT_WORKER_SLOTS))
     return jsonify({
-        "pipeline_slots": _clamp_slots(_cfg("worker_pipeline_slots", _DEFAULT_WORKER_SLOTS)),
-        "test_slots": _clamp_slots(_cfg("worker_test_slots", _DEFAULT_WORKER_SLOTS)),
+        "slots": slots,
+        "pipeline_slots": slots,
+        "test_slots": slots,
     })
 
 
@@ -1904,11 +1918,11 @@ _BOOL_KEYS = {
 # 整数类型字段列表
 _INT_KEYS = {
     "check_interval", "stuck_timeout_m", "cleanup_interval",
-    "worker_pipeline_slots", "worker_test_slots",
+    "worker_slots",
 }
 
 # 槽位配置合法范围（0 = 不限制，1~16 = 明确上限）
-_WORKER_SLOT_KEYS = {"worker_pipeline_slots", "worker_test_slots"}
+_WORKER_SLOT_KEYS = {"worker_slots"}
 _SLOTS_MAX = 16
 
 
@@ -2488,12 +2502,8 @@ th{background:#252836;color:#8b8dff}
 
     <div class="cfg-section-title">Worker 槽位配置（动态生效，约 30 秒内同步到全部 Worker，无需重启）</div>
     <div class="cfg-row">
-      <label>每 Worker 流水线槽位（0=不限制，1~16=上限，默认 2）</label>
-      <input type="number" id="cfg-worker-pipeline-slots" min="0" max="16" value="2">
-    </div>
-    <div class="cfg-row">
-      <label>每 Worker 测试槽位（0=不限制，1~16=上限，默认 2）</label>
-      <input type="number" id="cfg-worker-test-slots" min="0" max="16" value="2">
+      <label>每 Worker 槽位（流水线/测试共享同一槽位池；0=不限制，1~16=上限，默认 2；3 台×2=6 并发实例）</label>
+      <input type="number" id="cfg-worker-slots" min="0" max="16" value="2">
     </div>
 
     <div class="cfg-section-title">中继自身配置</div>
@@ -2600,38 +2610,28 @@ async function loadStatus(){
         const h = w.health || {};
         const det = w.detail || {};
         const ok = h && h.ok;
-        const pTotal = h.total_slots ?? det.pipeline?.total_slots ?? 0;
-        const pFree = h.free_slots ?? det.pipeline?.free_slots ?? 0;
-        const pUnlimited = ok && Number(pTotal) === 0;
-        const pBusy = pUnlimited ? Number(h.in_use_slots ?? det.pipeline?.in_use_slots ?? 0) : pTotal - pFree;
-        const tTotal = h.test_total_slots ?? det.test?.total_slots ?? 0;
-        const tFree = h.test_free_slots ?? det.test?.free_slots ?? 0;
-        const tUnlimited = ok && Number(tTotal) === 0;
-        const tBusy = tUnlimited ? Number(h.test_in_use_slots ?? det.test?.in_use_slots ?? 0) : tTotal - tFree;
+        const total = h.total_slots ?? det.pipeline?.total_slots ?? 0;
+        const free = h.free_slots ?? det.pipeline?.free_slots ?? 0;
+        const unlimited = ok && Number(total) === 0;
+        const inUse = unlimited ? Number(h.in_use_slots ?? det.pipeline?.in_use_slots ?? 0) : total - free;
+        const pInUse = Number(h.pipeline_in_use_slots ?? det.pipeline?.pipeline_in_use_slots ?? 0);
+        const tInUse = Number(h.test_in_use_slots ?? det.test?.test_in_use_slots ?? 0);
         const pJob = det.pipeline?.current_job;
         const pProgress = det.pipeline?.current_progress || '';
         const tJob = det.test?.current_job;
         const tProgress = det.test?.current_progress || '';
         const batchRunning = det.pipeline?.batch_running || h.batch_running || false;
-        // 生成流水线槽位（不限制时不画固定格子）
-        let pSlots = '';
-        if(!pUnlimited){
-          for(let i=0; i<pTotal; i++){
-            const busy = i < pBusy;
-            pSlots += `<div class="slot-box ${busy?'busy':'idle'}">
-              <div class="slot-label">P${i+1} ${busy?'工作中':'空闲'}</div>
-              <div class="slot-info">${busy && pJob ? (pJob.book_name||pJob.book_id||'').substring(0,40) : ''}</div>
-            </div>`;
-          }
-        }
-        // 生成测试槽位（不限制时不画固定格子）
-        let tSlots = '';
-        if(!tUnlimited){
-          for(let i=0; i<tTotal; i++){
-            const busy = i < tBusy;
-            tSlots += `<div class="slot-box ${busy?'busy':'idle'}">
-              <div class="slot-label">T${i+1} ${busy?'工作中':'空闲'}</div>
-              <div class="slot-info">${busy && tJob ? (tJob.test_type||tJob.book_name||'测试中').substring(0,40) : ''}</div>
+        // 统一槽位池（流水线/测试共享，不限制时不画固定格子）
+        let slotsHtml = '';
+        if(!unlimited){
+          for(let i=0; i<total; i++){
+            const busy = i < inUse;
+            const jobTxt = busy
+              ? (i === 0 && pJob ? 'P ' + (pJob.book_name||pJob.book_id||'') : (tJob ? 'T ' + (tJob.test_type||tJob.book_name||'测试中') : (pJob ? 'P ' + (pJob.book_name||pJob.book_id||'') : '')))
+              : '';
+            slotsHtml += `<div class="slot-box ${busy?'busy':'idle'}">
+              <div class="slot-label">S${i+1} ${busy?'工作中':'空闲'}</div>
+              <div class="slot-info">${jobTxt.substring(0,40)}</div>
             </div>`;
           }
         }
@@ -2644,16 +2644,11 @@ async function loadStatus(){
           <div class="url" style="margin-bottom:8px">${w.url}</div>
           ${batchRunning ? '<div style="margin-bottom:8px"><span class="tag processing">批量处理中</span></div>' : ''}
           <div class="slot-group">
-            <div class="slot-group-title">流水线槽位 ${pUnlimited
-              ? '<span class="badge">∞ 不限制</span> <span class="badge" style="color:#4ade80">运行中 ' + pBusy + '</span>'
-              : '<span class="badge">' + pBusy + '/' + pTotal + ' 工作</span> <span class="badge" style="color:#4ade80">' + pFree + ' 空闲</span>'}</div>
-            <div class="slot-grid">${pSlots || (pUnlimited ? '<span style="color:#4ade80;font-size:12px">不限制并发（当前运行 ' + pBusy + ' 个任务）</span>' : '<span style="color:#666;font-size:12px">无槽位</span>')}</div>
-          </div>
-          <div class="slot-group">
-            <div class="slot-group-title">测试槽位 ${tUnlimited
-              ? '<span class="badge">∞ 不限制</span> <span class="badge" style="color:#4ade80">运行中 ' + tBusy + '</span>'
-              : '<span class="badge">' + tBusy + '/' + tTotal + ' 工作</span> <span class="badge" style="color:#4ade80">' + tFree + ' 空闲</span>'}</div>
-            <div class="slot-grid">${tSlots || (tUnlimited ? '<span style="color:#4ade80;font-size:12px">不限制并发（当前运行 ' + tBusy + ' 个任务）</span>' : '<span style="color:#666;font-size:12px">无槽位</span>')}</div>
+            <div class="slot-group-title">槽位（流水线/测试共享） ${unlimited
+              ? '<span class="badge">∞ 不限制</span> <span class="badge" style="color:#4ade80">运行中 ' + inUse + '</span>'
+              : '<span class="badge">' + inUse + '/' + total + ' 工作</span> <span class="badge" style="color:#4ade80">' + free + ' 空闲</span>'}
+              <span class="badge" style="color:#93c5fd">流水线 ${pInUse} · 测试 ${tInUse}</span></div>
+            <div class="slot-grid">${slotsHtml || (unlimited ? '<span style="color:#4ade80;font-size:12px">不限制并发（当前运行 ' + inUse + ' 个任务：流水线 ' + pInUse + ' / 测试 ' + tInUse + '）</span>' : '<span style="color:#666;font-size:12px">无槽位</span>')}</div>
           </div>
           ${(pProgress || tProgress) ? `<div class="worker-detail">
             ${pProgress ? `<div>📋 流水线进度: ${pProgress}</div>` : ''}
@@ -2752,8 +2747,7 @@ async function loadConfig(){
     // 敏感字段
     document.getElementById('cfg-web-password').value = d.web_password || '';
     // 数值字段
-    document.getElementById('cfg-worker-pipeline-slots').value = d.worker_pipeline_slots ?? 2;
-    document.getElementById('cfg-worker-test-slots').value = d.worker_test_slots ?? 2;
+    document.getElementById('cfg-worker-slots').value = d.worker_slots ?? 2;
     document.getElementById('cfg-check-interval').value = d.check_interval ?? 15;
     document.getElementById('cfg-stuck-timeout-m').value = d.stuck_timeout_m ?? 15;
     document.getElementById('cfg-cleanup-interval').value = d.cleanup_interval ?? 600;
@@ -2777,8 +2771,7 @@ async function saveConfig(){
   const data = {
     worker_urls: document.getElementById('cfg-worker-urls').value,
     web_password: document.getElementById('cfg-web-password').value,
-    worker_pipeline_slots: _parseSlotInput('cfg-worker-pipeline-slots', 2),
-    worker_test_slots: _parseSlotInput('cfg-worker-test-slots', 2),
+    worker_slots: _parseSlotInput('cfg-worker-slots', 2),
     check_interval: parseInt(document.getElementById('cfg-check-interval').value) || 15,
     stuck_timeout_m: parseInt(document.getElementById('cfg-stuck-timeout-m').value) || 15,
     cleanup_interval: parseInt(document.getElementById('cfg-cleanup-interval').value) || 600,

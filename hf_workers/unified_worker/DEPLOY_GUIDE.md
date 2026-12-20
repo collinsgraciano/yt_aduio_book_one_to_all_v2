@@ -104,7 +104,8 @@ curl https://你的用户名-audiobook-worker-1.hf.space/health
   "ok": true,
   "worker_id": "hf_xxxx",
   "free_slots": 2,
-  "test_free_slots": 2
+  "total_slots": 2,
+  "in_use_slots": 0
 }
 ```
 
