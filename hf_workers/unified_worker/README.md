@@ -35,8 +35,8 @@ HF Space 远程执行器 — 流水线任务 + 测试实验合一，双槽位隔
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `VPS_RELAY_URL` | - | VPS 中继地址（拉取配置、回调结果） |
-| `PIPELINE_SLOTS` | `1` | 流水线并发槽位数 |
-| `TEST_SLOTS` | `1` | 测试并发槽位数 |
+| `PIPELINE_SLOTS` | `2` | 流水线并发槽位数（0 = 不限制） |
+| `TEST_SLOTS` | `2` | 测试并发槽位数（0 = 不限制） |
 | `OUTPUT_ROOT` | `/tmp/output` | 临时输出目录 |
 | `MUSIC_DIR` | `/data/music` | BGM 音乐缓存目录 |
 | `MUSIC_ZIP_URL` | - | BGM 音乐 zip 包下载地址 |

@@ -52,8 +52,8 @@
 
 | 槽位组 | 数量 | 用途 | 调度方式 |
 |--------|------|------|----------|
-| `PIPELINE_SLOTS` | 默认 1 | 重型流水线任务（TG下载→混音→AI→封装→上传） | 队列认领（异步） |
-| `TEST_SLOTS` | 默认 1 | 轻量测试实验（AI/上传/TG下载/BGM混音） | 同步执行（前端直等） |
+| `PIPELINE_SLOTS` | 默认 2 | 重型流水线任务（TG下载→混音→AI→封装→上传） | 队列认领（异步） |
+| `TEST_SLOTS` | 默认 2 | 轻量测试实验（AI/上传/TG下载/BGM混音） | 同步执行（前端直等） |
 
 两组独立计数，互不阻塞：流水线任务运行时仍可接受测试请求。
 
@@ -157,7 +157,7 @@ git push
 ```bash
 # 等待 HF Space 构建完成（约 5-10 分钟），然后：
 curl https://你的用户名-audiobook-worker-1.hf.space/health
-# 应返回: {"ok": true, "worker_id": "hf_xxxx", "free_slots": 1, "test_free_slots": 1, ...}
+# 应返回: {"ok": true, "worker_id": "hf_xxxx", "free_slots": 2, "test_free_slots": 2, ...}
 ```
 
 ### 第三步：配置 VPS 中继的 Worker 地址
@@ -309,8 +309,8 @@ HF Worker → GET VPS:38080/yt-api/<channel>/token
 | `POSTGRES_DSN` | ✅ | PostgreSQL 连接串（HF Space Secrets） |
 | `VPS_RELAY_URL` | ✅ | VPS 中继地址（如 `http://VPS_IP:38080`） |
 | `PORT` | - | 监听端口（HF 默认 7860） |
-| `PIPELINE_SLOTS` | - | 流水线并发槽位数（默认 1） |
-| `TEST_SLOTS` | - | 测试并发槽位数（默认 1） |
+| `PIPELINE_SLOTS` | - | 流水线并发槽位数（默认 2；0 = 不限制） |
+| `TEST_SLOTS` | - | 测试并发槽位数（默认 2；0 = 不限制） |
 | `OUTPUT_ROOT` | - | 输出目录（默认 `/tmp/output`） |
 | `MUSIC_DIR` | - | BGM 音乐目录（默认 `/data/music`，启动时自动从 HF Datasets 下载） |
 | `MUSIC_ZIP_URL` | - | BGM 音乐 zip 包地址（默认 HF Datasets 上的 `Parisian Breeze.zip`） |

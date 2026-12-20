@@ -98,8 +98,8 @@ ENV PYTHONUNBUFFERED=1 \
     PORT=7860 \
     OUTPUT_ROOT=/tmp/output \
     MUSIC_DIR=/data/music \
-    PIPELINE_SLOTS=1 \
-    TEST_SLOTS=1 \
+    PIPELINE_SLOTS=2 \
+    TEST_SLOTS=2 \
     DEEP_FILTER_PATH=/opt/deepfilter/deep-filter-0.5.6-x86_64-unknown-linux-musl
 
 EXPOSE 7860

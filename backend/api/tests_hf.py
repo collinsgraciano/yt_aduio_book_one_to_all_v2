@@ -151,7 +151,12 @@ def list_test_workers(force: bool = False):
             # 流水线是否在跑要看 free_slots/total_slots（0 表示该 Worker 正在跑流水线任务）。
             free_slots = health.get("free_slots") if ok else None
             total_slots = health.get("total_slots") if ok else None
-            pipeline_busy = (free_slots <= 0) if (ok and free_slots is not None) else None
+            in_use_slots = health.get("in_use_slots") if ok else None
+            if ok and total_slots == 0:
+                # total_slots=0 表示不限制：只要当前有任务在跑就算忙
+                pipeline_busy = (in_use_slots or 0) > 0
+            else:
+                pipeline_busy = (free_slots <= 0) if (ok and free_slots is not None) else None
             workers.append({
                 "url": url,
                 "ok": ok,
@@ -159,6 +164,7 @@ def list_test_workers(force: bool = False):
                 "worker_id": health.get("worker_id", "") if health else "",
                 "free_slots": free_slots,
                 "total_slots": total_slots,
+                "in_use_slots": in_use_slots,
                 "pipeline_busy": pipeline_busy,
                 "batch_running": bool(health.get("batch_running")) if ok else None,
             })
