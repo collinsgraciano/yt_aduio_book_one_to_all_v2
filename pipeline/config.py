@@ -10,10 +10,50 @@
 apply_runtime_config() 通过 globals().update(merged) 写入本模块，
 其它模块用 `from . import config as cfg` + `cfg.MAX_RETRIES` 读取，
 行为与原文件完全一致（运行时读取最新值）。
+
+并发隔离（重要）：
+- unified_worker 在同一进程内用多线程并发处理多个流水线任务；
+- 每个任务调用 apply_runtime_config(job_config) 时，除更新模块全局（作为
+  无线程上下文时的兜底默认值）外，还会写入该线程专属的配置快照；
+- 模块 `__getattribute__` 优先读取当前线程的快照，从而保证
+  PROJECT_FLAG / YOUTUBE_CHANNEL_NAME / YOUTUBE_* 等任务级配置不会在
+  并发任务之间串台（历史上曾因串台导致 A 频道上传的视频被 B 频道做播放列表同步）。
 """
 from __future__ import annotations
 
 import sys
+import threading
+import types
+
+# ---------------------------------------------------------------------------
+# 线程级运行配置（unified_worker 多线程并发任务隔离）
+# ---------------------------------------------------------------------------
+_tls = threading.local()
+
+
+def _current_thread_overrides():
+    return getattr(_tls, "runtime_config", None)
+
+
+class _ConfigModule(types.ModuleType):
+    """配置模块：属性读取优先命中当前线程的配置快照，再回落模块全局默认值。"""
+
+    def __getattribute__(self, name):
+        if not name.startswith("__"):
+            overrides = getattr(_tls, "runtime_config", None)
+            if overrides is not None and name in overrides:
+                return overrides[name]
+        return types.ModuleType.__getattribute__(self, name)
+
+    def __setattr__(self, name, value):
+        # 兼容 `cfg.X = value` / monkeypatch.setattr(cfg, "X", value)：同步写入当前线程快照
+        types.ModuleType.__setattr__(self, name, value)
+        overrides = getattr(_tls, "runtime_config", None)
+        if overrides is not None and name in overrides:
+            overrides[name] = value
+
+
+sys.modules[__name__].__class__ = _ConfigModule
 
 # ---------------------------------------------------------------------------
 # PostgreSQL schema 常量（原文件行 112）
@@ -140,7 +180,11 @@ DEFAULT_RUNTIME_CONFIG = {
 
 
 def apply_runtime_config(runtime_config: dict | None = None):
-    """合并并应用运行配置到本模块全局（对应原文件行 81-93）。"""
+    """合并并应用运行配置（对应原文件行 81-93）。
+
+    并发安全：写入模块全局（作为无任务上下文的辅助线程/本机脚本的兜底默认值）
+    的同时，写入当前线程专属快照；同进程内其它任务线程互不影响。
+    """
     merged = dict(DEFAULT_RUNTIME_CONFIG)
     if runtime_config:
         merged.update(runtime_config)
@@ -152,20 +196,27 @@ def apply_runtime_config(runtime_config: dict | None = None):
         merged["MUSIC_DIR"] = str(merged.get("LOCAL_MUSIC_DIR", "") or "").strip()
 
     globals().update(merged)
+    _tls.runtime_config = dict(merged)
     return merged
 
 
 def set_config(key, value):
-    """回写某个配置项到本模块全局。
+    """回写某个配置项到本模块全局（及当前线程快照）。
 
     对应原文件中大量 `globals()["KEY"] = ...` 的写回操作。
     """
     globals()[key] = value
+    overrides = _current_thread_overrides()
+    if overrides is not None:
+        overrides[key] = value
     return value
 
 
 def get_config(key, default=None):
-    """读取某个配置项（等价于其它模块的 cfg.XXX，但支持动态 key）。"""
+    """读取配置项（等价于其它模块的 cfg.XXX，但支持动态 key；优先读当前线程快照）。"""
+    overrides = _current_thread_overrides()
+    if overrides is not None and key in overrides:
+        return overrides[key]
     return globals().get(key, default)
 
 
@@ -174,7 +225,7 @@ def relay_headers() -> dict:
 
     未配置 RELAY_API_KEY（本机直连模式）时返回空 dict，不影响直连请求。
     """
-    key = str(globals().get("RELAY_API_KEY", "") or "").strip()
+    key = str(get_config("RELAY_API_KEY", "") or "").strip()
     return {"X-Relay-Key": key} if key else {}
 
 
