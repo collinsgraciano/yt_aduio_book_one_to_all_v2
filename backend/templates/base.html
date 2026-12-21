@@ -163,6 +163,46 @@ function extractDuplicateDetail(err) {
     return null;
 }
 
+// 可靠复制文本到剪贴板（HTTPS / localhost 用 Clipboard API；HTTP 非安全上下文回退 execCommand）
+// 注意：execCommand('copy') 必须保持同步执行（不能在 await 之后），且临时 textarea 必须放在
+// 当前打开的 Bootstrap Modal 内部——否则 Modal 的焦点陷阱（focusin）会把焦点抢回弹窗，
+// 导致 textarea 选区丢失、复制到空内容。返回 Promise<boolean>。
+async function copyTextToClipboard(text) {
+    const str = text == null ? '' : String(text);
+    if (!str) return false;
+    // 1) 异步 Clipboard API：仅安全上下文（https / localhost）可用
+    if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+            await navigator.clipboard.writeText(str);
+            return true;
+        } catch (e) { /* 权限被拒或用户手势已失效，继续走同步回退 */ }
+    }
+    // 2) 同步 execCommand 回退
+    const active = document.activeElement;
+    const host = document.querySelector('.modal.show') || document.body;
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.setAttribute('aria-hidden', 'true');
+    ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;opacity:0;pointer-events:none;font-size:12pt;';
+    host.appendChild(ta);
+    let ok = false;
+    try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        try { ta.setSelectionRange(0, ta.value.length); } catch (e) {}
+        ok = document.execCommand('copy');
+    } catch (e) {
+        ok = false;
+    } finally {
+        ta.remove();
+        if (active && typeof active.focus === 'function' && document.contains(active)) {
+            try { active.focus({ preventScroll: true }); } catch (e) {}
+        }
+    }
+    return ok;
+}
+
 function showToast(message, type = 'success') {
     const toast = document.createElement('div');
     const delay = (type === 'danger' || type === 'warning') ? 6000 : 3000;

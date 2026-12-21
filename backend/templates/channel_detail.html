@@ -286,35 +286,23 @@ function _setAuthUrl(url) {
     }
 }
 
-async function _copyText(text) {
-    if (!text) return false;
-    try {
-        if (navigator.clipboard && window.isSecureContext) {
-            await navigator.clipboard.writeText(text);
-            return true;
-        }
-    } catch (e) {}
-    try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.top = '-9999px';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        const ok = document.execCommand('copy');
-        ta.remove();
-        return ok;
-    } catch (e) { return false; }
-}
-
 async function copyAuthUrl() {
     if (!_currentAuthUrl) { showToast('请先获取授权 URL', 'warning'); return; }
-    const ok = await _copyText(_currentAuthUrl);
-    if (ok) showToast('授权 URL 已复制到剪贴板');
-    else showToast('复制失败，请手动选中授权 URL 复制', 'danger');
+    const ok = await copyTextToClipboard(_currentAuthUrl);
+    if (ok) {
+        showToast('授权 URL 已复制到剪贴板');
+    } else {
+        // 兜底：选中弹窗内的 URL 文本，用户可直接 Ctrl+C
+        const link = document.getElementById('auth-url-link');
+        try {
+            const range = document.createRange();
+            range.selectNodeContents(link);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+        } catch (e) {}
+        showToast('复制失败，已选中 URL 文本，请按 Ctrl+C 手动复制', 'danger');
+    }
 }
 
 async function startOAuth() {
