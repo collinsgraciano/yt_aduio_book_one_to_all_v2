@@ -1,5 +1,7 @@
 """频道新建 / 修改时的重复代理、重复描述检测测试。"""
 
+from datetime import datetime
+
 import pytest
 
 from backend.services import channel_service
@@ -15,8 +17,8 @@ def test_format_duplicate_message_lists_all_channels():
 
 
 def test_create_channel_reports_proxy_and_description_duplicates(monkeypatch):
-    proxy_rows = [{"channel_name": "old_proxy"}]
-    desc_rows = [{"channel_name": "old_desc"}]
+    proxy_rows = [{"channel_name": "old_proxy", "created_at": datetime(2026, 1, 2, 3, 4, 5)}]
+    desc_rows = [{"channel_name": "old_desc", "created_at": datetime(2026, 1, 3, 4, 5, 6)}]
 
     def fake_fetch_all(query, params=()):
         text = str(query)
@@ -38,6 +40,7 @@ def test_create_channel_reports_proxy_and_description_duplicates(monkeypatch):
     dups = exc_info.value.duplicates
     assert [c["channel_name"] for c in dups["proxy"]] == ["old_proxy"]
     assert [c["channel_name"] for c in dups["description"]] == ["old_desc"]
+    assert isinstance(dups["proxy"][0]["created_at"], str)
     assert not inserted, "重复时不应执行插入"
 
 

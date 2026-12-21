@@ -156,6 +156,18 @@ _DUP_CHANNEL_COLUMNS = (
 )
 
 
+def _normalize_dup_rows(rows: list[dict]) -> list[dict]:
+    """把 datetime 等字段转为可 JSON 序列化的形式（API 错误详情需直接 JSON 返回）。"""
+    normalized: list[dict] = []
+    for row in rows or []:
+        item = dict(row)
+        created = item.get("created_at")
+        if hasattr(created, "isoformat"):
+            item["created_at"] = created.isoformat()
+        normalized.append(item)
+    return normalized
+
+
 def _find_duplicate_channels(proxy: str = "", description: str = "",
                              exclude_channel: str | None = None) -> dict:
     """查找代理 / 描述重复的频道，返回 {'proxy': [...], 'description': [...]}。"""
@@ -169,11 +181,11 @@ def _find_duplicate_channels(proxy: str = "", description: str = "",
         if exclude_channel:
             cond += " AND channel_name != %s"
             params += (exclude_channel,)
-        duplicates["proxy"] = fetch_all(
+        duplicates["proxy"] = _normalize_dup_rows(fetch_all(
             sql.SQL(f"SELECT {_DUP_CHANNEL_COLUMNS} FROM public.channels "
                     f"WHERE {cond} ORDER BY created_at"),
             params,
-        )
+        ))
 
     if desc_val:
         cond = "btrim(COALESCE(description, '')) = %s"
@@ -181,11 +193,11 @@ def _find_duplicate_channels(proxy: str = "", description: str = "",
         if exclude_channel:
             cond += " AND channel_name != %s"
             params += (exclude_channel,)
-        duplicates["description"] = fetch_all(
+        duplicates["description"] = _normalize_dup_rows(fetch_all(
             sql.SQL(f"SELECT {_DUP_CHANNEL_COLUMNS} FROM public.channels "
                     f"WHERE {cond} ORDER BY created_at"),
             params,
-        )
+        ))
 
     return duplicates
 
