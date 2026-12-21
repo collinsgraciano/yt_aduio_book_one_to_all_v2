@@ -186,8 +186,14 @@ def df_and_merge_wav(input_dir, output_dir, final_output, max_workers=1):
         os.rename(f, np_)
         renamed.append(np_)
     worker_count = max(1, min(int(max_workers or 1), len(renamed) or 1))
+    parent_config_snapshot = cfg.current_thread_snapshot()
+
+    def _run_wav(path):
+        cfg.adopt_thread_snapshot(parent_config_snapshot)
+        return _df_process_wav(path, output_dir)
+
     with ThreadPoolExecutor(max_workers=worker_count) as ex:
-        processed = list(ex.map(lambda f: _df_process_wav(f, output_dir), renamed))
+        processed = list(ex.map(_run_wav, renamed))
     processed.sort(key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
     combined = AudioSegment.empty()
     for f in processed:
@@ -280,11 +286,14 @@ def denoise_audio_paths_parallel(audio_paths, output_paths=None, max_workers=2):
         _check_db_stop_flag = None
 
     def _run(item):
+        cfg.adopt_thread_snapshot(parent_config_snapshot)
         idx, path = item
         log.info("  DeepFilter %d/%d -> %s", idx + 1, total, os.path.basename(path))
         output_path = output_paths[idx] if output_paths is not None else ""
         return idx, denoise_audio_keep_format(path, output_path=output_path, segment_workers=1)
 
+    # 线程池子线程不继承 threading.local 配置快照，需显式传递（并发隔离）
+    parent_config_snapshot = cfg.current_thread_snapshot()
     with ThreadPoolExecutor(max_workers=worker_count) as ex:
         futures = {ex.submit(_run, item): item[0] for item in enumerate(audio_paths)}
         stop_triggered = False

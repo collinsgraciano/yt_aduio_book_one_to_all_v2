@@ -466,6 +466,9 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
     stuck_log_interval = max(10, int(getattr(cfg, "AUDIO_DOWNLOAD_STUCK_LOG_INTERVAL_SECONDS", 30) or 30))
     request_delay = float(getattr(cfg, "REQUEST_DELAY", 0.3))
 
+    # 下载线程池的子线程不继承 threading.local 配置快照，需显式传递（并发隔离）
+    job_config_snapshot = cfg.current_thread_snapshot()
+
     # 延迟导入避免循环依赖
     from .tg_audio import fetch_tg_cache_map, download_audio_from_telegram
 
@@ -477,6 +480,7 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
         tg_cache_map = {}
 
     def dl_one(item):
+        cfg.adopt_thread_snapshot(job_config_snapshot)
         mp3_url = item["chapter"].get("mp3Url", "")
         title = item.get("title") or f"chapter_{item['source_index']:04d}"
         if not mp3_url:

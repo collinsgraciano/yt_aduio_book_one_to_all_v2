@@ -70,3 +70,34 @@ def test_untouched_thread_falls_back_to_module_defaults():
     t.join(timeout=10)
     assert seen["flag"] == cfg.DEFAULT_RUNTIME_CONFIG["ENABLE_YOUTUBE_UPLOAD"]
     assert seen["max_retries"] == cfg.DEFAULT_RUNTIME_CONFIG["MAX_RETRIES"]
+
+
+def test_child_thread_inherits_parent_snapshot():
+    """任务线程内部线程池（音频下载/降噪）的子线程需继承父线程配置快照。"""
+    seen = {}
+
+    def parent(flag):
+        cfg.apply_runtime_config({"PROJECT_FLAG": flag, "YOUTUBE_CHANNEL_NAME": flag})
+        snapshot = cfg.current_thread_snapshot()
+        child_done = threading.Event()
+
+        def child():
+            # 模拟线程池子线程：未调用 apply_runtime_config，显式继承父线程快照
+            cfg.adopt_thread_snapshot(snapshot)
+            seen[flag] = (cfg.PROJECT_FLAG, cfg.YOUTUBE_CHANNEL_NAME, cfg.get_config("PROJECT_FLAG"))
+            child_done.set()
+
+        t = threading.Thread(target=child)
+        t.start()
+        t.join(timeout=10)
+        assert child_done.is_set()
+
+    t1 = threading.Thread(target=parent, args=("琥珀书厅",))
+    t2 = threading.Thread(target=parent, args=("灯塔书港",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+    assert seen["琥珀书厅"] == ("琥珀书厅", "琥珀书厅", "琥珀书厅")
+    assert seen["灯塔书港"] == ("灯塔书港", "灯塔书港", "灯塔书港")
+

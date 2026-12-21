@@ -35,6 +35,25 @@ def _current_thread_overrides():
     return getattr(_tls, "runtime_config", None)
 
 
+def current_thread_snapshot() -> dict | None:
+    """返回当前线程的配置快照副本（供任务内部线程池的子线程继承）。
+
+    threading.local 不会被新线程继承：流水线任务线程里起的 ThreadPoolExecutor
+    子线程若直接读 cfg.*，会回落到模块全局（可能已被其它并发任务覆盖）。
+    在父线程取快照，子线程入口调用 adopt_thread_snapshot(snapshot) 即可隔离。
+    """
+    overrides = _current_thread_overrides()
+    return dict(overrides) if overrides is not None else None
+
+
+def adopt_thread_snapshot(snapshot: dict | None) -> bool:
+    """把父线程的配置快照绑定到当前线程。snapshot 为空时不做任何事。"""
+    if not snapshot:
+        return False
+    _tls.runtime_config = dict(snapshot)
+    return True
+
+
 class _ConfigModule(types.ModuleType):
     """配置模块：属性读取优先命中当前线程的配置快照，再回落模块全局默认值。"""
 
