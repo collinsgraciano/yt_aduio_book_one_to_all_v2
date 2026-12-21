@@ -142,28 +142,75 @@ def get_channel(channel_name: str) -> Optional[dict]:
     )
 
 
-def _check_proxy_used_by(proxy: str, exclude_channel: str) -> str | None:
-    """检查代理是否已被其他频道使用，返回占用频道的名称，未被使用则返回 None。"""
-    row = fetch_one(
-        sql.SQL("""
-            SELECT channel_name FROM public.channels
-            WHERE proxy = %s AND channel_name != %s
-            LIMIT 1
-        """),
-        (proxy, exclude_channel),
-    )
-    return row["channel_name"] if row else None
+class DuplicateChannelError(ValueError):
+    """代理或描述与其他频道重复；duplicates 携带重复频道明细供前端展示。"""
+
+    def __init__(self, message: str, duplicates: dict):
+        super().__init__(message)
+        self.duplicates = duplicates
+
+
+_DUP_CHANNEL_COLUMNS = (
+    "channel_name, display_name, group_name, proxy, description, "
+    "oauth_status, is_active, created_at"
+)
+
+
+def _find_duplicate_channels(proxy: str = "", description: str = "",
+                             exclude_channel: str | None = None) -> dict:
+    """查找代理 / 描述重复的频道，返回 {'proxy': [...], 'description': [...]}。"""
+    proxy_val = (proxy or "").strip()
+    desc_val = (description or "").strip()
+    duplicates: dict[str, list[dict]] = {"proxy": [], "description": []}
+
+    if proxy_val:
+        cond = "btrim(COALESCE(proxy, '')) = %s"
+        params: tuple = (proxy_val,)
+        if exclude_channel:
+            cond += " AND channel_name != %s"
+            params += (exclude_channel,)
+        duplicates["proxy"] = fetch_all(
+            sql.SQL(f"SELECT {_DUP_CHANNEL_COLUMNS} FROM public.channels "
+                    f"WHERE {cond} ORDER BY created_at"),
+            params,
+        )
+
+    if desc_val:
+        cond = "btrim(COALESCE(description, '')) = %s"
+        params = (desc_val,)
+        if exclude_channel:
+            cond += " AND channel_name != %s"
+            params += (exclude_channel,)
+        duplicates["description"] = fetch_all(
+            sql.SQL(f"SELECT {_DUP_CHANNEL_COLUMNS} FROM public.channels "
+                    f"WHERE {cond} ORDER BY created_at"),
+            params,
+        )
+
+    return duplicates
+
+
+def _format_duplicate_message(duplicates: dict) -> str:
+    parts: list[str] = []
+    proxy_names = [c["channel_name"] for c in duplicates.get("proxy") or []]
+    desc_names = [c["channel_name"] for c in duplicates.get("description") or []]
+    if proxy_names:
+        parts.append(f"代理已被频道「{'、'.join(proxy_names)}」使用，不允许重复")
+    if desc_names:
+        parts.append(f"描述与频道「{'、'.join(desc_names)}」重复，不允许重复")
+    return "；".join(parts) or "存在重复频道"
 
 
 def create_channel(channel_name: str, display_name: str = "", description: str = "",
                    oauth_client_secret: dict = None, proxy: str = "", group_name: str = "",
                    force: bool = False) -> dict:
-    """新增频道。force=True 表示用户已确认，允许代理与其他频道重复使用。"""
-    if proxy:
-        proxy = proxy.strip()
-        existing = _check_proxy_used_by(proxy, channel_name)
-        if existing and not force:
-            raise ValueError(f"代理已被频道「{existing}」使用，不允许重复")
+    """新增频道。force=True 表示用户已确认，允许代理/描述与其他频道重复使用。"""
+    proxy = (proxy or "").strip()
+    duplicates = _find_duplicate_channels(
+        proxy=proxy, description=description, exclude_channel=channel_name,
+    )
+    if not force and (duplicates["proxy"] or duplicates["description"]):
+        raise DuplicateChannelError(_format_duplicate_message(duplicates), duplicates)
 
     row = fetch_one(
         sql.SQL("""
@@ -219,9 +266,12 @@ def update_channel(channel_name: str, display_name: str = None, description: str
     if proxy is not None:
         proxy_val = (proxy or "").strip()
         if proxy_val:
-            existing = _check_proxy_used_by(proxy_val, channel_name)
-            if existing and not force:
-                raise ValueError(f"代理已被频道「{existing}」使用，不允许重复")
+            proxy_dups = _find_duplicate_channels(
+                proxy=proxy_val, exclude_channel=channel_name,
+            )["proxy"]
+            if proxy_dups and not force:
+                duplicates = {"proxy": proxy_dups, "description": []}
+                raise DuplicateChannelError(_format_duplicate_message(duplicates), duplicates)
         updates["proxy"] = proxy_val or None
     if group_name is not None:
         updates["group_name"] = group_name

@@ -144,10 +144,23 @@ async function api(url, options = {}) {
     }
     if (!res.ok) {
         const err = await res.json().catch(() => null);
-        throw new Error(formatApiError(err && err.detail, res.statusText || `HTTP ${res.status}`));
+        const detail = err && err.detail;
+        const error = new Error(formatApiError(detail, res.statusText || `HTTP ${res.status}`));
+        error.status = res.status;
+        error.detail = detail;
+        throw error;
     }
     if (res.status === 204) return {};
     return res.json();
+}
+
+// 从 API 错误中提取重复频道明细（后端 detail = {message, duplicates: {proxy, description}}）
+function extractDuplicateDetail(err) {
+    const detail = err && err.detail;
+    if (detail && typeof detail === 'object' && !Array.isArray(detail) && detail.duplicates) {
+        return detail.duplicates;
+    }
+    return null;
 }
 
 function showToast(message, type = 'success') {

@@ -5,7 +5,10 @@
 {% block content %}
 <div class="d-flex justify-content-between align-items-center mb-4">
     <h3><i class="bi bi-youtube"></i> 频道详情: <code>{{ channel_name }}</code></h3>
-    <a href="/channels" class="btn btn-outline-secondary"><i class="bi bi-arrow-left"></i> 返回</a>
+    <div class="d-flex gap-2">
+        <a href="/channels?new=1" class="btn btn-primary"><i class="bi bi-plus-lg"></i> 新建频道</a>
+        <a href="/channels" class="btn btn-outline-secondary"><i class="bi bi-arrow-left"></i> 返回</a>
+    </div>
 </div>
 
 <div class="row">
@@ -58,12 +61,24 @@
 
 <!-- 手动 OAuth Modal -->
 <div class="modal fade" id="manualOAuthModal" tabindex="-1">
-    <div class="modal-dialog">
+    <div class="modal-dialog modal-lg">
         <div class="modal-content">
-            <div class="modal-header"><h5 class="modal-title">手动 OAuth 授权</h5><button class="btn-close" data-bs-dismiss="modal"></button></div>
+            <div class="modal-header"><h5 class="modal-title">手动 OAuth 授权</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
             <div class="modal-body">
-                <p class="text-muted small">点击"发起授权"获取 URL，在浏览器完成授权后，将回调地址粘贴到下方。</p>
-                <div class="mb-2"><div id="auth-url-box" class="alert alert-info" style="display:none; word-break:break-all;"></div></div>
+                <p class="text-muted small">点击「获取授权 URL」生成授权链接，可一键复制该 URL 到浏览器完成授权，然后将回调地址粘贴到下方。</p>
+                <div class="mb-2 d-flex align-items-center gap-2">
+                    <button class="btn btn-sm btn-primary" type="button" onclick="startOAuth()"><i class="bi bi-link-45deg"></i> 获取授权 URL</button>
+                    <span class="small text-muted" id="auth-url-loading"></span>
+                </div>
+                <div class="mb-2" id="auth-url-box" style="display:none;">
+                    <div class="alert alert-info py-2 mb-0">
+                        <div class="small text-muted mb-1">授权 URL（点击链接可直接打开，或先复制再粘贴到浏览器）</div>
+                        <div class="d-flex align-items-start gap-2">
+                            <a id="auth-url-link" href="#" target="_blank" rel="noopener" class="small text-decoration-none flex-grow-1" style="word-break:break-all;"></a>
+                            <button class="btn btn-sm btn-primary flex-shrink-0" type="button" id="btn-copy-auth-url" onclick="copyAuthUrl()"><i class="bi bi-clipboard"></i> 复制 URL</button>
+                        </div>
+                    </div>
+                </div>
                 <div class="mb-3"><label class="form-label">回调 URL</label><textarea class="form-control" id="callback-url" rows="3" placeholder="粘贴完整的回调 URL"></textarea></div>
             </div>
             <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary" onclick="submitManualOAuth()">提交</button></div>
@@ -254,17 +269,73 @@ function pickCategory(btn, category) {
     wrapper.querySelector('.category-list').style.display = 'none';
 }
 
-async function startOAuth() {
-    try {
-        const res = await api('/api/oauth/start', { method: 'POST', body: JSON.stringify({ channel_name: CHANNEL }) });
-        const box = document.getElementById('auth-url-box');
+let _currentAuthUrl = '';
+
+function _setAuthUrl(url) {
+    _currentAuthUrl = url || '';
+    const box = document.getElementById('auth-url-box');
+    const link = document.getElementById('auth-url-link');
+    if (_currentAuthUrl) {
+        link.href = _currentAuthUrl;
+        link.textContent = _currentAuthUrl;
         box.style.display = 'block';
-        box.innerHTML = `<a href="${res.auth_url}" target="_blank" class="text-decoration-none">${res.auth_url}</a>`;
-        new bootstrap.Modal(document.getElementById('manualOAuthModal')).show();
-    } catch (e) { showToast('发起失败: ' + e.message, 'danger'); }
+    } else {
+        link.removeAttribute('href');
+        link.textContent = '';
+        box.style.display = 'none';
+    }
 }
 
-function manualOAuth() { new bootstrap.Modal(document.getElementById('manualOAuthModal')).show(); }
+async function _copyText(text) {
+    if (!text) return false;
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (e) {}
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok;
+    } catch (e) { return false; }
+}
+
+async function copyAuthUrl() {
+    if (!_currentAuthUrl) { showToast('请先获取授权 URL', 'warning'); return; }
+    const ok = await _copyText(_currentAuthUrl);
+    if (ok) showToast('授权 URL 已复制到剪贴板');
+    else showToast('复制失败，请手动选中授权 URL 复制', 'danger');
+}
+
+async function startOAuth() {
+    const loadingEl = document.getElementById('auth-url-loading');
+    if (loadingEl) loadingEl.textContent = '正在生成授权 URL...';
+    try {
+        const res = await api('/api/oauth/start', { method: 'POST', body: JSON.stringify({ channel_name: CHANNEL }) });
+        _setAuthUrl(res.auth_url);
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('manualOAuthModal')).show();
+    } catch (e) {
+        showToast('发起失败: ' + e.message, 'danger');
+    } finally {
+        if (loadingEl) loadingEl.textContent = '';
+    }
+}
+
+function manualOAuth() {
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('manualOAuthModal')).show();
+    // 每次打开手动授权弹窗都重新生成授权 URL，便于一键复制最新链接
+    startOAuth();
+}
 
 async function submitManualOAuth() {
     const url = document.getElementById('callback-url').value.trim();
@@ -291,9 +362,16 @@ async function saveProxy() {
         try {
             await put(false);
         } catch (e) {
-            const m = /代理已被频道「(.+?)」使用/.exec(e.message || '');
-            if (!m) throw e;
-            if (!confirm(`代理已被频道「${m[1]}」使用。\n\n是否仍要重复使用该代理？\n（确认后将允许两个频道共用同一代理）`)) return;
+            const dups = extractDuplicateDetail(e);
+            let nameList = '';
+            if (dups && Array.isArray(dups.proxy) && dups.proxy.length) {
+                nameList = dups.proxy.map(c => c.channel_name).join('、');
+            } else {
+                const m = /代理已被频道「(.+?)」使用/.exec(e.message || '');
+                if (m) nameList = m[1];
+            }
+            if (!nameList) throw e;
+            if (!confirm(`代理已被频道「${nameList}」使用。\n\n是否仍要重复使用该代理？\n（确认后将允许多个频道共用同一代理）`)) return;
             await put(true);
         }
         showToast('代理已保存');

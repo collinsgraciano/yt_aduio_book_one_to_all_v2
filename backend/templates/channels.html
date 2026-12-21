@@ -17,8 +17,13 @@
         <input type="text" class="form-control" id="channel-search" placeholder="搜索频道名 / 显示名 / 分组 / 描述 / 代理地址" oninput="onChannelSearchInput()" autocomplete="off">
         <button class="btn btn-outline-secondary" type="button" id="btn-clear-search" onclick="clearChannelSearch()" title="清空搜索"><i class="bi bi-x-lg"></i></button>
     </div>
-    <select class="form-select form-select-sm" id="group-filter" style="width:auto;" onchange="onGroupFilterChange()">
+    <select class="form-select form-select-sm" id="group-filter" style="width:auto;" onchange="onGroupFilterChange()" title="按手动分组筛选">
         <option value="">全部分组</option>
+    </select>
+    <select class="form-select form-select-sm" id="group-mode" style="width:auto;" onchange="onGroupModeChange()" title="频道列表自动分组方式">
+        <option value="manual">手动分组</option>
+        <option value="proxy">按代理自动分组</option>
+        <option value="description">按描述自动分组</option>
     </select>
     <div class="form-check mb-0">
         <input class="form-check-input" type="checkbox" id="channel-select-all" onchange="toggleSelectAllChannels(this)">
@@ -58,6 +63,23 @@
                 <div class="mb-3"><label class="form-label">OAuth client_secret.json</label><input class="form-control" type="file" id="ch-secret" accept=".json"></div>
             </div>
             <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary" onclick="createChannel()">创建</button></div>
+        </div>
+    </div>
+</div>
+
+<!-- 重复频道提示 Modal -->
+<div class="modal fade" id="dupModal" tabindex="-1">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-exclamation-triangle text-warning"></i> 发现重复频道</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" id="dup-modal-body"></div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-pencil"></i> 返回修改</button>
+                <button class="btn btn-warning" id="btn-dup-force-create" onclick="forceCreateChannel()"><i class="bi bi-check2-circle"></i> 仍然创建</button>
+            </div>
         </div>
     </div>
 </div>
@@ -135,6 +157,7 @@ let _allChannels = [];
 let _selectedChannels = new Set();   // 已勾选的频道名（跨筛选保留）
 let _searchKeyword = '';             // 当前搜索关键词（小写）
 let _visibleChannels = [];           // 当前筛选后可见的频道（按分组顺序扁平化）
+let _groupMode = 'manual';           // 分组模式：manual 手动分组 / proxy 按代理自动分组 / description 按描述自动分组
 
 async function loadChannels() {
     try {
@@ -159,6 +182,13 @@ function updateGroupFilter() {
 }
 
 function onGroupFilterChange() { renderChannels(); }
+
+function onGroupModeChange() {
+    const sel = document.getElementById('group-mode');
+    _groupMode = sel.value;
+    try { localStorage.setItem('channel_group_mode', _groupMode); } catch (e) {}
+    renderChannels();
+}
 
 function onChannelSearchInput() {
     _searchKeyword = (document.getElementById('channel-search').value || '').trim().toLowerCase();
@@ -194,26 +224,55 @@ function renderChannels() {
     if (filter) channels = channels.filter(ch => (ch.group_name || '') === filter);
     if (kw) channels = channels.filter(ch => channelMatchesKeyword(ch, kw));
 
-    // 按分组组织
-    const grouped = {};
-    const ungrouped = [];
+    // 按当前分组模式组织：手动分组 / 按代理自动分组 / 按描述自动分组
+    const groups = new Map();   // key -> {title, icon, autoLabel, emptyTitle, isUngrouped, channels}
     for (const ch of channels) {
-        const g = ch.group_name || '';
-        if (g) { (grouped[g] = grouped[g] || []).push(ch); }
-        else { ungrouped.push(ch); }
+        let key, title, opts;
+        if (_groupMode === 'proxy') {
+            const p = String(ch.proxy || '').trim();
+            key = p ? `p:${p}` : 'p:';
+            title = p || '直连（无代理）';
+            opts = { icon: '<i class="bi bi-hdd-network"></i>', autoLabel: '按代理', emptyTitle: '直连（无代理）', isUngrouped: false };
+        } else if (_groupMode === 'description') {
+            const d = String(ch.description || '').trim();
+            key = d ? `d:${d}` : 'd:';
+            title = d || '无描述';
+            opts = { icon: '<i class="bi bi-chat-left-text"></i>', autoLabel: '按描述', emptyTitle: '无描述', isUngrouped: false };
+        } else {
+            const g = ch.group_name || '';
+            key = g ? `g:${g}` : 'g:';
+            title = g || '未分组';
+            opts = {
+                icon: g ? '<i class="bi bi-folder"></i>' : '<i class="bi bi-folder2-open"></i>',
+                emptyTitle: '未分组',
+                isUngrouped: !g,
+            };
+        }
+        if (!groups.has(key)) groups.set(key, { title, opts, channels: [] });
+        groups.get(key).channels.push(ch);
+    }
+
+    let entries = [...groups.values()];
+    if (_groupMode === 'manual') {
+        // 手动分组：保持原有顺序（已分组在前，未分组最后）
+        entries = [...entries.filter(e => !e.opts.isUngrouped), ...entries.filter(e => e.opts.isUngrouped)];
+    } else {
+        // 自动分组：按分组名排序，空分组（直连 / 无描述）放最后
+        entries.sort((a, b) => {
+            const aEmpty = a.title === a.opts.emptyTitle ? 1 : 0;
+            const bEmpty = b.title === b.opts.emptyTitle ? 1 : 0;
+            if (aEmpty !== bEmpty) return aEmpty - bEmpty;
+            return a.title.localeCompare(b.title, 'zh-CN');
+        });
     }
 
     _visibleChannels = [];
     const container = document.getElementById('channels-container');
     let html = '';
     let idx = 0;
-    for (const [group, chs] of Object.entries(grouped)) {
-        _visibleChannels.push(...chs);
-        html += renderGroupCard(group, chs, idx++);
-    }
-    if (ungrouped.length) {
-        _visibleChannels.push(...ungrouped);
-        html += renderGroupCard('', ungrouped, idx++);
+    for (const e of entries) {
+        _visibleChannels.push(...e.channels);
+        html += renderGroupCard(e.title, e.channels, idx++, e.opts);
     }
     if (!channels.length) {
         const hasFilter = !!filter || !!kw;
@@ -232,20 +291,26 @@ function updateChannelCountInfo(visibleCount, filter, kw) {
     const el = document.getElementById('channel-count-info');
     if (!el) return;
     const filtered = !!filter || !!kw;
-    el.textContent = filtered
+    const base = filtered
         ? `共 ${_allChannels.length} 个频道，匹配 ${visibleCount} 个`
         : `共 ${_allChannels.length} 个频道`;
+    const modeLabel = { proxy: '按代理自动分组', description: '按描述自动分组' }[_groupMode];
+    el.textContent = modeLabel ? `${base} · ${modeLabel}` : base;
 }
 
-function renderGroupCard(group, channels, idx) {
-    const title = group ? _escHtml(group) : '未分组';
-    const icon = group ? '<i class="bi bi-folder"></i>' : '<i class="bi bi-folder2-open"></i>';
+function renderGroupCard(title, channels, idx, opts = {}) {
+    const icon = opts.icon || '<i class="bi bi-folder"></i>';
+    const titleText = String(title || opts.emptyTitle || '未分组');
+    const shortTitle = titleText.length > 48 ? titleText.slice(0, 48) + '…' : titleText;
+    const autoBadge = opts.autoLabel
+        ? ` <span class="badge bg-light text-secondary border">${_escHtml(opts.autoLabel)}</span>`
+        : '';
     const badge = `<span class="badge bg-secondary">${channels.length}</span>`;
     const gid = `grp-${idx}`;
     return `
     <div class="card mb-3">
         <div class="card-header d-flex justify-content-between align-items-center" style="cursor:pointer;" data-bs-toggle="collapse" data-bs-target="#${gid}">
-            <span>${icon} ${title} ${badge}</span>
+            <span class="text-truncate pe-2" title="${_escHtml(titleText)}">${icon} ${_escHtml(shortTitle)} ${badge}${autoBadge}</span>
             <i class="bi bi-chevron-down"></i>
         </div>
         <div class="collapse show" id="${gid}">
@@ -404,40 +469,150 @@ async function batchDeleteChannels() {
     } catch (e) { showToast('批量删除失败: ' + e.message, 'danger'); }
 }
 
-async function createChannel() {
+function _readNewChannelForm() {
     const name = document.getElementById('ch-name').value.trim();
-    if (!name) { showToast('请输入频道名', 'warning'); return; }
-    const display = document.getElementById('ch-display').value.trim();
-    const group = document.getElementById('ch-group').value.trim();
-    const desc = document.getElementById('ch-desc').value.trim();
-    const proxy = document.getElementById('ch-proxy').value.trim();
-    const fileInput = document.getElementById('ch-secret');
-    let secret = null;
-    if (fileInput.files[0]) {
-        secret = JSON.parse(await fileInput.files[0].text());
+    if (!name) { showToast('请输入频道名', 'warning'); return null; }
+    return {
+        channel_name: name,
+        display_name: document.getElementById('ch-display').value.trim(),
+        group_name: document.getElementById('ch-group').value.trim(),
+        description: document.getElementById('ch-desc').value.trim(),
+        proxy: document.getElementById('ch-proxy').value.trim(),
+    };
+}
+
+function _renderDupTable(list) {
+    return `<div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+            <thead><tr>
+                <th>频道名</th><th>显示名</th><th>分组</th><th>代理</th><th>描述</th><th>OAuth</th><th>创建时间</th><th>操作</th>
+            </tr></thead>
+            <tbody>
+                ${list.map(ch => {
+                    const proxy = ch.proxy ? `<code class="small">${_escHtml(ch.proxy)}</code>` : '<span class="text-muted small">直连</span>';
+                    const desc = ch.description
+                        ? `<div class="small text-truncate" style="max-width:220px;" title="${_escHtml(ch.description)}">${_escHtml(ch.description)}</div>`
+                        : '<span class="text-muted">-</span>';
+                    return `<tr>
+                        <td><code>${_escHtml(ch.channel_name)}</code></td>
+                        <td>${ch.display_name ? _escHtml(ch.display_name) : '<span class="text-muted">-</span>'}</td>
+                        <td>${ch.group_name ? `<span class="badge bg-info">${_escHtml(ch.group_name)}</span>` : '<span class="text-muted small">-</span>'}</td>
+                        <td style="max-width:200px;" class="text-break">${proxy}</td>
+                        <td>${desc}</td>
+                        <td>${ch.oauth_status === 'authorized' ? '<span class="badge bg-success">已授权</span>' : '<span class="badge bg-secondary">未授权</span>'}</td>
+                        <td class="small text-nowrap">${fmtTime(ch.created_at)}</td>
+                        <td class="text-nowrap"><a href="/channels/${encodeURIComponent(ch.channel_name)}" target="_blank" class="btn btn-sm btn-outline-primary">详情</a></td>
+                    </tr>`;
+                }).join('')}
+            </tbody>
+        </table>
+    </div>`;
+}
+
+let _dupForceProceed = false;
+let _pendingChannelCreate = null;   // 重复提示后点击「仍然创建」时使用的表单数据（含已解析的 client_secret）
+
+function showDuplicateModal(dups, message) {
+    const proxyList = (dups && dups.proxy) || [];
+    const descList = (dups && dups.description) || [];
+    let body = `<div class="alert alert-warning py-2 px-3 small mb-3"><i class="bi bi-exclamation-triangle"></i> ${_escHtml(message || '代理或描述与已有频道重复')}</div>`;
+    if (proxyList.length) {
+        body += `<h6 class="text-danger border-bottom pb-1"><i class="bi bi-hdd-network"></i> 代理重复（${proxyList.length} 个频道）</h6>${_renderDupTable(proxyList)}`;
     }
-    const postCreate = (force) => api('/api/channels', { method: 'POST', body: JSON.stringify({
-        channel_name: name, display_name: display, description: desc, proxy: proxy, oauth_client_secret: secret, group_name: group, force: !!force,
-    })});
-    try {
-        let res;
-        try {
-            res = await postCreate(false);
-        } catch (e) {
-            // 代理已被其他频道使用：用户确认后允许重复使用
-            const m = /代理已被频道「(.+?)」使用/.exec(e.message || '');
-            if (!m) throw e;
-            if (!confirm(`代理已被频道「${m[1]}」使用。\n\n是否仍要重复使用该代理？\n（确认后将允许两个频道共用同一代理）`)) return;
-            res = await postCreate(true);
+    if (descList.length) {
+        body += `<h6 class="text-danger border-bottom pb-1 mt-3"><i class="bi bi-chat-left-text"></i> 描述重复（${descList.length} 个频道）</h6>${_renderDupTable(descList)}`;
+    }
+    body += '<p class="small text-muted mb-0 mt-3">如确认无需修改，可点击「仍然创建」继续；否则返回修改频道名以外的重复字段。</p>';
+    document.getElementById('dup-modal-body').innerHTML = body;
+
+    const dupEl = document.getElementById('dupModal');
+    const addEl = document.getElementById('addModal');
+    const addInst = bootstrap.Modal.getInstance(addEl);
+    _dupForceProceed = false;
+    // dupModal 关闭后若未执行「仍然创建」，自动回到新增频道表单让用户修改
+    dupEl.addEventListener('hidden.bs.modal', () => {
+        if (!_dupForceProceed) {
+            const inst = bootstrap.Modal.getOrCreateInstance(addEl);
+            inst.show();
         }
-        const t = res && res.auto_scheduled_task;
-        showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 ${t.random_start}–${t.random_end} 随机）` : '频道创建成功');
-        bootstrap.Modal.getInstance(document.getElementById('addModal')).hide();
-        // 新建频道后直接进入频道详情并自动发起授权
-        setTimeout(() => {
-            location.href = `/channels/${encodeURIComponent(name)}?auto_oauth=1`;
-        }, 600);
-    } catch (e) { showToast('创建失败: ' + e.message, 'danger'); }
+    }, { once: true });
+    const showDup = () => bootstrap.Modal.getOrCreateInstance(dupEl).show();
+    if (addInst && addEl.classList.contains('show')) {
+        addEl.addEventListener('hidden.bs.modal', showDup, { once: true });
+        addInst.hide();
+    } else {
+        showDup();
+    }
+}
+
+async function createChannel() {
+    await submitCreateChannel(false);
+}
+
+async function forceCreateChannel() {
+    const btn = document.getElementById('btn-dup-force-create');
+    if (btn && btn.disabled) return;
+    const pending = _pendingChannelCreate;
+    if (!pending) { showToast('请返回重新填写频道信息', 'warning'); return; }
+    try {
+        if (btn) btn.disabled = true;
+        _dupForceProceed = true;
+        const dupEl = document.getElementById('dupModal');
+        const dupInst = bootstrap.Modal.getInstance(dupEl);
+        if (dupInst) dupInst.hide();
+        await doCreateChannel(pending.form, true, pending.secret);
+    } catch (e) {
+        _dupForceProceed = false;
+        showToast('创建失败: ' + e.message, 'danger');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function submitCreateChannel(force) {
+    const form = _readNewChannelForm();
+    if (!form) return;
+    let secret = null;
+    const fileInput = document.getElementById('ch-secret');
+    if (fileInput.files[0]) {
+        try {
+            secret = JSON.parse(await fileInput.files[0].text());
+        } catch (e) {
+            showToast('OAuth client_secret.json 解析失败: ' + e.message, 'danger');
+            return;
+        }
+    }
+    try {
+        await doCreateChannel(form, force, secret);
+    } catch (e) {
+        if (!force) {
+            const dups = extractDuplicateDetail(e);
+            if (dups && ((dups.proxy && dups.proxy.length) || (dups.description && dups.description.length))) {
+                _pendingChannelCreate = { form, secret };
+                showDuplicateModal(dups, e.message);
+                return;
+            }
+        }
+        showToast('创建失败: ' + e.message, 'danger');
+    }
+}
+
+async function doCreateChannel(form, force, secret = null) {
+    const res = await api('/api/channels', { method: 'POST', body: JSON.stringify({
+        ...form, oauth_client_secret: secret, force: !!force,
+    })});
+    const t = res && res.auto_scheduled_task;
+    showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 ${t.random_start}–${t.random_end} 随机）` : '频道创建成功');
+    const addEl = document.getElementById('addModal');
+    const addInst = bootstrap.Modal.getInstance(addEl);
+    if (addInst) addInst.hide();
+    const dupEl = document.getElementById('dupModal');
+    const dupInst = bootstrap.Modal.getInstance(dupEl);
+    if (dupInst) dupInst.hide();
+    // 新建频道后直接进入频道详情并自动发起授权
+    setTimeout(() => {
+        location.href = `/channels/${encodeURIComponent(form.channel_name)}?auto_oauth=1`;
+    }, 600);
 }
 
 async function deleteChannel(name) {
@@ -594,6 +769,19 @@ function pickDefaultsCategory(btn, category) {
     wrapper.querySelector('.category-list').style.display = 'none';
 }
 
-loadChannels();
+// 初始化分组模式（持久化在本地浏览器）
+try {
+    const savedMode = localStorage.getItem('channel_group_mode');
+    if (savedMode === 'manual' || savedMode === 'proxy' || savedMode === 'description') _groupMode = savedMode;
+} catch (e) {}
+document.getElementById('group-mode').value = _groupMode;
+
+loadChannels().then(() => {
+    // 从频道详情页「新建频道」跳转 /channels?new=1：自动打开新增频道弹窗
+    if (new URLSearchParams(location.search).get('new') === '1') {
+        history.replaceState(null, '', '/channels');
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('addModal')).show();
+    }
+});
 </script>
 {% endblock %}

@@ -127,6 +127,10 @@ def create_channel(body: ChannelCreate):
             body.description or "", body.oauth_client_secret, body.proxy or "",
             body.group_name or "", force=body.force,
         )
+    except channel_service.DuplicateChannelError as e:
+        raise HTTPException(status_code=409, detail={
+            "message": str(e), "duplicates": e.duplicates,
+        })
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
     # 新增频道后自动创建定时任务（模板 #18，每天 01:00–23:00 随机时间点）；失败不影响频道创建
@@ -146,6 +150,10 @@ def update_channel(channel_name: str, body: ChannelUpdate):
             channel_name, body.display_name, body.description, body.is_active, body.proxy,
             body.group_name, force=body.force,
         )
+    except channel_service.DuplicateChannelError as e:
+        raise HTTPException(status_code=409, detail={
+            "message": str(e), "duplicates": e.duplicates,
+        })
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
     if count == 0:

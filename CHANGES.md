@@ -125,3 +125,11 @@
 - 新增 `scripts/disaster_recovery/cold_restore.sh` + `README.md`：新 VPS 上从 B2 一键冷恢复（预检 → venv 依赖 → `supabase_backup/.env` → 取最新备份 `.env` → 启动 PostgreSQL → 恢复数据库+配置 → 写入新 `BASE_URL` → 部署 → 同步 `global_settings.VPS_HOST/VPS_PASS` → 健康验收）。
 - `scripts/deploy/git-server-deploy.sh`：源码变更检测纳入 `supabase_backup/` 与 `scripts/`。
 - 实测：新备份 `20261216_142558` 含 `relay_config.json`（796 B）；`/api/b2-backup/verify` 9 项检查全 OK；`_restore_relay_config` 实测 `docker cp`+重启中继后 `scheduler_running=true`、worker_urls=t1/t2/t3、`/api/status` 200；卷路径映射 `audiobook_relay-data/_data/relay_config.json` 校验一致。
+
+## 频道管理增强（2026-12-21）
+
+- `channels.html`：分组栏新增「分组方式」选择器，支持「手动分组 / 按代理自动分组 / 按描述自动分组」，按代理或描述自动归类展示并记忆到浏览器本地（`channel_group_mode`）。
+- `channel_detail.html`：手动 OAuth 授权弹窗新增「获取授权 URL」与「复制 URL」一键复制（含非 HTTPS 环境的 `execCommand` 兜底）；顶部新增「新建频道」按钮（跳转 `/channels?new=1` 自动打开新增弹窗）。
+- 新建频道重复检测：`channel_service.create_channel` / `update_channel` 同时检查代理与描述重复（去首尾空白精确匹配），新增 `DuplicateChannelError`，API 返回 409 + `{message, duplicates:{proxy, description}}` 明细；前端弹窗列出重复频道（频道名/显示名/分组/代理/描述/OAuth/创建时间/详情链接），确认后可「仍然创建」。
+- `base.html`：`api()` 抛错对象附带 `detail`，新增 `extractDuplicateDetail()` 辅助函数。
+- 新增 `tests/test_channel_duplicates.py`（5 条单测），全部 57 条 pytest 通过。
