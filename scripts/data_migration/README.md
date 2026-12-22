@@ -1,5 +1,8 @@
 # 数据迁移
 
+> **⚠️ 已废弃（legacy，仅保留作历史参考）**：当前数据迁移/备份恢复统一走 `supabase_backup/`（B2 云备份）与
+> [scripts/disaster_recovery/README.md](../disaster_recovery/README.md)（整站冷恢复），本目录旧脚本仅用于历史场景。
+
 从旧项目或其他 VPS 迁移数据到本项目。
 
 ## 文件说明

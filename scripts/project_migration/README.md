@@ -1,5 +1,9 @@
 # 项目迁移指南
 
+> **⚠️ 已废弃（legacy，仅保留作历史参考）**：现行整站迁移/灾备请使用
+> [scripts/disaster_recovery/README.md](../disaster_recovery/README.md)（B2 最新备份 + GitHub 代码一键冷恢复），
+> 本目录旧的全量迁移脚本不再作为主流程维护（未包含后续新增的 relay_config 运行配置、b2_schedule 等）。
+
 ## 1. 概述
 
 将完整项目从源 VPS 迁移到目标 VPS，**替换**目标 VPS 上的整个项目和数据库。

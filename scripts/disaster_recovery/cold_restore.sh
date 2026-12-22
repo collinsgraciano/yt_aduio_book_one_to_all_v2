@@ -259,7 +259,7 @@ data = download_from_b2(f"{folder}/.env")
 if not data:
     sys.exit(1)
 pathlib.Path(".env").write_bytes(data)
-for key in (b"POSTGRES_PASSWORD", b"SECRET_KEY", b"APP_PASSWORD"):
+for key in (b"POSTGRES_PASSWORD", b"SECRET_KEY", b"APP_PASSWORD", b"RELAY_API_KEY", b"RELAY_WEB_PASSWORD"):
     if key + b"=" not in data:
         print(f"ERROR: 备份 .env 缺少 {key.decode()}", file=sys.stderr)
         sys.exit(2)
@@ -319,6 +319,7 @@ chmod 600 .env
 ok "BASE_URL 已设置为 ${BASE_URL}"
 
 # 备份里的 docker-compose.yml 若与仓库版本不同，恢复为仓库版本，避免后续 git pull 冲突
+# （新版 ops.py 已默认保留仓库 compose，不覆盖；此处保留兜底）
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     if ! git diff --quiet -- docker-compose.yml 2>/dev/null; then
         warn "备份中的 docker-compose.yml 与当前仓库版本不同，已切回仓库版本（备份文件保留为 docker-compose.yml.bak_*）"
@@ -381,6 +382,19 @@ if [ "$SKIP_DEPLOY" = false ]; then
     else
         warn "中继容器内未找到 /data/relay_config.json；可执行:"
         warn "  .venv/bin/python supabase_backup/restore.py restore ${BACKUP_ID} --config-only --force && docker restart ${RELAY_CONTAINER}"
+    fi
+
+    if [ -f backups/b2_schedule.json ]; then
+        ok "定时备份配置已恢复（backups/b2_schedule.json）"
+    else
+        warn "备份中无 b2_schedule.json（旧备份不含此项），定时备份默认关闭，请在 Web「数据备份」页重新开启"
+    fi
+
+    PENDING_RESUME="$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
+        "SELECT count(*) FROM public.book_processing_states WHERE pending_resume = true;" \
+        2>/dev/null | tr -d '[:space:]' || true)"
+    if [ -n "$PENDING_RESUME" ] && [ "$PENDING_RESUME" -gt 0 ] 2>/dev/null; then
+        warn "检测到 ${PENDING_RESUME} 个 pending_resume 续跑状态；output_data 卷未备份，中间产物不存在，请到 Web 检查后再续跑"
     fi
 
     COUNTS="$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \

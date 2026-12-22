@@ -131,6 +131,10 @@ def get_vps_snapshot_dir() -> str:
     """VPS 上恢复前安全快照的存放目录。"""
     return _cfg("VPS_SNAPSHOT_DIR", "/root/audiobook_restore_snapshots")
 
+def get_vps_web_container() -> str:
+    """Web 服务容器名（恢复后即时执行数据库迁移用）。"""
+    return _cfg("VPS_WEB_CONTAINER", "audiobook_web")
+
 def get_vps_relay_container() -> str:
     """HF 中继调度器容器名。"""
     return _cfg("VPS_RELAY_CONTAINER", "hf-vps-relay")

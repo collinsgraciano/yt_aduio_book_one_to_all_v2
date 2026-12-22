@@ -28,6 +28,7 @@ from common import (
     get_vps_host, get_vps_port, get_vps_user,
     get_vps_container, get_vps_db_user, get_vps_db_name,
     get_vps_project_dir, get_vps_snapshot_dir,
+    get_vps_web_container,
     get_vps_relay_container, get_vps_relay_config_path, get_b2_bucket,
     get_backup_keep, missing_b2_keys, missing_vps_keys,
     validate_project_dir, validate_folder_name,
@@ -38,16 +39,35 @@ from common import (
     sha256_bytes, sha256_file, inspect_dump_file, parse_manifest,
 )
 
-BACKUP_VERSION = 2
+BACKUP_VERSION = 3
 
 # 逐表核对行数的关键表（恢复后与 manifest 对比）
+# 注意：仅放核心业务/配置表，避免对 run_task_logs 等大表做全表 count(*) 拖慢备份
 KEY_TABLES = [
     "books", "audiobook_chapters", "book_processing_states",
-    "global_settings", "channels", "channel_configs",
-    "scheduled_tasks", "run_tasks", "hf_jobs", "youtube_credentials",
+    "global_settings", "channels", "channel_configs", "channel_runtime_settings",
+    "scheduled_tasks", "channel_view_snapshots", "run_tasks", "hf_jobs",
+    "hf_worker_stats", "youtube_credentials",
 ]
 # 其中任一表恢复后为空/缺失即判定恢复异常并自动回滚
-CRITICAL_TABLES = ["books", "audiobook_chapters", "global_settings", "channels"]
+CRITICAL_TABLES = [
+    "books", "audiobook_chapters", "global_settings", "channels",
+    "channel_runtime_settings", "channel_view_snapshots",
+]
+
+# 当前架构下 .env 必须具备的键（备份/恢复时用于校验与补齐）
+REQUIRED_ENV_KEYS = (
+    "POSTGRES_PASSWORD", "SECRET_KEY", "APP_PASSWORD",
+    "RELAY_API_KEY", "RELAY_WEB_PASSWORD",
+)
+
+# 配置备份名 → 项目目录内相对路径（relay_config.json 单独按容器/卷写入，不在此表）
+CONFIG_BACKUP_RELPATHS = {
+    ".env": ".env",
+    "docker-compose.yml": "docker-compose.yml",
+    "b2_schedule.json": "backups/b2_schedule.json",
+}
+CONFIG_BACKUP_NAMES = [".env", "docker-compose.yml", "relay_config.json", "b2_schedule.json"]
 
 BUCKET_FOLDER_RE = re.compile(r"^\d{8}_\d{6}$")
 SNAPSHOT_KEEP = 3
@@ -82,9 +102,29 @@ def _psql_json(ssh, sql: str, timeout: int = 60) -> dict:
 
 
 def _collect_db_summary(ssh, log=None) -> dict:
-    """收集数据库版本、大小与关键表精确行数。"""
+    """收集数据库版本、大小与关键表精确行数。
+
+    只统计当前库实际存在的 KEY_TABLES 表，兼容尚未执行新迁移的旧备份/旧库。
+    """
+    try:
+        existing = _psql_json(
+            ssh,
+            "SELECT json_build_object('tables', COALESCE(("
+            "SELECT json_agg(table_name) FROM information_schema.tables "
+            "WHERE table_schema = 'public'), '[]'::json))",
+            timeout=60,
+        )
+        existing_set = set(existing.get("tables") or [])
+    except Exception as e:  # noqa: BLE001
+        if log:
+            log(f"  WARN: 读取表清单失败（回退为按 KEY_TABLES 统计）: {e}")
+        existing_set = None
+
+    tables = [t for t in KEY_TABLES if existing_set is None or t in existing_set]
+    if not tables:
+        return {}
     unions = " UNION ALL ".join(
-        f"SELECT '{t}' AS t, count(*) AS c FROM public.{t}" for t in KEY_TABLES
+        f"SELECT '{t}' AS t, count(*) AS c FROM public.{t}" for t in tables
     )
     sql = (
         "SELECT json_build_object("
@@ -101,6 +141,152 @@ def _collect_db_summary(ssh, log=None) -> dict:
         if log:
             log(f"  WARN: 收集数据库统计失败（不影响恢复）: {e}")
         return {}
+
+
+def _collect_applied_migrations(ssh, log=None) -> list[str]:
+    """读取备份源库已应用的迁移版本列表（旧库无 schema_migrations 时返回空列表）。"""
+    try:
+        data = _psql_json(
+            ssh,
+            "SELECT COALESCE(json_agg(version ORDER BY version), '[]'::json) "
+            "FROM public.schema_migrations",
+            timeout=30,
+        )
+        return [str(v) for v in data] if isinstance(data, list) else []
+    except Exception as e:  # noqa: BLE001
+        if log:
+            log(f"  WARN: 读取 schema_migrations 失败（忽略）: {e}")
+        return []
+
+
+def _remote_git_commit(ssh, project_dir: str, log=None) -> str:
+    """读取备份源 VPS 项目目录当前 git commit（失败返回空字符串）。"""
+    try:
+        rc, out, _ = run_remote(
+            ssh,
+            f"git -C {shlex.quote(project_dir)} rev-parse HEAD",
+            timeout=30,
+        )
+    except Exception as e:  # noqa: BLE001
+        if log:
+            log(f"  WARN: 读取 git commit 失败（忽略）: {e}")
+        return ""
+    if rc != 0:
+        return ""
+    commit = (out or "").strip().splitlines()[-1].strip() if out else ""
+    return commit if len(commit) == 40 else ""
+
+
+def _local_migration_versions() -> list[str]:
+    """当前代码仓库 migrations/ 下的迁移版本（按文件名排序）。"""
+    mig_dir = Path(__file__).resolve().parent.parent / "migrations"
+    if not mig_dir.is_dir():
+        return []
+    return sorted(
+        p.stem for p in mig_dir.glob("*.sql")
+        if p.is_file() and not p.name.startswith("_")
+    )
+
+
+def _migration_compat_warnings(backup_versions: list[str] | None,
+                               local_versions: list[str] | None = None) -> list[str]:
+    """对比备份库已应用迁移与当前代码迁移，返回兼容性告警列表。
+
+    - 备份缺少当前代码已有迁移：恢复后需补跑迁移（恢复流程会自动执行）
+    - 备份包含当前代码没有的迁移：说明备份来自更新版本，旧代码可能不兼容
+    """
+    if not backup_versions:
+        return []
+    local = list(local_versions if local_versions is not None else _local_migration_versions())
+    warnings: list[str] = []
+    missing = [v for v in local if v not in backup_versions]
+    unknown = [v for v in backup_versions if v not in local]
+    if missing:
+        warnings.append(
+            "备份库缺少当前代码的迁移: " + ", ".join(missing)
+            + "（恢复后将自动执行未应用迁移）"
+        )
+    if unknown:
+        warnings.append(
+            "备份库包含当前代码不存在的迁移: " + ", ".join(unknown)
+            + "（备份可能来自更新版本代码，请确认代码版本后再恢复）"
+        )
+    return warnings
+
+
+def _env_lines(data: bytes | None) -> list[str]:
+    if not data:
+        return []
+    return data.decode("utf-8", "replace").splitlines()
+
+
+def _extract_env_value(data: bytes | None, key: str) -> str | None:
+    """从 .env 字节内容中提取指定键的值（跳过注释行）。"""
+    for raw in _env_lines(data):
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        if k.strip() == key:
+            return v.strip()
+    return None
+
+
+def _merge_required_env(backup_data: bytes, current_data: bytes | None = None,
+                        required_keys: tuple[str, ...] = REQUIRED_ENV_KEYS) -> tuple[bytes, list[str]]:
+    """校验备份 .env 的必填键；缺失或为空的键优先用当前 VPS .env 的值补齐。
+
+    返回 (合并后的 .env 字节, 告警列表)。备份已有的有效值不会被覆盖。
+    """
+    warnings: list[str] = []
+    try:
+        text = backup_data.decode("utf-8")
+    except UnicodeDecodeError:
+        return backup_data, ["备份 .env 不是合法 UTF-8，跳过必填键校验"]
+
+    lines = text.splitlines()
+    for key in required_keys:
+        found_idx = None
+        for idx, raw in enumerate(lines):
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            if k.strip() == key:
+                found_idx = idx
+                if v.strip():
+                    break
+        has_value = found_idx is not None and lines[found_idx].partition("=")[2].strip() != ""
+        if has_value:
+            continue
+        current_val = _extract_env_value(current_data, key)
+        if current_val:
+            if found_idx is not None:
+                lines[found_idx] = f"{key}={current_val}"
+            else:
+                lines.append(f"{key}={current_val}")
+            warnings.append(f"备份 .env 缺少 {key}，已保留当前 VPS .env 的值")
+        else:
+            warnings.append(f"备份 .env 缺少必填键 {key}，当前 VPS .env 也无值，请手动检查")
+
+    merged = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+    return merged, warnings
+
+
+def _config_file_content_check(meta: dict, data: bytes | None) -> tuple[bool, str]:
+    """校验下载到的配置文件内容是否与 manifest 元数据一致（大小 + SHA256）。"""
+    if data is None:
+        return False, "下载失败"
+    expected_size = meta.get("size")
+    if expected_size and len(data) != int(expected_size):
+        return False, f"大小与清单不一致（清单 {expected_size}，实际 {len(data)}）"
+    expected_sha = meta.get("sha256")
+    if expected_sha:
+        actual_sha = sha256_bytes(data)
+        if actual_sha != expected_sha:
+            return False, f"SHA256 不一致（实际 {actual_sha[:12]}…）"
+        return True, "存在、大小与 SHA256 一致"
+    return True, "存在且大小一致（清单无 SHA256）"
 
 
 def _remote_dump(ssh, remote_path: str, timeout: int = 900) -> None:
@@ -400,9 +586,10 @@ def do_backup(log=print, keep: int | None = None, tmp_dir: str | None = None) ->
 
         config_bytes: dict[str, bytes] = {}
         config_errors: dict[str, str] = {}
-        for name in (".env", "docker-compose.yml"):
+        for name in (".env", "docker-compose.yml", "b2_schedule.json"):
+            rel_path = CONFIG_BACKUP_RELPATHS.get(name, name)
             try:
-                data = sftp_read(ssh, f"{project_dir}/{name}")
+                data = sftp_read(ssh, f"{project_dir}/{rel_path}")
                 config_bytes[name] = data
                 log(f"  OK: {name} ({format_size(len(data))})")
             except Exception as e:  # noqa: BLE001
@@ -415,6 +602,13 @@ def do_backup(log=print, keep: int | None = None, tmp_dir: str | None = None) ->
         except Exception as e:  # noqa: BLE001
             config_errors["relay_config.json"] = str(e)
             log(f"  WARN: 读取 relay_config.json 失败: {e}")
+
+        git_commit = _remote_git_commit(ssh, project_dir, log)
+        applied_migrations = _collect_applied_migrations(ssh, log)
+        if git_commit:
+            log(f"  OK: 源码版本 {git_commit[:12]}")
+        if applied_migrations:
+            log(f"  OK: 已应用迁移 {len(applied_migrations)} 个（最新 {applied_migrations[-1]}）")
 
         # 4) 上传（manifest 最后上传，作为备份完整的提交标志）
         log("\n--- 4/4 上传到 Backblaze B2 ---")
@@ -444,6 +638,7 @@ def do_backup(log=print, keep: int | None = None, tmp_dir: str | None = None) ->
                 "db_name": get_vps_db_name(),
                 "container": get_vps_container(),
                 "project_dir": project_dir,
+                "git_commit": git_commit,
             },
             "dump": {
                 "filename": "db_dump.sql.gz",
@@ -458,13 +653,14 @@ def do_backup(log=print, keep: int | None = None, tmp_dir: str | None = None) ->
             },
             "config_files": _build_files_meta(
                 work_dir,
-                [(n, config_bytes.get(n)) for n in (".env", "docker-compose.yml", "relay_config.json")],
+                [(n, config_bytes.get(n)) for n in CONFIG_BACKUP_NAMES],
             ),
             "missing_config_files": config_errors,
             "db": {
                 "server_version": db_summary.get("server_version", ""),
                 "db_size_bytes": int(db_summary.get("db_size_bytes") or 0),
                 "table_counts": counts,
+                "applied_migrations": applied_migrations,
             },
         }
         manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
@@ -562,8 +758,17 @@ def verify_backup(log=print, folder: str | None = None, tmp_dir: str | None = No
                                    "detail": f"{info['size']} bytes"})
                     cfg_meta = manifest.get("config_files") or {}
                     for cname, meta in cfg_meta.items():
-                        exists = cname in names and (not meta.get("size") or names[cname] == int(meta["size"]))
-                        checks.append({"name": f"配置文件 {cname}", "ok": exists, "detail": "存在且大小一致" if exists else "缺失或大小不符"})
+                        if cname not in names:
+                            ok_cfg, detail_cfg = False, "缺失"
+                        elif meta.get("size") and names[cname] != int(meta["size"]):
+                            ok_cfg, detail_cfg = False, (
+                                f"大小与清单不一致（清单 {meta['size']}，对象 {names[cname]}）"
+                            )
+                        else:
+                            log(f"  下载配置文件 {cname} 校验 SHA256 ...")
+                            cfg_data = download_from_b2(f"{folder}/{cname}")
+                            ok_cfg, detail_cfg = _config_file_content_check(meta, cfg_data)
+                        checks.append({"name": f"配置文件 {cname}", "ok": ok_cfg, "detail": detail_cfg})
         ok = all(c["ok"] for c in checks if not c["name"].startswith("manifest.json 存在"))
         log("\n=== 校验结果 ===")
         for c in checks:
@@ -603,22 +808,110 @@ def _resolve_folder(folder: str | None, log, need_db: bool = True) -> str:
     raise RuntimeError("B2 中没有可用的完整备份（旧备份缺少 db_dump.sql.gz）")
 
 
-def _restore_config_files(ssh, folder: str, project_dir: str, log, config_files: dict[str, bytes]) -> list[str]:
-    """将 .env / docker-compose.yml 原子写回 VPS，并保留 .bak_<ts> 备份。"""
+def _repo_compose_bytes() -> bytes | None:
+    """当前代码仓库内的 docker-compose.yml 内容（用于防止旧备份回退 compose）。"""
+    path = Path(__file__).resolve().parent.parent / "docker-compose.yml"
+    try:
+        return path.read_bytes() if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _restore_config_files(ssh, folder: str, project_dir: str, log,
+                          config_files: dict[str, bytes],
+                          warnings: list[str] | None = None) -> list[str]:
+    """将 .env / b2_schedule.json 原子写回 VPS，并保留 .bak_<ts> 备份。
+
+    - docker-compose.yml 以仓库版本为准：与仓库一致则不覆盖；不一致则保留仓库版本并告警
+    - .env 校验必填键，备份缺失的键用当前 VPS .env 补齐
+    """
     restored: list[str] = []
     ts = timestamp_str()
+    warn_list = warnings if warnings is not None else []
     for name, data in config_files.items():
-        remote_path = f"{project_dir}/{name}"
+        rel_path = CONFIG_BACKUP_RELPATHS.get(name, name)
+        remote_path = f"{project_dir}/{rel_path}"
         backup_path = f"{remote_path}.bak_{ts}"
         tmp_path = f"{remote_path}.tmp_{ts}"
-        rc, _, err = run_remote(ssh, f"cp -p {shlex.quote(remote_path)} {shlex.quote(backup_path)} 2>/dev/null || true")
+
+        if name == "docker-compose.yml":
+            repo_data = _repo_compose_bytes()
+            if repo_data is not None:
+                if repo_data.strip() != data.strip():
+                    msg = "备份 docker-compose.yml 与当前仓库版本不一致，已保留仓库版本（不覆盖）"
+                    log(f"  WARN: {msg}")
+                    warn_list.append(msg)
+                else:
+                    log("  OK: docker-compose.yml 与当前仓库一致，无需覆盖")
+                continue
+
+        if name == ".env":
+            current_env = None
+            try:
+                current_env = sftp_read(ssh, f"{project_dir}/.env")
+            except Exception:  # noqa: BLE001
+                current_env = None
+            data, env_warnings = _merge_required_env(data, current_env)
+            for w in env_warnings:
+                log(f"  WARN: {w}")
+                warn_list.append(w)
+
+        parent_dir = remote_path.rsplit("/", 1)[0] if "/" in remote_path else "."
+        rc, _, err = run_remote(ssh, f"mkdir -p {shlex.quote(parent_dir)}")
+        if rc != 0:
+            raise RuntimeError(f"创建目录 {parent_dir} 失败: {err[:200]}")
+        run_remote(ssh, f"cp -p {shlex.quote(remote_path)} {shlex.quote(backup_path)} 2>/dev/null || true")
         sftp_write(ssh, tmp_path, data)
         rc, _, err = run_remote(ssh, f"mv -f {shlex.quote(tmp_path)} {shlex.quote(remote_path)}")
         if rc != 0:
             raise RuntimeError(f"写入 {remote_path} 失败: {err[:200]}")
         restored.append(name)
-        log(f"  OK: {name} 已恢复（旧文件备份为 {name}.bak_{ts}）")
+        if rel_path != name:
+            log(f"  OK: {name} 已恢复（→ {rel_path}，旧文件备份为 {rel_path}.bak_{ts}）")
+        else:
+            log(f"  OK: {name} 已恢复（旧文件备份为 {name}.bak_{ts}）")
     return restored
+
+
+def _run_migrations_on_vps(ssh, log) -> list[str] | None:
+    """恢复数据库后在 VPS 上即时执行未应用的版本化迁移。
+
+    优先通过运行中的 Web 容器执行（与 Web 启动同一份 backend.migrations 代码）；
+    容器不存在（如冷恢复部署前）返回 None，由后续 Web 启动时自动执行。
+    """
+    container = get_vps_web_container()
+    rc, out, _ = run_remote(
+        ssh,
+        f"docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(container)} 2>/dev/null || true",
+        timeout=30,
+    )
+    if rc != 0 or (out or "").strip() != "true":
+        log(f"  INFO: Web 容器 {container} 未运行，跳过即时迁移（Web 启动时会自动执行 migrations/）")
+        return None
+
+    script = (
+        "import json; "
+        "from backend.migrations import run_migrations; "
+        "print('MIGRATIONS_RESULT=' + json.dumps(run_migrations(), ensure_ascii=False))"
+    )
+    rc, out, err = run_remote(
+        ssh,
+        f"docker exec {shlex.quote(container)} python -c {shlex.quote(script)}",
+        timeout=180,
+    )
+    if rc != 0:
+        log(f"  WARN: 恢复后自动迁移失败（可手动重启 Web 触发迁移）: {_extract_sql_errors(err or out)}")
+        return None
+    applied: list[str] = []
+    for line in (out or "").splitlines():
+        if line.startswith("MIGRATIONS_RESULT="):
+            try:
+                result = json.loads(line[len("MIGRATIONS_RESULT="):])
+                applied = [str(v) for v in (result.get("applied") or [])]
+            except Exception:  # noqa: BLE001
+                pass
+    log(f"  OK: 数据库迁移已对齐当前代码（本次新应用 {len(applied)} 个: {', '.join(applied) or '无'}）")
+    return applied
 
 
 def do_restore(
@@ -646,6 +939,7 @@ def do_restore(
     summary: dict = {
         "folder": folder, "db_restored": False, "config_restored": [],
         "pre_restore_snapshot": "", "table_counts": {}, "warnings": [],
+        "migrations": [],
     }
 
     try:
@@ -661,6 +955,11 @@ def do_restore(
         if manifest is None:
             summary["warnings"].append("备份无 manifest.json（旧版备份），将执行基础完整性校验")
             log("  WARN: 备份无 manifest.json，执行基础完整性校验（gzip + SQL 结构）")
+        elif not config_only:
+            backup_migrations = ((manifest.get("db") or {}).get("applied_migrations") or [])
+            for w in _migration_compat_warnings(backup_migrations):
+                log(f"  WARN: {w}")
+                summary["warnings"].append(w)
 
         # 下载并校验 dump —— 校验不通过绝不触碰生产库
         dump_info = None
@@ -687,13 +986,13 @@ def do_restore(
         # 配置文件内容
         config_files: dict[str, bytes] = {}
         if not db_only:
-            for name in (".env", "docker-compose.yml", "relay_config.json"):
+            for name in CONFIG_BACKUP_NAMES:
                 if name in names:
                     data = download_from_b2(f"{folder}/{name}")
                     if data is not None:
                         config_files[name] = data
             if not config_files:
-                log("  WARN: 备份中没有 .env / docker-compose.yml / relay_config.json，跳过配置文件恢复")
+                log("  WARN: 备份中没有 .env / docker-compose.yml / relay_config.json / b2_schedule.json，跳过配置文件恢复")
                 summary["warnings"].append("备份中没有配置文件")
 
         # 连接 SSH 执行
@@ -780,6 +1079,13 @@ def do_restore(
                             f"恢复后核心表校验失败（{', '.join(critical_bad)}），已自动回滚到恢复前快照: {snap_path}"
                         )
                     log("  数据校验通过")
+
+                    # 恢复旧备份时，需补齐备份之后新增的迁移（新表/新列）
+                    log("\n--- 恢复后数据库迁移 ---")
+                    summary["migrations"] = _run_migrations_on_vps(ssh, log) or []
+                    if summary["migrations"]:
+                        after_mig = _collect_db_summary(ssh, log)
+                        summary["table_counts"] = after_mig.get("table_counts") or summary["table_counts"]
                 finally:
                     try:
                         run_remote(ssh, f"rm -f {shlex.quote(remote_gz)} {shlex.quote(remote_log)}")
@@ -796,12 +1102,14 @@ def do_restore(
                 restored = []
                 relay_cfg = config_files.pop("relay_config.json", None)
                 if config_files:
-                    restored = _restore_config_files(ssh, folder, project_dir, log, config_files)
+                    restored = _restore_config_files(
+                        ssh, folder, project_dir, log, config_files, summary["warnings"]
+                    )
                 if relay_cfg is not None:
                     _restore_relay_config(ssh, relay_cfg, log, ts)
                     restored.append("relay_config.json")
                 summary["config_restored"] = restored
-                log("  注意: .env / docker-compose.yml 需重启 Web 服务后生效")
+                log("  注意: .env 变更需重启 Web 服务后生效（docker-compose.yml 以仓库版本为准）")
                 log(f"    cd {project_dir} && docker compose up -d --force-recreate web")
 
             log("\n=== 恢复完成 ===")

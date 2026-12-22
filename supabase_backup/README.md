@@ -28,21 +28,23 @@ supabase_backup/
 | `db_dump.sql.gz` | `pg_dump --clean --if-exists` 全库导出（经 SSH 管道 `gzip` 压缩） |
 | `.env` | VPS 项目 `.env`（如存在） |
 | `docker-compose.yml` | VPS 项目 compose 文件（如存在） |
-| `relay_config.json` | HF 中继运行配置（`relay-data` 卷内，含 `worker_urls`、调度器开关、流水线覆盖项等；容器读取优先，回退卷文件） |
-| `manifest.json` | **最后上传**的清单：SHA256、大小、表行数摘要、创建时间、`version: 2` |
+| `relay_config.json` | HF 中继运行配置（`relay-data` 卷内，含 `worker_urls`、调度器开关、`worker_slots` 等；容器读取优先，回退卷文件） |
+| `b2_schedule.json` | 定时备份配置与上次执行结果（宿主机 `backups/b2_schedule.json`，恢复后定时备份不会丢失） |
+| `manifest.json` | **最后上传**的清单：SHA256、大小、表行数摘要、已应用迁移列表、源码 git commit、创建时间、`version: 3` |
 
 `manifest.json` 是原子提交标志：只有它上传成功，这份备份才算完整；任何一步失败都会清理半成品目录。
 
 ## 还原流程（`ops.do_restore`）
 
-1. **校验备份**：下载 `db_dump.sql.gz` → 核对清单中的大小与 SHA256 → `gzip -t` → 解压检查 SQL 结构（`CREATE TABLE`、结束标记、关键表存在）。校验不通过**绝不触碰数据库**
-2. **检查运行中任务**：`run_tasks` 中有 queued/running/stopping 任务时默认中止（Web 端勾选「强制恢复」可忽略）
+1. **校验备份**：下载 `db_dump.sql.gz` → 核对清单中的大小与 SHA256 → `gzip -t` → 解压检查 SQL 结构（`CREATE TABLE`、结束标记、关键表存在）；配置文件同样校验大小与 SHA256。校验不通过**绝不触碰数据库**
+2. **检查运行中任务与迁移兼容性**：`run_tasks` 中有 queued/running/stopping 任务时默认中止（Web 端勾选「强制恢复」可忽略）；对比清单中的 `db.applied_migrations` 与当前代码 `migrations/`，备份较早时提示恢复后将自动补跑迁移
 3. **恢复前安全快照**：在 VPS 上用 `pg_dump` 现库生成 `pre_restore_<ts>.sql.gz` 存到 `/root/audiobook_restore_snapshots`（保留最近 3 份），并核对非空；快照失败即中止
 4. **上传并核对**：把备份 dump 上传到 VPS 临时目录并校验远端 SHA256
 5. **单事务恢复**：`psql -v ON_ERROR_STOP=1 --single-transaction` 导入，任何 SQL 错误整体回滚
-6. **恢复后行数核对**：逐表对比备份清单与现库行数；`books` / `audiobook_chapters` / `global_settings` / `channels` 等核心表不一致时，**自动用刚才的快照回滚**并报错
-7. **配置还原**（非 `--db-only` 时）：原文件先备份为 `.bak_<ts>`，再原子替换；`relay_config.json` 写回中继容器（运行中则 `docker restart` 生效），容器不存在时写入 `relay-data` 卷（首次启动自动加载）
-8. 还原成功后 Web 端会自动重置数据库连接池
+6. **恢复后行数核对**：逐表对比备份清单与现库行数（覆盖 `channel_runtime_settings`、`channel_view_snapshots` 等近期新增业务表）；核心表缺失/为空时**自动用刚才的快照回滚**并报错
+7. **恢复后自动迁移**：若 Web 容器在运行，调用 `docker exec ... python -c "from backend.migrations import run_migrations..."` 补齐恢复旧备份后缺失的迁移；Web 未运行（如冷恢复部署前）则跳过，由 Web 启动时自动执行。Web 端恢复还会在进程内幂等校验一次迁移
+8. **配置还原**（非 `--db-only` 时）：原文件先备份为 `.bak_<ts>`，再原子替换；`.env` 校验必填键并用当前值补齐缺失项；`docker-compose.yml` 以仓库版本为准（与仓库不一致时保留仓库版本并告警，防止旧备份回退 compose）；`b2_schedule.json` 写回 `backups/`；`relay_config.json` 写回中继容器（运行中则 `docker restart` 生效），容器不存在时写入 `relay-data` 卷（首次启动自动加载）
+9. 还原成功后 Web 端会自动重置数据库连接池
 
 > 整站冷恢复（VPS 完全损毁、只剩 GitHub + B2）：```bash scripts/disaster_recovery/cold_restore.sh ...```，说明见 [scripts/disaster_recovery/README.md](../scripts/disaster_recovery/README.md)。
 
@@ -87,6 +89,7 @@ python -m supabase_backup.restore --folder 20261216_092450 --force --db-only
 | `VPS_SNAPSHOT_DIR` | 恢复前快照目录（默认 `/root/audiobook_restore_snapshots`） |
 | `VPS_RELAY_CONTAINER` | 中继容器名（可选，默认 `hf-vps-relay`） |
 | `VPS_RELAY_CONFIG_PATH` | 容器内中继配置文件路径（可选，默认 `/data/relay_config.json`） |
-| `BACKUP_KEEP` | 保留最近 N 份备份（默认 2） |
+| `VPS_WEB_CONTAINER` | Web 容器名（可选，默认 `audiobook_web`；恢复后即时执行迁移用） |
+| `BACKUP_KEEP` | 保留最近 N 份备份（代码默认 7，线上当前配置为 2） |
 
 > 安全提示：`global_settings` 中的 B2 / VPS 凭据属于敏感信息，请勿提交到 Git；仓库内不再保留任何默认 IP / 密码 / bucket 名称。

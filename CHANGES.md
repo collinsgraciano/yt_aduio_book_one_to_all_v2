@@ -140,3 +140,23 @@
 - `api/channels.py` / `models/channel.py`：`ChannelCreate` 新增 `reuse_from_channel` 并透传；`list_channels` 返回 `has_client_secret`，重复明细行附带 `has_client_secret`。
 - `channels.html`：新增频道表单的显示名 / 描述 / 代理 `onchange` 实时对比已有频道，命中即弹出「发现已存在的配置」窗口（隐藏新增弹窗避免叠加），展示匹配频道除频道名外的配置（显示名 / 分组 / 描述 / 代理 / OAuth client_secret 有无 / 频道运行配置预览），支持「复用配置」一键填入并记录 `reuse_from_channel`，表单顶部显示复用来源横幅（可取消复用）；服务端 409 同样进入该窗口，保留「仍然创建」。
 - `tests/test_channel_duplicates.py`：新增 8 条用例（显示名重复、复用复制 secret 与配置、显式 secret 优先、来源频道不拦截但其他频道仍拦截、来源无配置回落默认值、来源不存在 / 复用自身报错），全部 65 条 pytest 通过。
+
+## 复用 OAuth client_secret 的可见性增强（2026-12-22）
+
+- 核实：复用创建的新频道（如 `粉笔书社` 复用 `街角书咖`）在数据库中 `channels.oauth_client_secret` 与来源频道完全一致——后端复制逻辑有效；原先前端文件选择框受浏览器限制无法自动填充文件，导致看起来「没有复用」。
+- `channel_service.py`：`list_channels` 与重复明细新增 `oauth_client_id`（从 `oauth_client_secret` 的 `installed/web.client_id` 提取，非敏感）。
+- `channels.html`：复用窗口的 OAuth 行展示 `client_id`；新增频道表单的 `OAuth client_secret.json` 下方提示区在选择复用后显示绿色「将沿用来源频道「X」的 client_secret.json（client_id：…），无需重新上传」；选择新文件时提示改用新文件；取消复用清空文件框与提示。
+- `channel_detail.html`：频道信息卡新增「OAuth client_secret」一行，显示已配置/未配置及 `client_id`，便于创建后确认复用结果。
+
+## 备份/恢复与当前代码对齐整改（2026-12-23）
+
+- `supabase_backup/ops.py`：
+  - 备份新增 `b2_schedule.json`（`backups/b2_schedule.json`，定时备份配置与上次结果），冷恢复后自动备份计划不再丢失。
+  - `KEY_TABLES` 增加 `channel_runtime_settings`、`channel_view_snapshots`、`hf_worker_stats`；`CRITICAL_TABLES` 增加 `channel_runtime_settings`、`channel_view_snapshots`；表统计只查实际存在的表，兼容旧备份。
+  - 恢复后若 Web 容器在运行，自动 `docker exec` 执行 `backend.migrations.run_migrations()` 补齐旧备份缺失迁移；Web 端 `_restore_job` 额外做一次进程内幂等迁移校验；清单记录 `db.applied_migrations` 与 `source.git_commit`，恢复前对比当前 `migrations/` 输出兼容性告警。
+  - 恢复配置时：`.env` 校验必填键（含 `RELAY_API_KEY` / `RELAY_WEB_PASSWORD`），备份缺失的键用当前 VPS 值补齐；`docker-compose.yml` 以仓库版本为准，不一致时保留仓库版本并告警（防止旧备份回退 compose）；`b2_schedule.json` 写入 `backups/`。
+  - `verify_backup` 对配置文件同时校验大小与 SHA256。
+- `scripts/disaster_recovery/cold_restore.sh`：`.env` 校验补齐 `RELAY_API_KEY` / `RELAY_WEB_PASSWORD`；恢复后检查 `b2_schedule.json` 与 `pending_resume` 数量并提示 `output_data` 未备份。
+- `backend/api/b2_backup.py`：恢复摘要包含 migrations/warnings；恢复后进程内迁移校验。
+- 文档：更新 `supabase_backup/README.md`、`scripts/disaster_recovery/README.md`；`scripts/db_backup`、`scripts/data_migration`、`scripts/project_migration` README 标注 legacy 废弃。
+- 新增 `tests/test_backup_restore_sync.py`（6 条纯逻辑单测）。

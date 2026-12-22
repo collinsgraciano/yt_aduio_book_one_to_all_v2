@@ -296,6 +296,8 @@ def _summarize_result(result) -> dict:
             "config_restored": result.get("config_restored", []),
             "pre_restore_snapshot": result.get("pre_restore_snapshot", ""),
             "table_counts": result.get("table_counts", {}),
+            "migrations": result.get("migrations", []),
+            "warnings": result.get("warnings", []),
         }
     if "ok" in result:
         return {"folder": result.get("folder"), "ok": result.get("ok")}
@@ -320,6 +322,17 @@ def _restore_job(log, folder, db_only, config_only, force) -> dict:
         force=force, tmp_dir=str(_TMP_DIR),
     )
     if result.get("db_restored"):
+        # ops.do_restore 已通过 docker exec 尝试执行迁移；这里再在 Web 进程内校验一次（幂等），
+        # 确保无论恢复由 Web 还是 CLI 触发，数据库结构都与当前代码一致
+        try:
+            from ..migrations import run_migrations
+            log("  进程内迁移校验（幂等）...")
+            mig = run_migrations()
+            log(f"  迁移校验完成: 本次新应用 {len(mig.get('applied') or [])} 个，共 {mig.get('total', 0)} 个迁移文件")
+            if mig.get("applied"):
+                result["migrations"] = sorted(set(result.get("migrations") or []) | set(mig["applied"]))
+        except Exception as e:  # noqa: BLE001
+            log(f"  WARN: 进程内迁移校验失败: {e}")
         _reset_pools(log)
     return result
 

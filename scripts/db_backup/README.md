@@ -1,5 +1,9 @@
 # 数据库备份与恢复
 
+> **⚠️ 已废弃（legacy，仅保留作历史参考）**：本目录旧脚本不再作为现行备份方案维护。
+> 当前请使用 Web「数据备份」页 / `supabase_backup/`（B2 云备份 + 校验 + 自动恢复前快照 + 版本化迁移），
+> 整站冷恢复见 [scripts/disaster_recovery/README.md](../disaster_recovery/README.md)。
+
 ## 文件说明
 
 | 脚本 | 说明 |
