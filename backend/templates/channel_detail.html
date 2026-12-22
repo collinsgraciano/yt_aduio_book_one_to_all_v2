@@ -21,6 +21,7 @@
                 <tr><td>描述</td><td id="ch-desc">-</td></tr>
                 <tr><td>代理</td><td><input class="form-control form-control-sm d-inline-block" id="ch-proxy-input" style="width:auto;" placeholder="留空则直连"> <button class="btn btn-sm btn-outline-primary" onclick="saveProxy()">保存</button> <button class="btn btn-sm btn-outline-info" onclick="testProxy('ch-proxy-input')">测试</button> <span id="proxy-test-result"></span></td></tr>
                 <tr><td>OAuth 状态</td><td id="ch-oauth">-</td></tr>
+                <tr><td>OAuth client_secret</td><td id="ch-secret-status">-</td></tr>
                 <tr><td>创建时间</td><td id="ch-created">-</td></tr>
             </table>
         </div>
@@ -106,6 +107,11 @@ async function loadChannel() {
         document.getElementById('ch-oauth').innerHTML = oauth.has_credentials
             ? `<span class="badge bg-success">已授权</span><br><small class="text-muted">${fmtTime(oauth.credential_updated_at)}</small>`
             : '<span class="badge bg-secondary">未授权</span>';
+        const sec = ch.oauth_client_secret || null;
+        const secInfo = sec ? (sec.installed || sec.web || {}) : {};
+        document.getElementById('ch-secret-status').innerHTML = sec
+            ? `<span class="badge bg-success">已配置</span>${secInfo.client_id ? `<div class="small text-muted mt-1" style="word-break:break-all;">client_id：<code>${_escHtml(secInfo.client_id)}</code></div>` : ''}`
+            : '<span class="badge bg-danger">未配置</span>';
         document.getElementById('ch-created').textContent = fmtTime(ch.created_at);
 
         configSchema = schema;

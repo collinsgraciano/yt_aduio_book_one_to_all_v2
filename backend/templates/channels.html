@@ -61,7 +61,7 @@
                 <div class="mb-3"><label class="form-label">分组</label><input class="form-control" id="ch-group" placeholder="可选，如: A组" list="group-list"><datalist id="group-list"></datalist></div>
                 <div class="mb-3"><label class="form-label">描述</label><textarea class="form-control" id="ch-desc" rows="2" onchange="onAddConfigChange()"></textarea></div>
                 <div class="mb-3"><label class="form-label">代理地址</label><div class="input-group"><input class="form-control" id="ch-proxy" placeholder="如: socks5://127.0.0.1:1080（留空则直连）" onchange="onAddConfigChange()"><button class="btn btn-outline-info" type="button" onclick="testProxyNew()">测试</button></div><div class="form-text">该频道的所有网络操作（OAuth授权、Token刷新、YouTube上传等）都将通过此代理 <span id="new-proxy-test-result"></span></div></div>
-                <div class="mb-3"><label class="form-label">OAuth client_secret.json</label><input class="form-control" type="file" id="ch-secret" accept=".json"><div class="form-text">若复用已有频道配置且此处不选择文件，将自动沿用来源频道的 OAuth client_secret。</div></div>
+                <div class="mb-3"><label class="form-label">OAuth client_secret.json</label><input class="form-control" type="file" id="ch-secret" accept=".json" onchange="onSecretFileChange()"><div class="form-text" id="secret-reuse-hint">若复用已有频道配置且此处不选择文件，将自动沿用来源频道的 OAuth client_secret。</div></div>
                 <div class="form-text">填写已存在的显示名 / 描述 / 代理时，会自动弹出对应频道的其余配置供一键复用（频道名除外）。</div>
             </div>
             <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary" onclick="createChannel()">创建</button></div>
@@ -521,7 +521,7 @@ function _renderDupTable(list, configs = {}) {
                         ? `<span class="small text-break">${_escHtml(ch.description)}</span>`
                         : '<span class="text-muted">-</span>';
                     const secretBadge = ch.has_client_secret
-                        ? '<span class="badge bg-success">有 client_secret（可复用）</span>'
+                        ? `<span class="badge bg-success">有 client_secret（可复用）</span>${ch.oauth_client_id ? `<div class="small text-muted mt-1">client_id：<code>${_escHtml(ch.oauth_client_id)}</code></div>` : ''}`
                         : '<span class="badge bg-secondary">无 client_secret</span>';
                     let cfgHtml;
                     if (cfg === undefined) {
@@ -667,6 +667,27 @@ function chooseReuseSource(channelName) {
 
 function renderReuseBanner() {
     const el = document.getElementById('reuse-source-banner');
+    const hint = document.getElementById('secret-reuse-hint');
+    const fileInput = document.getElementById('ch-secret');
+    const hasNewFile = !!(fileInput && fileInput.files && fileInput.files[0]);
+    if (hint) {
+        hint.classList.remove('text-success', 'fw-semibold');
+        if (_reuseSource && !hasNewFile) {
+            const src = _allChannels.find(c => c.channel_name === _reuseSource) || _dupMatchedMap[_reuseSource];
+            const cid = src && src.oauth_client_id
+                ? `（client_id：<code>${_escHtml(src.oauth_client_id)}</code>）`
+                : '';
+            if (src && src.has_client_secret) {
+                hint.innerHTML = `<span class="text-success fw-semibold"><i class="bi bi-check-circle"></i> 将沿用来源频道「${_escHtml(_reuseSource)}」的 OAuth client_secret.json${cid}，无需重新上传</span>；如在此选择新文件，则以新文件为准。`;
+            } else {
+                hint.innerHTML = `<span class="text-warning fw-semibold"><i class="bi bi-exclamation-triangle"></i> 来源频道「${_escHtml(_reuseSource)}」没有可用的 OAuth client_secret.json，请在此上传</span>。`;
+            }
+        } else if (_reuseSource && hasNewFile) {
+            hint.innerHTML = `<span class="text-success fw-semibold"><i class="bi bi-check-circle"></i> 已选择新文件，将使用新上传的 OAuth client_secret.json（覆盖来源频道密钥）</span>。`;
+        } else {
+            hint.textContent = '若复用已有频道配置且此处不选择文件，将自动沿用来源频道的 OAuth client_secret。';
+        }
+    }
     if (!el) return;
     if (!_reuseSource) { el.classList.add('d-none'); el.innerHTML = ''; return; }
     el.classList.remove('d-none');
@@ -674,8 +695,14 @@ function renderReuseBanner() {
         <button type="button" class="btn btn-sm btn-outline-secondary ms-2" onclick="cancelReuseSource()">取消复用</button>`;
 }
 
+function onSecretFileChange() {
+    renderReuseBanner();
+}
+
 function cancelReuseSource() {
     _reuseSource = '';
+    const fileInput = document.getElementById('ch-secret');
+    if (fileInput) fileInput.value = '';
     renderReuseBanner();
 }
 
@@ -779,6 +806,8 @@ async function doCreateChannel(form, force, secret = null, reuseFrom = '') {
     showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 ${t.random_start}–${t.random_end} 随机）` : '频道创建成功');
     _reuseSource = '';
     _pendingChannelCreate = null;
+    const secretInput = document.getElementById('ch-secret');
+    if (secretInput) secretInput.value = '';
     renderReuseBanner();
     const addEl = document.getElementById('addModal');
     const addInst = bootstrap.Modal.getInstance(addEl);

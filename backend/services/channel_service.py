@@ -61,6 +61,8 @@ def list_channels(keyword: Optional[str] = None) -> list[dict]:
                 c.proxy, c.is_active, c.oauth_status, c.last_auth_at,
                 c.created_at, c.updated_at, c.group_name,
                 CASE WHEN c.oauth_client_secret IS NOT NULL THEN true ELSE false END AS has_client_secret,
+                COALESCE(c.oauth_client_secret->'installed'->>'client_id',
+                         c.oauth_client_secret->'web'->>'client_id') AS oauth_client_id,
                 CASE WHEN yc.channel_name IS NOT NULL THEN true ELSE false END AS has_credentials,
                 COALESCE(cc.config_version, 1) AS config_version,
                 (SELECT COUNT(*) FROM public.run_tasks rt WHERE rt.channel_name = c.channel_name
@@ -154,7 +156,9 @@ class DuplicateChannelError(ValueError):
 _DUP_CHANNEL_COLUMNS = (
     "channel_name, display_name, group_name, proxy, description, "
     "oauth_status, is_active, created_at, "
-    "CASE WHEN oauth_client_secret IS NOT NULL THEN true ELSE false END AS has_client_secret"
+    "CASE WHEN oauth_client_secret IS NOT NULL THEN true ELSE false END AS has_client_secret, "
+    "COALESCE(oauth_client_secret->'installed'->>'client_id', "
+    "oauth_client_secret->'web'->>'client_id') AS oauth_client_id"
 )
 
 
