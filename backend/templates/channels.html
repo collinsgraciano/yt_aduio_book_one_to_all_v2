@@ -55,24 +55,26 @@
         <div class="modal-content">
             <div class="modal-header"><h5 class="modal-title">新增频道</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
             <div class="modal-body">
+                <div id="reuse-source-banner" class="alert alert-success py-2 small d-none mb-3"></div>
                 <div class="mb-3"><label class="form-label">频道名（唯一标识）</label><input class="form-control" id="ch-name" placeholder="如: my_channel"></div>
-                <div class="mb-3"><label class="form-label">显示名</label><input class="form-control" id="ch-display" placeholder="可选"></div>
+                <div class="mb-3"><label class="form-label">显示名</label><input class="form-control" id="ch-display" placeholder="可选" onchange="onAddConfigChange()"></div>
                 <div class="mb-3"><label class="form-label">分组</label><input class="form-control" id="ch-group" placeholder="可选，如: A组" list="group-list"><datalist id="group-list"></datalist></div>
-                <div class="mb-3"><label class="form-label">描述</label><textarea class="form-control" id="ch-desc" rows="2"></textarea></div>
-                <div class="mb-3"><label class="form-label">代理地址</label><div class="input-group"><input class="form-control" id="ch-proxy" placeholder="如: socks5://127.0.0.1:1080（留空则直连）"><button class="btn btn-outline-info" type="button" onclick="testProxyNew()">测试</button></div><div class="form-text">该频道的所有网络操作（OAuth授权、Token刷新、YouTube上传等）都将通过此代理 <span id="new-proxy-test-result"></span></div></div>
-                <div class="mb-3"><label class="form-label">OAuth client_secret.json</label><input class="form-control" type="file" id="ch-secret" accept=".json"></div>
+                <div class="mb-3"><label class="form-label">描述</label><textarea class="form-control" id="ch-desc" rows="2" onchange="onAddConfigChange()"></textarea></div>
+                <div class="mb-3"><label class="form-label">代理地址</label><div class="input-group"><input class="form-control" id="ch-proxy" placeholder="如: socks5://127.0.0.1:1080（留空则直连）" onchange="onAddConfigChange()"><button class="btn btn-outline-info" type="button" onclick="testProxyNew()">测试</button></div><div class="form-text">该频道的所有网络操作（OAuth授权、Token刷新、YouTube上传等）都将通过此代理 <span id="new-proxy-test-result"></span></div></div>
+                <div class="mb-3"><label class="form-label">OAuth client_secret.json</label><input class="form-control" type="file" id="ch-secret" accept=".json"><div class="form-text">若复用已有频道配置且此处不选择文件，将自动沿用来源频道的 OAuth client_secret。</div></div>
+                <div class="form-text">填写已存在的显示名 / 描述 / 代理时，会自动弹出对应频道的其余配置供一键复用（频道名除外）。</div>
             </div>
             <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary" onclick="createChannel()">创建</button></div>
         </div>
     </div>
 </div>
 
-<!-- 重复频道提示 Modal -->
+<!-- 重复配置 / 复用配置 Modal -->
 <div class="modal fade" id="dupModal" tabindex="-1">
     <div class="modal-dialog modal-xl modal-dialog-scrollable">
         <div class="modal-content">
             <div class="modal-header">
-                <h5 class="modal-title"><i class="bi bi-exclamation-triangle text-warning"></i> 发现重复频道</h5>
+                <h5 class="modal-title"><i class="bi bi-exclamation-triangle text-warning"></i> 发现已存在的配置</h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body" id="dup-modal-body"></div>
@@ -481,27 +483,76 @@ function _readNewChannelForm() {
     };
 }
 
-function _renderDupTable(list) {
+// 重复检测 / 可复用字段（分组是共用归类，不视为重复）
+const _REUSE_FIELD_META = [
+    { key: 'display_name', label: '显示名', icon: 'bi-person-badge' },
+    { key: 'description', label: '描述', icon: 'bi-chat-left-text' },
+    { key: 'proxy', label: '代理', icon: 'bi-hdd-network' },
+];
+
+// 复用窗口里预览的频道级运行配置
+const _REUSE_CONFIG_PREVIEW_KEYS = [
+    ['TARGET_CATEGORY', '图书分类'],
+    ['MAX_PROCESS_COUNT', '最多处理书籍数'],
+    ['VOLUME_OFFSET_DB', 'BGM 音量偏移(dB)'],
+    ['BGM_DUCKING_MODE', 'BGM 降噪模式'],
+    ['BGM_BASE_GAIN_DB', 'BGM 基础增益(dB)'],
+    ['BGM_INTRO_OUTRO_SECONDS', 'BGM 首尾时长(秒)'],
+    ['YOUTUBE_PRIVACY_STATUS', 'YouTube 隐私状态'],
+    ['YOUTUBE_SCHEDULE_AFTER_HOURS', '定时发布(小时后)'],
+    ['YOUTUBE_DAILY_PUBLISH_LIMIT', '每日发布上限'],
+    ['YOUTUBE_CATEGORY_ID', 'YouTube 分类 ID'],
+];
+
+function _renderDupTable(list, configs = {}) {
     return `<div class="table-responsive">
         <table class="table table-sm table-hover align-middle mb-0">
             <thead><tr>
-                <th>频道名</th><th>显示名</th><th>分组</th><th>代理</th><th>描述</th><th>OAuth</th><th>创建时间</th><th>操作</th>
+                <th style="width:170px;">频道名<div class="fw-normal text-muted small">（不复用）</div></th>
+                <th>可复用的配置（除频道名外）</th>
+                <th style="width:150px;">操作</th>
             </tr></thead>
             <tbody>
                 ${list.map(ch => {
+                    const nameJs = String(ch.channel_name).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+                    const cfg = configs[ch.channel_name];
                     const proxy = ch.proxy ? `<code class="small">${_escHtml(ch.proxy)}</code>` : '<span class="text-muted small">直连</span>';
                     const desc = ch.description
-                        ? `<div class="small text-truncate" style="max-width:220px;" title="${_escHtml(ch.description)}">${_escHtml(ch.description)}</div>`
+                        ? `<span class="small text-break">${_escHtml(ch.description)}</span>`
                         : '<span class="text-muted">-</span>';
+                    const secretBadge = ch.has_client_secret
+                        ? '<span class="badge bg-success">有 client_secret（可复用）</span>'
+                        : '<span class="badge bg-secondary">无 client_secret</span>';
+                    let cfgHtml;
+                    if (cfg === undefined) {
+                        cfgHtml = '<div class="small text-muted">运行配置：加载中...</div>';
+                    } else if (!cfg) {
+                        cfgHtml = '<div class="small text-muted">运行配置：读取失败（复用时不复制运行配置）</div>';
+                    } else {
+                        const items = _REUSE_CONFIG_PREVIEW_KEYS.map(([k, label]) => {
+                            const v = cfg[k];
+                            const val = (v === '' || v === null || v === undefined) ? '（空）' : _escHtml(String(v));
+                            return `<span class="badge bg-light text-dark border fw-normal me-1 mb-1">${label}：${val}</span>`;
+                        }).join('');
+                        cfgHtml = `<div class="small text-muted mb-1">频道运行配置（整体复用；频道名 / 项目标记自动绑定为新频道）</div><div>${items}</div>`;
+                    }
                     return `<tr>
-                        <td><code>${_escHtml(ch.channel_name)}</code></td>
-                        <td>${ch.display_name ? _escHtml(ch.display_name) : '<span class="text-muted">-</span>'}</td>
-                        <td>${ch.group_name ? `<span class="badge bg-info">${_escHtml(ch.group_name)}</span>` : '<span class="text-muted small">-</span>'}</td>
-                        <td style="max-width:200px;" class="text-break">${proxy}</td>
-                        <td>${desc}</td>
-                        <td>${ch.oauth_status === 'authorized' ? '<span class="badge bg-success">已授权</span>' : '<span class="badge bg-secondary">未授权</span>'}</td>
-                        <td class="small text-nowrap">${fmtTime(ch.created_at)}</td>
-                        <td class="text-nowrap"><a href="/channels/${encodeURIComponent(ch.channel_name)}" target="_blank" class="btn btn-sm btn-outline-primary">详情</a></td>
+                        <td>
+                            <code>${_escHtml(ch.channel_name)}</code>
+                            <div class="small text-muted">${ch.oauth_status === 'authorized' ? '已授权' : '未授权'}${ch.is_active === false ? ' · 已停用' : ''}</div>
+                        </td>
+                        <td>
+                            <div class="small mb-1"><span class="text-muted">显示名：</span>${ch.display_name ? _escHtml(ch.display_name) : '<span class="text-muted">-</span>'}
+                                <span class="text-muted ms-2">分组：</span>${ch.group_name ? `<span class="badge bg-info">${_escHtml(ch.group_name)}</span>` : '<span class="text-muted">-</span>'}</div>
+                            <div class="small mb-1"><span class="text-muted">代理：</span>${proxy}</div>
+                            <div class="small mb-1"><span class="text-muted">描述：</span>${desc}</div>
+                            <div class="small mb-1"><span class="text-muted">OAuth：</span>${secretBadge}</div>
+                            ${cfgHtml}
+                        </td>
+                        <td class="text-nowrap">
+                            <button type="button" class="btn btn-sm btn-success" onclick="chooseReuseSource('${nameJs}')"><i class="bi bi-recycle"></i> 复用配置</button>
+                            <a href="/channels/${encodeURIComponent(ch.channel_name)}" target="_blank" class="btn btn-sm btn-outline-primary mt-1">详情</a>
+                        </td>
                     </tr>`;
                 }).join('')}
             </tbody>
@@ -509,31 +560,32 @@ function _renderDupTable(list) {
     </div>`;
 }
 
+async function _fetchChannelConfigs(names) {
+    const out = {};
+    await Promise.all((names || []).map(async (n) => {
+        try {
+            const res = await api(`/api/channels/${encodeURIComponent(n)}/config`);
+            out[n] = (res && res.config) || {};
+        } catch (e) { out[n] = null; }
+    }));
+    return out;
+}
+
 let _dupForceProceed = false;
-let _pendingChannelCreate = null;   // 重复提示后点击「仍然创建」时使用的表单数据（含已解析的 client_secret）
+let _pendingChannelCreate = null;   // 重复提示后点击「仍然创建」时使用的表单数据（含已解析的 client_secret 与复用来源）
+let _reuseSource = '';              // 已选择复用的来源频道名（频道名不复用）
+let _reuseModalBusy = false;
+let _dupMatchedMap = {};            // 当前弹窗中展示的匹配频道（按 channel_name）
 
-function showDuplicateModal(dups, message) {
-    const proxyList = (dups && dups.proxy) || [];
-    const descList = (dups && dups.description) || [];
-    let body = `<div class="alert alert-warning py-2 px-3 small mb-3"><i class="bi bi-exclamation-triangle"></i> ${_escHtml(message || '代理或描述与已有频道重复')}</div>`;
-    if (proxyList.length) {
-        body += `<h6 class="text-danger border-bottom pb-1"><i class="bi bi-hdd-network"></i> 代理重复（${proxyList.length} 个频道）</h6>${_renderDupTable(proxyList)}`;
-    }
-    if (descList.length) {
-        body += `<h6 class="text-danger border-bottom pb-1 mt-3"><i class="bi bi-chat-left-text"></i> 描述重复（${descList.length} 个频道）</h6>${_renderDupTable(descList)}`;
-    }
-    body += '<p class="small text-muted mb-0 mt-3">如确认无需修改，可点击「仍然创建」继续；否则返回修改频道名以外的重复字段。</p>';
-    document.getElementById('dup-modal-body').innerHTML = body;
-
+function _showDupModalEl() {
     const dupEl = document.getElementById('dupModal');
     const addEl = document.getElementById('addModal');
     const addInst = bootstrap.Modal.getInstance(addEl);
     _dupForceProceed = false;
-    // dupModal 关闭后若未执行「仍然创建」，自动回到新增频道表单让用户修改
+    // dupModal 关闭后若未执行「仍然创建 / 复用配置」，自动回到新增频道表单让用户修改
     dupEl.addEventListener('hidden.bs.modal', () => {
         if (!_dupForceProceed) {
-            const inst = bootstrap.Modal.getOrCreateInstance(addEl);
-            inst.show();
+            bootstrap.Modal.getOrCreateInstance(addEl).show();
         }
     }, { once: true });
     const showDup = () => bootstrap.Modal.getOrCreateInstance(dupEl).show();
@@ -543,6 +595,125 @@ function showDuplicateModal(dups, message) {
     } else {
         showDup();
     }
+}
+
+// 弹出「发现已存在的配置」窗口：展示匹配频道除频道名外的配置，供一键复用或仍然创建
+async function openReuseModal(dups, message, pending = null) {
+    if (_reuseModalBusy) {
+        // 正在读取配置/切换弹窗（例如输入框失焦触发弹窗的同时又点了「创建」），稍后重试以免丢失「仍然创建」上下文
+        setTimeout(() => openReuseModal(dups, message, pending), 150);
+        return;
+    }
+    _reuseModalBusy = true;
+    try {
+        _pendingChannelCreate = pending;
+        const forceBtn = document.getElementById('btn-dup-force-create');
+        if (forceBtn) forceBtn.classList.toggle('d-none', !pending);
+        document.getElementById('dup-modal-body').innerHTML = '<div class="text-center text-muted py-4"><span class="spinner-border spinner-border-sm me-2"></span>正在读取匹配频道的配置...</div>';
+        _showDupModalEl();
+
+        const allMatched = [];
+        _dupMatchedMap = {};
+        for (const f of _REUSE_FIELD_META) {
+            for (const ch of (dups && dups[f.key]) || []) {
+                if (!_dupMatchedMap[ch.channel_name]) {
+                    _dupMatchedMap[ch.channel_name] = ch;
+                    allMatched.push(ch);
+                }
+            }
+        }
+        const configs = await _fetchChannelConfigs(allMatched.map(c => c.channel_name));
+
+        const newName = (pending && pending.form && pending.form.channel_name)
+            || (document.getElementById('ch-name').value || '').trim() || '（待填写）';
+        let body = `<div class="alert alert-warning py-2 px-3 small mb-3"><i class="bi bi-exclamation-triangle"></i> ${_escHtml(message || '填写的内容与已有频道一致')}</div>`;
+        if (allMatched.length) {
+            body += `<div class="alert alert-info py-2 px-3 small mb-3"><i class="bi bi-recycle"></i> 点击「复用配置」后，将采用该频道除<b>频道名</b>以外的配置（显示名 / 分组 / 描述 / 代理、OAuth client_secret、频道运行配置）；新频道名仍使用你填写的 <code>${_escHtml(newName)}</code>。</div>`;
+        }
+        for (const f of _REUSE_FIELD_META) {
+            const list = (dups && dups[f.key]) || [];
+            if (!list.length) continue;
+            body += `<h6 class="text-danger border-bottom pb-1 mt-3"><i class="bi ${f.icon}"></i> ${f.label}重复（${list.length} 个频道）</h6>${_renderDupTable(list, configs)}`;
+        }
+        if (!allMatched.length) {
+            body += '<p class="small text-muted mb-0">没有可复用的匹配频道。</p>';
+        }
+        body += pending
+            ? '<p class="small text-muted mb-0 mt-3">如不想复用，可点击「返回修改」调整填写内容；若确认仍要按当前填写内容创建，可点击「仍然创建」。</p>'
+            : '<p class="small text-muted mb-0 mt-3">点击「复用配置」即可套用该频道除频道名外的配置；如不想复用，点击「返回修改」继续编辑。</p>';
+        document.getElementById('dup-modal-body').innerHTML = body;
+    } finally {
+        _reuseModalBusy = false;
+    }
+}
+
+function showDuplicateModal(dups, message) {
+    return openReuseModal(dups, message, _pendingChannelCreate);
+}
+
+// 一键复用来源频道：填入其除频道名外的字段，并记录 reuse_from_channel
+function chooseReuseSource(channelName) {
+    const ch = _allChannels.find(c => c.channel_name === channelName) || _dupMatchedMap[channelName];
+    if (!ch) { showToast('未找到该频道，请刷新页面后重试', 'warning'); return; }
+    _reuseSource = channelName;
+    document.getElementById('ch-display').value = ch.display_name || '';
+    document.getElementById('ch-group').value = ch.group_name || '';
+    document.getElementById('ch-desc').value = ch.description || '';
+    document.getElementById('ch-proxy').value = ch.proxy || '';
+    renderReuseBanner();
+    _hideDupAndShowAdd();
+    showToast(`已复用频道「${channelName}」的配置（频道名除外），确认后点击「创建」`, 'success');
+}
+
+function renderReuseBanner() {
+    const el = document.getElementById('reuse-source-banner');
+    if (!el) return;
+    if (!_reuseSource) { el.classList.add('d-none'); el.innerHTML = ''; return; }
+    el.classList.remove('d-none');
+    el.innerHTML = `<i class="bi bi-recycle"></i> 已选择复用频道 <code>${_escHtml(_reuseSource)}</code> 的配置（频道名除外）：显示名 / 分组 / 描述 / 代理已填入，OAuth client_secret 与频道运行配置将在创建时一并复用；频道名仍使用上方填写的值。
+        <button type="button" class="btn btn-sm btn-outline-secondary ms-2" onclick="cancelReuseSource()">取消复用</button>`;
+}
+
+function cancelReuseSource() {
+    _reuseSource = '';
+    renderReuseBanner();
+}
+
+function _hideDupAndShowAdd() {
+    _dupForceProceed = true;
+    const dupEl = document.getElementById('dupModal');
+    const addEl = document.getElementById('addModal');
+    const showAdd = () => bootstrap.Modal.getOrCreateInstance(addEl).show();
+    const inst = bootstrap.Modal.getInstance(dupEl);
+    if (inst && dupEl.classList.contains('show')) {
+        dupEl.addEventListener('hidden.bs.modal', showAdd, { once: true });
+        inst.hide();
+    } else {
+        showAdd();
+    }
+}
+
+// 新增频道表单里显示名 / 描述 / 代理变更时，实时对比已有频道，匹配到即弹出复用窗口
+function onAddConfigChange() {
+    const dupEl = document.getElementById('dupModal');
+    if (_reuseModalBusy || dupEl.classList.contains('show')) return;
+    const name = document.getElementById('ch-name').value.trim();
+    const values = {
+        display_name: document.getElementById('ch-display').value.trim(),
+        description: document.getElementById('ch-desc').value.trim(),
+        proxy: document.getElementById('ch-proxy').value.trim(),
+    };
+    const dups = { display_name: [], description: [], proxy: [] };
+    for (const ch of _allChannels) {
+        if (ch.channel_name === name) continue;
+        for (const f of _REUSE_FIELD_META) {
+            if (values[f.key] && String(ch[f.key] || '').trim() === values[f.key]) {
+                dups[f.key].push(ch);
+            }
+        }
+    }
+    if (!_REUSE_FIELD_META.some(f => dups[f.key].length)) return;
+    openReuseModal(dups, '你填写的配置与已有频道一致，可复用其除频道名以外的配置。', null);
 }
 
 async function createChannel() {
@@ -560,9 +731,10 @@ async function forceCreateChannel() {
         const dupEl = document.getElementById('dupModal');
         const dupInst = bootstrap.Modal.getInstance(dupEl);
         if (dupInst) dupInst.hide();
-        await doCreateChannel(pending.form, true, pending.secret);
+        await doCreateChannel(pending.form, true, pending.secret, pending.reuseFrom || '');
     } catch (e) {
         _dupForceProceed = false;
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('addModal')).show();
         showToast('创建失败: ' + e.message, 'danger');
     } finally {
         if (btn) btn.disabled = false;
@@ -582,14 +754,16 @@ async function submitCreateChannel(force) {
             return;
         }
     }
+    const reuseFrom = _reuseSource || '';
     try {
-        await doCreateChannel(form, force, secret);
+        await doCreateChannel(form, force, secret, reuseFrom);
     } catch (e) {
         if (!force) {
             const dups = extractDuplicateDetail(e);
-            if (dups && ((dups.proxy && dups.proxy.length) || (dups.description && dups.description.length))) {
-                _pendingChannelCreate = { form, secret };
-                showDuplicateModal(dups, e.message);
+            const hasDup = dups && _REUSE_FIELD_META.some(f => (dups[f.key] || []).length);
+            if (hasDup) {
+                _pendingChannelCreate = { form, secret, reuseFrom };
+                openReuseModal(dups, e.message, _pendingChannelCreate);
                 return;
             }
         }
@@ -597,12 +771,15 @@ async function submitCreateChannel(force) {
     }
 }
 
-async function doCreateChannel(form, force, secret = null) {
-    const res = await api('/api/channels', { method: 'POST', body: JSON.stringify({
-        ...form, oauth_client_secret: secret, force: !!force,
-    })});
+async function doCreateChannel(form, force, secret = null, reuseFrom = '') {
+    const payload = { ...form, oauth_client_secret: secret, force: !!force };
+    if (reuseFrom) payload.reuse_from_channel = reuseFrom;
+    const res = await api('/api/channels', { method: 'POST', body: JSON.stringify(payload) });
     const t = res && res.auto_scheduled_task;
     showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 ${t.random_start}–${t.random_end} 随机）` : '频道创建成功');
+    _reuseSource = '';
+    _pendingChannelCreate = null;
+    renderReuseBanner();
     const addEl = document.getElementById('addModal');
     const addInst = bootstrap.Modal.getInstance(addEl);
     if (addInst) addInst.hide();

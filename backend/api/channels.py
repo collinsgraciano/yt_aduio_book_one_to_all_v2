@@ -126,6 +126,7 @@ def create_channel(body: ChannelCreate):
             body.channel_name, body.display_name or "",
             body.description or "", body.oauth_client_secret, body.proxy or "",
             body.group_name or "", force=body.force,
+            reuse_from_channel=body.reuse_from_channel or "",
         )
     except channel_service.DuplicateChannelError as e:
         raise HTTPException(status_code=409, detail={

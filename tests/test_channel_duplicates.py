@@ -1,4 +1,4 @@
-"""频道新建 / 修改时的重复代理、重复描述检测测试。"""
+"""频道新建 / 修改时的重复显示名、重复描述、重复代理检测与配置复用测试。"""
 
 from datetime import datetime
 
@@ -79,3 +79,167 @@ def test_update_channel_proxy_duplicate_raises_structured_error(monkeypatch):
         channel_service.update_channel("target", proxy="socks5://127.0.0.1:1080")
 
     assert exc_info.value.duplicates["proxy"][0]["channel_name"] == "other"
+    assert exc_info.value.duplicates["display_name"] == []
+
+
+def test_format_duplicate_message_includes_display_name():
+    msg = channel_service._format_duplicate_message({
+        "display_name": [{"channel_name": "ch9"}],
+        "description": [],
+        "proxy": [],
+    })
+    assert "ch9" in msg and "显示名" in msg
+
+
+def test_create_channel_display_name_duplicate_raises(monkeypatch):
+    def fake_fetch_all(query, params=()):
+        text = str(query)
+        if "COALESCE(display_name" in text:
+            return [{"channel_name": "old_disp", "display_name": "同名显示", "has_client_secret": True}]
+        return []
+
+    monkeypatch.setattr(channel_service, "fetch_all", fake_fetch_all)
+    monkeypatch.setattr(channel_service, "fetch_one", lambda *a, **k: pytest.fail("重复时不应插入"))
+
+    with pytest.raises(channel_service.DuplicateChannelError) as exc_info:
+        channel_service.create_channel("new_ch", display_name="同名显示")
+
+    dups = exc_info.value.duplicates
+    assert [c["channel_name"] for c in dups["display_name"]] == ["old_disp"]
+    assert dups["description"] == [] and dups["proxy"] == []
+    assert "显示名" in str(exc_info.value) and "old_disp" in str(exc_info.value)
+
+
+def _reuse_fakes(monkeypatch, *, src_secret, src_config, dup_rows_by_field=None):
+    """构造复用来源频道场景下的 DB 假实现，返回捕获的插入参数。"""
+    captured = {"insert_params": None, "config": None}
+
+    def fake_fetch_all(query, params=()):
+        text = str(query)
+        rows = dup_rows_by_field or {}
+        if "COALESCE(display_name" in text:
+            return rows.get("display_name", [])
+        if "COALESCE(description" in text:
+            return rows.get("description", [])
+        if "COALESCE(proxy" in text:
+            return rows.get("proxy", [])
+        return []
+
+    def fake_fetch_one(query, params=()):
+        text = str(query)
+        if "SELECT channel_name, oauth_client_secret" in text:
+            return {"channel_name": params[0], "oauth_client_secret": src_secret}
+        if "INSERT INTO public.channels" in text:
+            captured["insert_params"] = params
+            return {"channel_name": params[0]}
+        if "SELECT config_json FROM public.channel_configs" in text:
+            return {"config_json": src_config} if src_config is not None else None
+        raise AssertionError(f"unexpected query: {text}")
+
+    def fake_execute(query, params=()):
+        if "INSERT INTO public.channel_configs" in str(query):
+            captured["config"] = params[1].obj
+        return 1
+
+    monkeypatch.setattr(channel_service, "fetch_all", fake_fetch_all)
+    monkeypatch.setattr(channel_service, "fetch_one", fake_fetch_one)
+    monkeypatch.setattr(channel_service, "execute", fake_execute)
+    return captured
+
+
+def test_create_channel_reuse_from_channel_copies_secret_and_config(monkeypatch):
+    src_secret = {"installed": {"client_id": "src-client"}}
+    src_config = {
+        "TARGET_CATEGORY": "悬疑",
+        "MAX_PROCESS_COUNT": 5,
+        "YOUTUBE_CHANNEL_NAME": "src",
+        "PROJECT_FLAG": "src",
+        "YOUTUBE_UPLOAD_PROXIES": "socks5://old:1080",
+        "AI_API_KEY": "global-key-should-be-dropped",
+    }
+    src_row = {"channel_name": "src", "display_name": "同名显示", "description": "同描述",
+               "proxy": "socks5://1.2.3.4:1080", "has_client_secret": True}
+    captured = _reuse_fakes(
+        monkeypatch, src_secret=src_secret, src_config=src_config,
+        dup_rows_by_field={"display_name": [src_row], "description": [src_row], "proxy": [src_row]},
+    )
+
+    row = channel_service.create_channel(
+        "new_ch", display_name="同名显示", description="同描述",
+        proxy="socks5://1.2.3.4:1080", reuse_from_channel="src",
+    )
+
+    assert row["channel_name"] == "new_ch"
+    # channels 插入时沿用来源频道的 OAuth client_secret（Jsonb 位于第 4 个参数）
+    assert captured["insert_params"][3].obj == src_secret
+    cfg = captured["config"]
+    assert cfg["TARGET_CATEGORY"] == "悬疑"
+    assert cfg["MAX_PROCESS_COUNT"] == 5
+    # 频道名 / 项目标记 / 代理自动绑定为新频道，不沿用来源频道
+    assert cfg["YOUTUBE_CHANNEL_NAME"] == "new_ch"
+    assert cfg["PROJECT_FLAG"] == "new_ch"
+    assert cfg["YOUTUBE_UPLOAD_PROXIES"] == "socks5://1.2.3.4:1080"
+    # 全局 Key 不写入频道配置
+    assert "AI_API_KEY" not in cfg
+
+
+def test_create_channel_reuse_keeps_explicit_client_secret(monkeypatch):
+    src_secret = {"installed": {"client_id": "src-client"}}
+    new_secret = {"installed": {"client_id": "new-client"}}
+    captured = _reuse_fakes(monkeypatch, src_secret=src_secret, src_config={"MAX_PROCESS_COUNT": 3})
+
+    channel_service.create_channel("new_ch", oauth_client_secret=new_secret, reuse_from_channel="src")
+
+    assert captured["insert_params"][3].obj == new_secret
+
+
+def test_create_channel_reuse_still_blocks_other_duplicate_channels(monkeypatch):
+    src_row = {"channel_name": "src", "has_client_secret": False}
+    other_row = {"channel_name": "other", "has_client_secret": False}
+    _reuse_fakes(
+        monkeypatch, src_secret=None, src_config=None,
+        dup_rows_by_field={"display_name": [src_row], "description": [src_row],
+                           "proxy": [src_row, other_row]},
+    )
+
+    with pytest.raises(channel_service.DuplicateChannelError) as exc_info:
+        channel_service.create_channel(
+            "new_ch", display_name="A", description="d",
+            proxy="socks5://1.2.3.4:1080", reuse_from_channel="src",
+        )
+
+    dups = exc_info.value.duplicates
+    # 来源频道本身不再拦截，但其他重复频道仍需 force 确认
+    assert [c["channel_name"] for c in dups["proxy"]] == ["other"]
+    assert dups["display_name"] == [] and dups["description"] == []
+
+
+def test_create_channel_reuse_source_without_config_falls_back_to_defaults(monkeypatch):
+    captured = _reuse_fakes(monkeypatch, src_secret=None, src_config=None)
+    monkeypatch.setattr(channel_service, "get_new_channel_defaults", lambda: {"MAX_PROCESS_COUNT": 7})
+
+    channel_service.create_channel("new_ch", reuse_from_channel="src")
+
+    cfg = captured["config"]
+    assert cfg["YOUTUBE_CHANNEL_NAME"] == "new_ch"
+    assert cfg["PROJECT_FLAG"] == "new_ch"
+    assert cfg["MAX_PROCESS_COUNT"] == 7
+    assert cfg["YOUTUBE_UPLOAD_PROXIES"] == ""
+    assert captured["insert_params"][3] is None
+
+
+def test_create_channel_reuse_source_missing_raises(monkeypatch):
+    monkeypatch.setattr(channel_service, "fetch_one", lambda *a, **k: None)
+    monkeypatch.setattr(channel_service, "fetch_all", lambda *a, **k: pytest.fail("不应查询重复"))
+
+    with pytest.raises(ValueError) as exc_info:
+        channel_service.create_channel("new_ch", reuse_from_channel="missing")
+
+    assert not isinstance(exc_info.value, channel_service.DuplicateChannelError)
+    assert "不存在" in str(exc_info.value)
+
+
+def test_create_channel_reuse_self_rejected():
+    with pytest.raises(ValueError) as exc_info:
+        channel_service.create_channel("same", reuse_from_channel="same")
+    assert "自身" in str(exc_info.value)

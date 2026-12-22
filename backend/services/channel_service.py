@@ -60,6 +60,7 @@ def list_channels(keyword: Optional[str] = None) -> list[dict]:
                 c.channel_id, c.channel_name, c.display_name, c.description,
                 c.proxy, c.is_active, c.oauth_status, c.last_auth_at,
                 c.created_at, c.updated_at, c.group_name,
+                CASE WHEN c.oauth_client_secret IS NOT NULL THEN true ELSE false END AS has_client_secret,
                 CASE WHEN yc.channel_name IS NOT NULL THEN true ELSE false END AS has_credentials,
                 COALESCE(cc.config_version, 1) AS config_version,
                 (SELECT COUNT(*) FROM public.run_tasks rt WHERE rt.channel_name = c.channel_name
@@ -143,7 +144,7 @@ def get_channel(channel_name: str) -> Optional[dict]:
 
 
 class DuplicateChannelError(ValueError):
-    """代理或描述与其他频道重复；duplicates 携带重复频道明细供前端展示。"""
+    """显示名 / 描述 / 代理与其他频道重复；duplicates 携带重复频道明细供前端复用配置。"""
 
     def __init__(self, message: str, duplicates: dict):
         super().__init__(message)
@@ -152,7 +153,8 @@ class DuplicateChannelError(ValueError):
 
 _DUP_CHANNEL_COLUMNS = (
     "channel_name, display_name, group_name, proxy, description, "
-    "oauth_status, is_active, created_at"
+    "oauth_status, is_active, created_at, "
+    "CASE WHEN oauth_client_secret IS NOT NULL THEN true ELSE false END AS has_client_secret"
 )
 
 
@@ -168,32 +170,34 @@ def _normalize_dup_rows(rows: list[dict]) -> list[dict]:
     return normalized
 
 
-def _find_duplicate_channels(proxy: str = "", description: str = "",
+# 重复检测字段：显示名 / 描述 / 代理（分组是共用归类，不视为重复）
+_DUP_FIELDS = (
+    ("display_name", "显示名"),
+    ("description", "描述"),
+    ("proxy", "代理"),
+)
+
+
+def _find_duplicate_channels(display_name: str = "", proxy: str = "", description: str = "",
                              exclude_channel: str | None = None) -> dict:
-    """查找代理 / 描述重复的频道，返回 {'proxy': [...], 'description': [...]}。"""
-    proxy_val = (proxy or "").strip()
-    desc_val = (description or "").strip()
-    duplicates: dict[str, list[dict]] = {"proxy": [], "description": []}
+    """查找显示名 / 描述 / 代理重复的频道，返回各字段对应的重复频道列表。"""
+    values = {
+        "display_name": (display_name or "").strip(),
+        "description": (description or "").strip(),
+        "proxy": (proxy or "").strip(),
+    }
+    duplicates: dict[str, list[dict]] = {key: [] for key, _ in _DUP_FIELDS}
 
-    if proxy_val:
-        cond = "btrim(COALESCE(proxy, '')) = %s"
-        params: tuple = (proxy_val,)
+    for key, _label in _DUP_FIELDS:
+        val = values[key]
+        if not val:
+            continue
+        cond = f"btrim(COALESCE({key}, '')) = %s"
+        params: tuple = (val,)
         if exclude_channel:
             cond += " AND channel_name != %s"
             params += (exclude_channel,)
-        duplicates["proxy"] = _normalize_dup_rows(fetch_all(
-            sql.SQL(f"SELECT {_DUP_CHANNEL_COLUMNS} FROM public.channels "
-                    f"WHERE {cond} ORDER BY created_at"),
-            params,
-        ))
-
-    if desc_val:
-        cond = "btrim(COALESCE(description, '')) = %s"
-        params = (desc_val,)
-        if exclude_channel:
-            cond += " AND channel_name != %s"
-            params += (exclude_channel,)
-        duplicates["description"] = _normalize_dup_rows(fetch_all(
+        duplicates[key] = _normalize_dup_rows(fetch_all(
             sql.SQL(f"SELECT {_DUP_CHANNEL_COLUMNS} FROM public.channels "
                     f"WHERE {cond} ORDER BY created_at"),
             params,
@@ -206,23 +210,56 @@ def _format_duplicate_message(duplicates: dict) -> str:
     parts: list[str] = []
     proxy_names = [c["channel_name"] for c in duplicates.get("proxy") or []]
     desc_names = [c["channel_name"] for c in duplicates.get("description") or []]
+    display_names = [c["channel_name"] for c in duplicates.get("display_name") or []]
     if proxy_names:
         parts.append(f"代理已被频道「{'、'.join(proxy_names)}」使用，不允许重复")
     if desc_names:
         parts.append(f"描述与频道「{'、'.join(desc_names)}」重复，不允许重复")
+    if display_names:
+        parts.append(f"显示名与频道「{'、'.join(display_names)}」重复，不允许重复")
     return "；".join(parts) or "存在重复频道"
 
 
 def create_channel(channel_name: str, display_name: str = "", description: str = "",
                    oauth_client_secret: dict = None, proxy: str = "", group_name: str = "",
-                   force: bool = False) -> dict:
-    """新增频道。force=True 表示用户已确认，允许代理/描述与其他频道重复使用。"""
+                   force: bool = False, reuse_from_channel: str = "") -> dict:
+    """新增频道。
+    force=True 表示用户已确认，允许显示名/描述/代理与其他频道重复使用。
+    reuse_from_channel 指定复用来源频道：允许与该来源频道重复，并复制其
+    OAuth client_secret 与频道运行配置（频道名相关配置自动绑定为新频道）。
+    """
     proxy = (proxy or "").strip()
+    reuse_source_name = (reuse_from_channel or "").strip()
+    reuse_source = None
+    if reuse_source_name:
+        if reuse_source_name == channel_name:
+            raise ValueError("复用来源不能是新频道自身")
+        reuse_source = fetch_one(
+            sql.SQL("""
+                SELECT channel_name, oauth_client_secret
+                FROM public.channels WHERE channel_name = %s
+            """),
+            (reuse_source_name,),
+        )
+        if not reuse_source:
+            raise ValueError(f"要复用的来源频道「{reuse_source_name}」不存在")
+
     duplicates = _find_duplicate_channels(
-        proxy=proxy, description=description, exclude_channel=channel_name,
+        display_name=display_name, description=description, proxy=proxy,
+        exclude_channel=channel_name,
     )
-    if not force and (duplicates["proxy"] or duplicates["description"]):
+    if reuse_source_name:
+        # 已确认复用来源频道，来源频道本身的重复不再拦截；其他频道重复仍需确认
+        for key, _label in _DUP_FIELDS:
+            duplicates[key] = [
+                c for c in duplicates[key] if c["channel_name"] != reuse_source_name
+            ]
+    if not force and any(duplicates[key] for key, _ in _DUP_FIELDS):
         raise DuplicateChannelError(_format_duplicate_message(duplicates), duplicates)
+
+    # 复用来源频道时，若本次未上传新的 client_secret 则自动沿用来源频道的
+    if oauth_client_secret is None and reuse_source:
+        oauth_client_secret = reuse_source.get("oauth_client_secret")
 
     row = fetch_one(
         sql.SQL("""
@@ -235,22 +272,33 @@ def create_channel(channel_name: str, display_name: str = "", description: str =
          proxy or None, group_name or ""),
     )
 
-    # 创建默认配置（只保留频道级 Key，剔除全局 Key 防止覆盖全局设置）
+    # 创建配置（只保留频道级 Key，剔除全局 Key 防止覆盖全局设置）
     from ..config_schema import GLOBAL_CONFIG_KEYS, CHANNEL_SPECIFIC_KEYS
-    channel_config = {
-        k: v for k, v in DEFAULT_CONFIG.items()
-        if k not in GLOBAL_CONFIG_KEYS
-    }
-    # 合并用户自定义的新增频道默认配置
-    user_defaults = get_new_channel_defaults()
-    for k, v in user_defaults.items():
-        if k in CHANNEL_SPECIFIC_KEYS and k not in _AUTO_SET_KEYS:
-            channel_config[k] = coerce_value(k, v)
+    channel_config = None
+    if reuse_source_name:
+        src_cfg_row = fetch_one(
+            sql.SQL("SELECT config_json FROM public.channel_configs WHERE channel_name = %s"),
+            (reuse_source_name,),
+        )
+        if src_cfg_row and src_cfg_row.get("config_json"):
+            channel_config = {
+                k: v for k, v in dict(src_cfg_row["config_json"]).items()
+                if k not in GLOBAL_CONFIG_KEYS
+            }
+    if not channel_config:
+        channel_config = {
+            k: v for k, v in DEFAULT_CONFIG.items()
+            if k not in GLOBAL_CONFIG_KEYS
+        }
+        # 合并用户自定义的新增频道默认配置
+        user_defaults = get_new_channel_defaults()
+        for k, v in user_defaults.items():
+            if k in CHANNEL_SPECIFIC_KEYS and k not in _AUTO_SET_KEYS:
+                channel_config[k] = coerce_value(k, v)
     channel_config["YOUTUBE_CHANNEL_NAME"] = channel_name
     channel_config["PROJECT_FLAG"] = channel_name
     # 同步代理到频道配置中的 YOUTUBE_UPLOAD_PROXIES（pipeline 读取此 Key）
-    if proxy:
-        channel_config["YOUTUBE_UPLOAD_PROXIES"] = proxy
+    channel_config["YOUTUBE_UPLOAD_PROXIES"] = proxy or ""
     execute(
         sql.SQL("""
             INSERT INTO public.channel_configs (channel_name, config_json)
@@ -282,7 +330,7 @@ def update_channel(channel_name: str, display_name: str = None, description: str
                 proxy=proxy_val, exclude_channel=channel_name,
             )["proxy"]
             if proxy_dups and not force:
-                duplicates = {"proxy": proxy_dups, "description": []}
+                duplicates = {"proxy": proxy_dups, "description": [], "display_name": []}
                 raise DuplicateChannelError(_format_duplicate_message(duplicates), duplicates)
         updates["proxy"] = proxy_val or None
     if group_name is not None:

@@ -17,7 +17,8 @@ class ChannelBase(BaseModel):
 class ChannelCreate(ChannelBase):
     oauth_client_secret: Optional[dict] = Field(None, description="Google Cloud OAuth client_secret.json 内容")
     group_name: Optional[str] = Field("", description="频道分组名称")
-    force: bool = Field(False, description="用户已确认：允许代理/描述与其他频道重复使用")
+    force: bool = Field(False, description="用户已确认：允许显示名/描述/代理与其他频道重复使用")
+    reuse_from_channel: Optional[str] = Field(None, description="复用该已有频道的配置（不含频道名：OAuth client_secret + 运行配置）")
 
 
 class ChannelUpdate(BaseModel):

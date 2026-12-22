@@ -133,3 +133,10 @@
 - 新建频道重复检测：`channel_service.create_channel` / `update_channel` 同时检查代理与描述重复（去首尾空白精确匹配），新增 `DuplicateChannelError`，API 返回 409 + `{message, duplicates:{proxy, description}}` 明细；前端弹窗列出重复频道（频道名/显示名/分组/代理/描述/OAuth/创建时间/详情链接），确认后可「仍然创建」。
 - `base.html`：`api()` 抛错对象附带 `detail`，新增 `extractDuplicateDetail()` 辅助函数。
 - 新增 `tests/test_channel_duplicates.py`（5 条单测），全部 57 条 pytest 通过。
+
+## 新建频道：已存在配置弹出复用（2026-12-22）
+
+- `channel_service.py`：重复检测字段由「代理 / 描述」扩展为「显示名 / 描述 / 代理」（`_DUP_FIELDS`，去首尾空白精确匹配；分组为共用归类不算重复）；`create_channel(..., reuse_from_channel=...)` 支持复用来源频道：允许与来源频道重复（其他频道重复仍需 `force=True`），未上传新 `client_secret` 时沿用来源频道，复制来源频道 `channel_configs`（剔除全局 Key），并强制 `YOUTUBE_CHANNEL_NAME` / `PROJECT_FLAG` 绑定新频道名、`YOUTUBE_UPLOAD_PROXIES` 同步为新代理。
+- `api/channels.py` / `models/channel.py`：`ChannelCreate` 新增 `reuse_from_channel` 并透传；`list_channels` 返回 `has_client_secret`，重复明细行附带 `has_client_secret`。
+- `channels.html`：新增频道表单的显示名 / 描述 / 代理 `onchange` 实时对比已有频道，命中即弹出「发现已存在的配置」窗口（隐藏新增弹窗避免叠加），展示匹配频道除频道名外的配置（显示名 / 分组 / 描述 / 代理 / OAuth client_secret 有无 / 频道运行配置预览），支持「复用配置」一键填入并记录 `reuse_from_channel`，表单顶部显示复用来源横幅（可取消复用）；服务端 409 同样进入该窗口，保留「仍然创建」。
+- `tests/test_channel_duplicates.py`：新增 8 条用例（显示名重复、复用复制 secret 与配置、显式 secret 优先、来源频道不拦截但其他频道仍拦截、来源无配置回落默认值、来源不存在 / 复用自身报错），全部 65 条 pytest 通过。
