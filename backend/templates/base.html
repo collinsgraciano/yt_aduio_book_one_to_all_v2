@@ -27,6 +27,12 @@
         .log-line.ERROR { color: #f44747; }
         .log-line.DEBUG { color: #569cd6; }
         .sidebar .nav-link.sub-link { padding-left: 32px; font-size: 0.9em; }
+        /* 长文本（错误信息、JSON、URL、堆栈）自动按容器宽度换行，避免撑破页面 */
+        pre { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; max-width: 100%; }
+        .table td, .table th { overflow-wrap: anywhere; }
+        .toast-body { word-break: break-word; overflow-wrap: anywhere; }
+        .log-line { word-break: break-word; overflow-wrap: anywhere; }
+        .col-md-10 { min-width: 0; }
     </style>
 </head>
 <body>
