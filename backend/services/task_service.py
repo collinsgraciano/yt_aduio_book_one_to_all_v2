@@ -617,8 +617,23 @@ def delete_all_tasks() -> dict:
     return {"deleted": count, "message": f"已删除 {count} 个任务"}
 
 
+# HF 外包任务记录保留天数：超过该天数的 hf_jobs 记录由后台定时清理
+HF_JOBS_RETENTION_DAYS = 7
+
+
+def cleanup_old_hf_jobs(days: int = HF_JOBS_RETENTION_DAYS) -> int:
+    """清理创建时间超过指定天数（默认 7 天）的 HF 外包任务记录。"""
+    count = execute(
+        sql.SQL("DELETE FROM public.hf_jobs WHERE created_at < now() - (%s * interval '1 day')"),
+        (int(days),),
+    )
+    if count:
+        logger.info("[HF外包] 定时清理 %s 天前的任务记录: 删除 %s 条", days, count)
+    return count or 0
+
+
 def cleanup_old_tasks():
-    """清理超过 30 天的日志和 90 天的已完成任务。"""
+    """清理超过 30 天的日志、90 天的已完成任务以及 7 天前的 HF 外包任务记录。"""
     execute(
         sql.SQL("DELETE FROM public.run_task_logs WHERE created_at < now() - interval '30 days'")
     )
@@ -633,4 +648,9 @@ def cleanup_old_tasks():
     execute(
         sql.SQL("DELETE FROM public.oauth_states WHERE created_at < now() - interval '1 hour'")
     )
+    # 清理 7 天前的 HF 外包任务记录
+    try:
+        cleanup_old_hf_jobs()
+    except Exception as e:
+        logger.warning("清理过期 HF 外包任务失败（非致命）: %s", e)
     return {"status": "cleanup_done"}

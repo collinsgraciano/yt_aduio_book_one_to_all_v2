@@ -14,7 +14,10 @@
 <div class="row">
     <div class="col-md-4">
         <div class="card p-4 mb-3">
-            <h5>频道信息</h5>
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <h5 class="mb-0">频道信息</h5>
+                <button class="btn btn-sm btn-outline-primary" onclick="openEditChannel()"><i class="bi bi-pencil"></i> 编辑</button>
+            </div>
             <table class="table table-sm">
                 <tr><td>频道名</td><td><code id="ch-name">{{ channel_name }}</code></td></tr>
                 <tr><td>显示名</td><td id="ch-display">-</td></tr>
@@ -60,6 +63,37 @@
     </div>
 </div>
 
+<!-- 编辑频道信息 Modal -->
+<div class="modal fade" id="editChannelModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">编辑频道信息</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3">
+                    <label class="form-label">频道名 <span class="text-danger">*</span></label>
+                    <input class="form-control" id="edit-ch-name" placeholder="频道唯一标识">
+                    <div class="form-text">频道唯一标识。修改后会自动同步更新该频道关联的配置、OAuth 凭证、定时任务、任务记录、外包任务、播放统计等数据。</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">显示名</label>
+                    <input class="form-control" id="edit-ch-display" placeholder="显示名称">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">描述</label>
+                    <textarea class="form-control" id="edit-ch-desc" rows="3" placeholder="频道描述"></textarea>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button class="btn btn-primary" id="btn-save-channel-info" onclick="saveChannelInfo()"><i class="bi bi-save"></i> 保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- 手动 OAuth Modal -->
 <div class="modal fade" id="manualOAuthModal" tabindex="-1">
     <div class="modal-dialog modal-lg">
@@ -92,6 +126,7 @@
 <script>
 const CHANNEL = '{{ channel_name }}';
 let configSchema = {};
+let _channelInfo = null;
 
 async function loadChannel() {
     try {
@@ -101,6 +136,7 @@ async function loadChannel() {
             api(`/api/channels/${encodeURIComponent(CHANNEL)}/config`).catch(() => null),
             api('/api/config/schema'),
         ]);
+        _channelInfo = ch;
         document.getElementById('ch-display').textContent = ch.display_name || '-';
         document.getElementById('ch-desc').textContent = ch.description || '-';
         document.getElementById('ch-proxy-input').value = ch.proxy || '';
@@ -347,6 +383,42 @@ async function refreshToken() {
         const res = await api(`/api/oauth/${encodeURIComponent(CHANNEL)}/refresh`, { method: 'POST' });
         showToast(res.message || 'Token 已刷新');
     } catch (e) { showToast('刷新失败: ' + e.message, 'danger'); }
+}
+
+function openEditChannel() {
+    document.getElementById('edit-ch-name').value = CHANNEL;
+    document.getElementById('edit-ch-display').value = (_channelInfo && _channelInfo.display_name) || '';
+    document.getElementById('edit-ch-desc').value = (_channelInfo && _channelInfo.description) || '';
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('editChannelModal')).show();
+}
+
+async function saveChannelInfo() {
+    const newName = document.getElementById('edit-ch-name').value.trim();
+    const displayName = document.getElementById('edit-ch-display').value.trim();
+    const description = document.getElementById('edit-ch-desc').value.trim();
+    if (!newName) { showToast('频道名不能为空', 'warning'); return; }
+    if (/\s/.test(newName) || newName.includes('/')) { showToast('频道名不能包含空格或斜杠', 'warning'); return; }
+    const renamed = newName !== CHANNEL;
+    if (renamed && !confirm(`确认将频道名「${CHANNEL}」修改为「${newName}」？\n\n修改后该频道关联的配置、OAuth 凭证、定时任务、任务记录、外包任务、播放统计等数据会一并迁移到新频道名。`)) return;
+    const btn = document.getElementById('btn-save-channel-info');
+    btn.disabled = true;
+    try {
+        const res = await api(`/api/channels/${encodeURIComponent(CHANNEL)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ channel_name: newName, display_name: displayName, description }),
+        });
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('editChannelModal')).hide();
+        showToast('频道信息已保存');
+        if (res.renamed || (res.channel_name && res.channel_name !== CHANNEL)) {
+            setTimeout(() => { location.href = `/channels/${encodeURIComponent(res.channel_name || newName)}`; }, 800);
+        } else {
+            await loadChannel();
+        }
+    } catch (e) {
+        showToast('保存失败: ' + e.message, 'danger');
+    } finally {
+        btn.disabled = false;
+    }
 }
 
 async function saveProxy() {

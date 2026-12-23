@@ -8,7 +8,7 @@ from typing import Optional
 from psycopg.types.json import Jsonb
 from psycopg import sql
 
-from ..database import fetch_one, fetch_all, execute, table_identifier
+from ..database import fetch_one, fetch_all, execute, table_identifier, transaction
 from ..config_schema import DEFAULT_CONFIG, coerce_value, CONFIG_SCHEMA
 
 
@@ -315,10 +315,147 @@ def create_channel(channel_name: str, display_name: str = "", description: str =
     return row
 
 
+def _rename_channel(channel_name: str, new_name: str, updates: dict, proxy: str = None) -> int:
+    """事务内重命名频道：更新 channels 并同步所有引用频道名的关联数据。
+
+    - channel_configs.channel_name 通过外键 ON UPDATE CASCADE 自动跟随
+    - 其余表（凭证/运行设置/任务/定时任务/外包任务/播放快照/断点状态）显式更新
+    - config_json / config_snapshot / config_overrides 中内嵌的频道名与项目标记同步替换
+    返回 1 表示成功，0 表示原频道不存在。
+    """
+    with transaction() as conn:
+        with conn.cursor() as cur:
+            # 目标频道名不存在对应频道，若残留孤立旧记录（如历史删除频道遗留的快照/凭证），
+            # 先清理这些主键会冲突的记录，避免改名失败
+            for table, col in (
+                ("youtube_credentials", "channel_name"),
+                ("channel_runtime_settings", "channel_name"),
+                ("channel_view_snapshots", "channel_name"),
+                ("book_processing_states", "project_flag"),
+            ):
+                cur.execute(
+                    sql.SQL("DELETE FROM public.{} WHERE {} = %s").format(
+                        sql.Identifier(table), sql.Identifier(col)
+                    ),
+                    (new_name,),
+                )
+
+            set_updates = dict(updates)
+            set_updates["channel_name"] = new_name
+            set_parts = sql.SQL(", ").join(
+                sql.SQL("{} = {}").format(sql.Identifier(k), sql.Placeholder())
+                for k in set_updates
+            )
+            cur.execute(
+                sql.SQL("UPDATE public.channels SET {}, updated_at = now() WHERE channel_name = {}").format(
+                    set_parts, sql.Placeholder()
+                ),
+                tuple(set_updates.values()) + (channel_name,),
+            )
+            if cur.rowcount == 0:
+                return 0
+
+            # channel_configs.channel_name 已由外键级联更新为新频道名
+            for table in (
+                "youtube_credentials",
+                "channel_runtime_settings",
+                "run_tasks",
+                "oauth_states",
+                "hf_jobs",
+                "channel_view_snapshots",
+            ):
+                cur.execute(
+                    sql.SQL("UPDATE public.{} SET channel_name = %s WHERE channel_name = %s").format(
+                        sql.Identifier(table)
+                    ),
+                    (new_name, channel_name),
+                )
+
+            # 定时任务：同步频道名，以及 config_overrides 中的 PROJECT_FLAG
+            cur.execute(
+                sql.SQL("""
+                    UPDATE public.scheduled_tasks
+                    SET channel_name = %s,
+                        config_overrides = CASE
+                            WHEN config_overrides IS NOT NULL
+                                 AND config_overrides->>'PROJECT_FLAG' = %s
+                            THEN jsonb_set(config_overrides, '{PROJECT_FLAG}', to_jsonb(%s::text), true)
+                            ELSE config_overrides
+                        END,
+                        updated_at = now()
+                    WHERE channel_name = %s
+                """),
+                (new_name, channel_name, new_name, channel_name),
+            )
+
+            # 断点续跑状态：project_flag 即频道名
+            cur.execute(
+                sql.SQL("""
+                    UPDATE public.book_processing_states
+                    SET project_flag = %s, updated_at = now()
+                    WHERE project_flag = %s
+                """),
+                (new_name, channel_name),
+            )
+
+            # 频道配置内嵌的频道名 / 项目标记 / 代理（如本次同时修改了代理）
+            if proxy is not None:
+                config_sql = sql.SQL("""
+                    UPDATE public.channel_configs
+                    SET config_json = jsonb_set(
+                            jsonb_set(
+                                jsonb_set(config_json, '{YOUTUBE_CHANNEL_NAME}', to_jsonb(%s::text), true),
+                                '{PROJECT_FLAG}',
+                                CASE WHEN COALESCE(config_json->>'PROJECT_FLAG', '') IN ('', %s)
+                                     THEN to_jsonb(%s::text)
+                                     ELSE config_json->'PROJECT_FLAG' END,
+                                true),
+                            '{YOUTUBE_UPLOAD_PROXIES}', to_jsonb(%s::text), true),
+                        updated_at = now()
+                    WHERE channel_name = %s
+                """)
+                config_params = (new_name, channel_name, new_name, proxy or "", new_name)
+            else:
+                config_sql = sql.SQL("""
+                    UPDATE public.channel_configs
+                    SET config_json = jsonb_set(
+                            jsonb_set(config_json, '{YOUTUBE_CHANNEL_NAME}', to_jsonb(%s::text), true),
+                            '{PROJECT_FLAG}',
+                            CASE WHEN COALESCE(config_json->>'PROJECT_FLAG', '') IN ('', %s)
+                                 THEN to_jsonb(%s::text)
+                                 ELSE config_json->'PROJECT_FLAG' END,
+                            true),
+                        updated_at = now()
+                    WHERE channel_name = %s
+                """)
+                config_params = (new_name, channel_name, new_name, new_name)
+            cur.execute(config_sql, config_params)
+
+            # 运行任务配置快照内嵌的频道名 / 项目标记
+            cur.execute(
+                sql.SQL("""
+                    UPDATE public.run_tasks
+                    SET config_snapshot = jsonb_set(
+                            jsonb_set(config_snapshot, '{YOUTUBE_CHANNEL_NAME}', to_jsonb(%s::text), true),
+                            '{PROJECT_FLAG}',
+                            CASE WHEN COALESCE(config_snapshot->>'PROJECT_FLAG', '') IN ('', %s)
+                                 THEN to_jsonb(%s::text)
+                                 ELSE config_snapshot->'PROJECT_FLAG' END,
+                            true)
+                    WHERE channel_name = %s
+                      AND config_snapshot IS NOT NULL
+                      AND config_snapshot <> '{}'::jsonb
+                """),
+                (new_name, channel_name, new_name, new_name),
+            )
+    return 1
+
+
 def update_channel(channel_name: str, display_name: str = None, description: str = None,
                    is_active: bool = None, proxy: str = None, group_name: str = None,
-                   force: bool = False) -> int:
+                   force: bool = False, new_channel_name: str = None) -> int:
     """更新频道信息。proxy 传 None 表示不更新，传 "" 表示清除代理。
+    new_channel_name 传入且与当前频道名不同时，在同一事务内重命名频道并同步所有关联数据。
     force=True 表示用户已确认，允许代理与其他频道重复使用。"""
     updates = {}
     if display_name is not None:
@@ -340,8 +477,19 @@ def update_channel(channel_name: str, display_name: str = None, description: str
     if group_name is not None:
         updates["group_name"] = group_name
 
-    if not updates:
+    target_name = None
+    if new_channel_name is not None:
+        target_name = (new_channel_name or "").strip()
+        if not target_name:
+            raise ValueError("频道名不能为空")
+        if target_name == channel_name:
+            target_name = None
+
+    if not updates and target_name is None:
         return 0
+
+    if target_name is not None:
+        return _rename_channel(channel_name, target_name, updates, proxy=proxy)
 
     set_parts = sql.SQL(", ").join(
         sql.SQL("{} = {}").format(sql.Identifier(k), sql.Placeholder())

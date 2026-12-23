@@ -145,11 +145,20 @@ def create_channel(body: ChannelCreate):
 
 @router.put("/{channel_name}")
 def update_channel(channel_name: str, body: ChannelUpdate):
-    """更新频道信息。"""
+    """更新频道信息（支持修改频道名 / 显示名 / 描述 / 代理 / 分组 / 启停）。"""
+    new_name = None
+    if body.channel_name is not None:
+        new_name = body.channel_name.strip()
+        if not new_name:
+            raise HTTPException(status_code=400, detail="频道名不能为空")
+        if any(ch.isspace() for ch in new_name) or "/" in new_name:
+            raise HTTPException(status_code=400, detail="频道名不能包含空格或斜杠")
+        if new_name != channel_name and channel_service.get_channel(new_name):
+            raise HTTPException(status_code=409, detail="频道名已存在")
     try:
         count = channel_service.update_channel(
             channel_name, body.display_name, body.description, body.is_active, body.proxy,
-            body.group_name, force=body.force,
+            body.group_name, force=body.force, new_channel_name=new_name,
         )
     except channel_service.DuplicateChannelError as e:
         raise HTTPException(status_code=409, detail={
@@ -159,7 +168,12 @@ def update_channel(channel_name: str, body: ChannelUpdate):
         raise HTTPException(status_code=409, detail=str(e))
     if count == 0:
         raise HTTPException(status_code=404, detail="频道不存在")
-    return {"message": "更新成功"}
+    renamed = bool(new_name and new_name != channel_name)
+    return {
+        "message": "更新成功",
+        "channel_name": new_name or channel_name,
+        "renamed": renamed,
+    }
 
 
 @router.delete("/{channel_name}")

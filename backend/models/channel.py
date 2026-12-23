@@ -22,6 +22,7 @@ class ChannelCreate(ChannelBase):
 
 
 class ChannelUpdate(BaseModel):
+    channel_name: Optional[str] = Field(None, description="新的频道名（唯一标识）；与当前不同时执行频道重命名")
     display_name: Optional[str] = None
     description: Optional[str] = None
     proxy: Optional[str] = None

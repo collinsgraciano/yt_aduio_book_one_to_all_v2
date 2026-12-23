@@ -43,6 +43,10 @@ class SeedJobsRequest(BaseModel):
     config_overrides: dict | None = None  # 定时任务自定义运行配置覆盖
 
 
+class BatchDeleteJobsRequest(BaseModel):
+    job_ids: list[int]
+
+
 # ═══════════════════════════════════════════════════════════
 # 任务投递
 # ═══════════════════════════════════════════════════════════
@@ -163,6 +167,27 @@ def list_hf_jobs(
         "page": page,
         "page_size": page_size,
     }
+
+
+@router.post("/jobs/batch-delete")
+def batch_delete_hf_jobs(body: BatchDeleteJobsRequest):
+    """批量删除选中的 HF 外包任务（直接操作 hf_jobs 表，VPS 调度器读取同一数据库）。"""
+    job_ids = list(dict.fromkeys(int(i) for i in (body.job_ids or [])))
+    if not job_ids:
+        return {"ok": False, "error": "请先选择要删除的任务"}
+    try:
+        deleted = db_execute(
+            sql.SQL("DELETE FROM public.hf_jobs WHERE job_id = ANY(%s)"),
+            (job_ids,),
+        )
+        logger.info(
+            "[HF外包] 批量删除任务完成: 请求 %d 个, 实际删除 %s 个, ids=%s",
+            len(job_ids), deleted, job_ids[:50],
+        )
+        return {"ok": True, "deleted": deleted or 0, "requested": len(job_ids)}
+    except Exception as e:
+        logger.error("[HF外包] 批量删除任务失败: %s", e)
+        return {"ok": False, "error": str(e)}
 
 
 @router.get("/jobs/{job_id}")

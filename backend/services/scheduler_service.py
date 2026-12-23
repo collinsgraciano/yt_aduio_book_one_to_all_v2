@@ -11,6 +11,7 @@ import logging
 import random
 import re
 import threading
+import time
 from datetime import datetime, timezone, timedelta, time as dtime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -28,6 +29,10 @@ _BATCH_LIMIT = 20     # 批量操作单次最多处理任务数（防止一次�
 _scheduler_thread: threading.Thread | None = None
 _stop_event = threading.Event()
 _rand = random.SystemRandom()
+
+# HF 外包任务记录定时清理（每小时一次，删除 7 天前的 hf_jobs 记录）
+_HF_CLEANUP_INTERVAL = 3600
+_last_hf_cleanup_at = 0.0
 
 
 # ═══════════════════════════════════════════════════════════
@@ -933,6 +938,7 @@ def _record_run_result(schedule_id: int, status: str, message: str):
 
 def _scheduler_loop():
     """后台调度循环 — 每 30 秒扫描到期任务。"""
+    global _last_hf_cleanup_at
     logger.info("定时任务调度器启动（扫描间隔 %ds）", _CHECK_INTERVAL)
     while not _stop_event.is_set():
         try:
@@ -941,6 +947,15 @@ def _scheduler_loop():
             _auto_cancel_stale_stopping()
         except Exception as e:
             logger.error("清理超时 stopping 任务异常: %s", e)
+        # 每小时清理一次超过 7 天的 HF 外包任务记录
+        now_ts = time.time()
+        if now_ts - _last_hf_cleanup_at >= _HF_CLEANUP_INTERVAL:
+            _last_hf_cleanup_at = now_ts
+            try:
+                from .task_service import cleanup_old_hf_jobs
+                cleanup_old_hf_jobs()
+            except Exception as e:
+                logger.error("定时清理过期 HF 外包任务异常: %s", e)
         try:
             _check_and_run_due_tasks()
         except Exception as e:

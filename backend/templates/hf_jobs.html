@@ -59,7 +59,10 @@
         <div class="card p-3">
             <div class="d-flex justify-content-between align-items-center mb-2">
                 <h5 class="mb-0"><i class="bi bi-list-task"></i> HF 外包任务列表</h5>
-                <div class="d-flex gap-2">
+                <div class="d-flex gap-2 flex-wrap justify-content-end">
+                    <button class="btn btn-danger btn-sm" id="batch-delete-btn" onclick="batchDeleteSelected()" disabled>
+                        <i class="bi bi-trash"></i> 批量删除 (<span id="selected-count">0</span>)
+                    </button>
                     <button class="btn btn-outline-danger btn-sm" onclick="clearAllJobs()"><i class="bi bi-trash3"></i> 一键清空全部任务</button>
                     <select class="form-select form-select-sm" id="filter-status" style="width:130px;" onchange="loadJobs()">
                         <option value="">全部状态</option>
@@ -76,11 +79,13 @@
             <div class="table-responsive">
                 <table class="table table-hover align-middle">
                     <thead><tr>
+                        <th style="width:32px;"><input class="form-check-input" type="checkbox" id="select-all" title="全选当前页" onchange="toggleSelectAll(this)"></th>
                         <th>Job ID</th><th>类型</th><th>书籍ID</th><th>频道</th><th>状态</th><th>Worker</th><th>创建时间</th><th>完成时间</th><th>操作</th>
                     </tr></thead>
                     <tbody id="jobs-tbody"></tbody>
                 </table>
             </div>
+            <div class="text-muted small mb-1"><i class="bi bi-clock-history"></i> 系统每小时自动清理创建超过 7 天的任务记录</div>
             <div class="d-flex justify-content-between align-items-center mt-3">
                 <span class="text-muted small" id="page-info"></span>
                 <div class="btn-group">
@@ -107,6 +112,8 @@
 let currentPage = 1;
 let totalPages = 1;
 const PAGE_SIZE = 20;
+let selectedJobIds = new Set();
+let visibleJobIds = [];
 
 // ═══════════════════════════════════════════
 // 统计 + 中继状态
@@ -245,6 +252,7 @@ async function deleteJob(jobId, status) {
             return;
         }
         showToast(`已删除任务 #${jobId}`);
+        selectedJobIds.delete(Number(jobId));
         const detailCard = document.getElementById('job-detail-card');
         if (document.getElementById('detail-job-id').textContent === String(jobId)) {
             detailCard.classList.add('d-none');
@@ -253,6 +261,71 @@ async function deleteJob(jobId, status) {
         loadJobs();
     } catch (e) {
         showToast('删除失败: ' + e.message, 'danger');
+    }
+}
+
+// ═══════════════════════════════════════════
+// 批量多选删除
+// ═══════════════════════════════════════════
+
+function toggleSelectAll(el) {
+    if (el.checked) {
+        visibleJobIds.forEach(id => selectedJobIds.add(id));
+    } else {
+        visibleJobIds.forEach(id => selectedJobIds.delete(id));
+    }
+    document.querySelectorAll('.job-check').forEach(cb => { cb.checked = el.checked; });
+    updateBatchUI();
+}
+
+function onJobCheckChange(el) {
+    const id = Number(el.value);
+    if (el.checked) selectedJobIds.add(id); else selectedJobIds.delete(id);
+    updateBatchUI();
+}
+
+function updateBatchUI() {
+    const count = selectedJobIds.size;
+    document.getElementById('selected-count').textContent = count;
+    document.getElementById('batch-delete-btn').disabled = count === 0;
+    const selectAll = document.getElementById('select-all');
+    const checkedOnPage = visibleJobIds.filter(id => selectedJobIds.has(id)).length;
+    selectAll.checked = visibleJobIds.length > 0 && checkedOnPage === visibleJobIds.length;
+    selectAll.indeterminate = checkedOnPage > 0 && checkedOnPage < visibleJobIds.length;
+}
+
+async function batchDeleteSelected() {
+    const ids = [...selectedJobIds];
+    if (ids.length === 0) {
+        showToast('请先勾选要删除的任务', 'warning');
+        return;
+    }
+    const rows = [...document.querySelectorAll('.job-check:checked')];
+    const hasProcessing = rows.some(cb => cb.dataset.status === 'processing');
+    const processingHint = hasProcessing
+        ? '\n\n注意：选中任务中包含处理中（processing）的任务，删除后 Worker 的后续状态上报会失效。'
+        : '';
+    if (!confirm(`确认删除选中的 ${ids.length} 个任务？\n\n此操作不可撤销。${processingHint}`)) return;
+    try {
+        const res = await api('/api/tasks-hf/jobs/batch-delete', {
+            method: 'POST',
+            body: JSON.stringify({ job_ids: ids }),
+        });
+        if (res.ok === false) {
+            showToast('批量删除失败: ' + (res.error || '未知错误'), 'danger');
+            return;
+        }
+        showToast(`已删除 ${res.deleted || 0} 个任务`);
+        selectedJobIds.clear();
+        const detailId = document.getElementById('detail-job-id').textContent;
+        if (ids.some(id => String(id) === detailId)) {
+            document.getElementById('job-detail-card').classList.add('d-none');
+        }
+        loadStatus();
+        loadRelayStatus(true);
+        loadJobs();
+    } catch (e) {
+        showToast('批量删除失败: ' + e.message, 'danger');
     }
 }
 
@@ -272,6 +345,7 @@ async function clearAllJobs() {
             return;
         }
         showToast(`已清空 ${res.deleted || 0} 个任务`);
+        selectedJobIds.clear();
         document.getElementById('job-detail-card').classList.add('d-none');
         loadStatus();
         loadRelayStatus(true);
@@ -295,9 +369,16 @@ async function loadJobs() {
         const data = await api(`/api/tasks-hf/jobs?${params}`);
         totalPages = Math.ceil(data.total / PAGE_SIZE);
         const tbody = document.getElementById('jobs-tbody');
-        tbody.innerHTML = (data.jobs || []).map(j => {
+        const jobs = data.jobs || [];
+        visibleJobIds = jobs.map(j => Number(j.job_id));
+        // 仅保留当前页仍存在的选中项，避免跨页/筛选后误删不可见任务
+        const visibleSet = new Set(visibleJobIds);
+        selectedJobIds = new Set([...selectedJobIds].filter(id => visibleSet.has(id)));
+        tbody.innerHTML = jobs.map(j => {
+            const checked = selectedJobIds.has(Number(j.job_id)) ? 'checked' : '';
             return `
             <tr style="cursor:pointer" onclick="showJobDetail(${j.job_id})">
+                <td onclick="event.stopPropagation()"><input class="form-check-input job-check" type="checkbox" value="${j.job_id}" data-status="${escapeHtml(j.status || '')}" ${checked} onchange="onJobCheckChange(this)"></td>
                 <td><code>#${j.job_id}</code></td>
                 <td><small>${escapeHtml(j.job_type || '')}</small></td>
                 <td><small><code>${escapeHtml((j.book_id || '').substring(0, 20))}</code></small></td>
@@ -313,7 +394,8 @@ async function loadJobs() {
                     </button>
                 </td>
             </tr>`;
-        }).join('') || '<tr><td colspan="9" class="text-center text-muted">暂无任务</td></tr>';
+        }).join('') || '<tr><td colspan="10" class="text-center text-muted">暂无任务</td></tr>';
+        updateBatchUI();
         document.getElementById('page-info').textContent = `第 ${currentPage}/${totalPages || 1} 页，共 ${data.total} 条`;
         document.getElementById('prev-btn').disabled = currentPage <= 1;
         document.getElementById('next-btn').disabled = currentPage >= totalPages;

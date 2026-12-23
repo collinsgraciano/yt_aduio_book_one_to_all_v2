@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 from psycopg import connect, sql
 from psycopg.rows import dict_row
@@ -128,6 +129,23 @@ def execute(statement, params=None) -> int:
         with conn.cursor() as cur:
             cur.execute(statement, params or ())
             return cur.rowcount
+
+
+@contextmanager
+def transaction():
+    """事务上下文管理器：块内所有语句原子提交，异常自动回滚。
+
+    连接池默认 autocommit=True，conn.transaction() 会在块内显式开启事务。
+    """
+    pool = _get_pool()
+    if pool is not None:
+        with pool.connection() as conn:
+            with conn.transaction():
+                yield conn
+    else:
+        with connect(get_dsn(), autocommit=True, row_factory=dict_row) as conn:
+            with conn.transaction():
+                yield conn
 
 
 def table_identifier(table_name: str):
