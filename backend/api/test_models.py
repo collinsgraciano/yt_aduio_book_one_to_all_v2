@@ -12,6 +12,12 @@ class AiTestRequest(BaseModel):
     resolution: str = "1080p"
 
 
+class AiChannelProbeRequest(BaseModel):
+    provider: str
+    model: str
+    kind: str = "text"  # text | image
+
+
 class UploadTestRequest(BaseModel):
     channel_name: str = ""  # 留空则用全局 YOUTUBE_CHANNEL_NAME
 

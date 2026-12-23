@@ -28,6 +28,20 @@
     </div>
 </div>
 
+<!-- AI 通道与顺序 -->
+<div class="card mb-4" id="ai-channel-card">
+    <div class="card-header d-flex align-items-center justify-content-between">
+        <span class="fw-bold"><i class="bi bi-signpost-split"></i> AI 通道与顺序</span>
+        <div class="d-flex gap-2">
+            <button class="btn btn-sm btn-outline-secondary" onclick="syncAiChannelPanel(true)"><i class="bi bi-arrow-clockwise"></i> 还原</button>
+            <button class="btn btn-sm btn-primary" onclick="saveAiChannels()"><i class="bi bi-save"></i> 保存通道配置</button>
+        </div>
+    </div>
+    <div class="card-body" id="ai-channel-body">
+        <p class="text-muted">加载中...</p>
+    </div>
+</div>
+
 <div id="settings-container"></div>
 
 <!-- 浮动保存按钮 -->
@@ -65,12 +79,13 @@ async function loadSettings() {
         }
 
         allSettingsRaw = settingsData.settings || [];
+        syncAiChannelPanel();
 
         const container = document.getElementById('settings-container');
         let html = '';
 
         for (const cat of categoryOrder) {
-            const items = (categories[cat] || []).filter(item => globalSet.has(item.key));
+            const items = (categories[cat] || []).filter(item => globalSet.has(item.key) && !AI_CHANNEL_HIDDEN_KEYS.includes(item.key));
             if (items.length === 0) continue;
 
             const searchVal = (document.getElementById('searchBox')?.value || '').toLowerCase().trim();
@@ -205,6 +220,282 @@ async function saveAll() {
         showToast('批量保存失败: ' + e.message, 'danger');
     }
     loadSettings();
+}
+
+// ==================== AI 通道与顺序 ====================
+const AI_CHANNEL_HIDDEN_KEYS = ['AI_PROVIDERS', 'AI_TEXT_CHAIN', 'AI_IMAGE_CHAIN'];
+let aiProviders = {};
+let aiChains = { text: [], image: [] };
+let aiChannelDirty = false;
+let aiChannelRawInvalid = false;
+
+function aiEsc(s) {
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// 用于拼进 onclick="..." 的 JS 字符串字面量（单引号包裹）
+function aiJsStr(s) {
+    return String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r?\n/g, ' ');
+}
+
+function aiParseChain(raw) {
+    const out = [];
+    String(raw || '').split(/[\n,，]+/).forEach(tok => {
+        const t = tok.trim();
+        if (!t) return;
+        const i = t.indexOf(':');
+        if (i <= 0 || i === t.length - 1) {
+            out.push({ provider: t, model: '', invalid: true });
+            return;
+        }
+        out.push({ provider: t.slice(0, i).trim(), model: t.slice(i + 1).trim() });
+    });
+    return out;
+}
+
+function syncAiChannelPanel(force) {
+    if (!force && aiChannelDirty) {
+        renderAiChannelPanel();
+        return;
+    }
+    // 首次加载或主动“还原”：放弃未保存的编辑，重新以已保存配置为准
+    aiChannelDirty = false;
+    const getVal = k => {
+        const s = (allSettingsRaw || []).find(x => x.setting_key === k);
+        return s ? String(s.setting_value ?? '') : '';
+    };
+    aiChannelRawInvalid = false;
+    const rawProviders = getVal('AI_PROVIDERS').trim();
+    try {
+        const parsed = rawProviders ? JSON.parse(rawProviders) : {};
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            aiProviders = parsed;
+        } else {
+            aiProviders = {};
+            if (rawProviders) aiChannelRawInvalid = true;
+        }
+    } catch (e) {
+        aiProviders = {};
+        aiChannelRawInvalid = true;
+    }
+    Object.keys(aiProviders).forEach(name => {
+        const p = aiProviders[name] || {};
+        aiProviders[name] = {
+            base_url: p.base_url || '',
+            api_key: p.api_key || '',
+            text_api: p.text_api || 'openai-chat',
+            image_api: p.image_api || 'chat-markdown',
+            proxy: p.proxy || ''
+        };
+    });
+    aiChains.text = aiParseChain(getVal('AI_TEXT_CHAIN'));
+    aiChains.image = aiParseChain(getVal('AI_IMAGE_CHAIN'));
+    renderAiChannelPanel();
+}
+
+function aiProviderField(name, field, value) {
+    if (!aiProviders[name]) return;
+    aiProviders[name][field] = value;
+    aiChannelDirty = true;
+}
+
+function addAiProvider() {
+    const input = document.getElementById('new-provider-name');
+    const name = (input?.value || '').trim();
+    if (!name) { showToast('请输入供应商名称', 'info'); return; }
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) { showToast('供应商名称只能包含字母、数字、下划线和短横线', 'danger'); return; }
+    if (aiProviders[name]) { showToast('供应商已存在: ' + name, 'danger'); return; }
+    aiProviders[name] = { base_url: '', api_key: '', text_api: 'openai-chat', image_api: 'chat-markdown', proxy: '' };
+    aiChannelDirty = true;
+    renderAiChannelPanel();
+}
+
+function removeAiProvider(name) {
+    if (!confirm('确认删除供应商 ' + name + '？链中引用它的入口会被一并移除。')) return;
+    delete aiProviders[name];
+    ['text', 'image'].forEach(kind => {
+        aiChains[kind] = aiChains[kind].filter(it => it.provider !== name);
+    });
+    aiChannelDirty = true;
+    renderAiChannelPanel();
+}
+
+function addAiChainEntry(kind) {
+    const pSel = document.getElementById('ai-add-provider-' + kind);
+    const mInput = document.getElementById('ai-add-model-' + kind);
+    const provider = (pSel?.value || '').trim();
+    const model = (mInput?.value || '').trim();
+    if (!provider) { showToast('请先配置并选择供应商', 'danger'); return; }
+    if (!model) { showToast('请输入模型名', 'info'); return; }
+    if (aiChains[kind].some(it => it.provider === provider && it.model === model)) {
+        showToast('该入口已存在', 'info');
+        return;
+    }
+    aiChains[kind].push({ provider, model });
+    aiChannelDirty = true;
+    renderAiChannelPanel();
+}
+
+function removeAiChain(kind, idx) {
+    aiChains[kind].splice(idx, 1);
+    aiChannelDirty = true;
+    renderAiChannelPanel();
+}
+
+function moveAiChain(kind, idx, delta) {
+    const arr = aiChains[kind];
+    const j = idx + delta;
+    if (j < 0 || j >= arr.length) return;
+    [arr[idx], arr[j]] = [arr[j], arr[idx]];
+    aiChannelDirty = true;
+    renderAiChannelPanel();
+}
+
+async function probeAiChain(kind, provider, model, btn) {
+    const row = btn.closest('.ai-chain-row');
+    const span = row ? row.querySelector('.probe-result') : null;
+    btn.disabled = true;
+    if (span) { span.className = 'small probe-result text-muted'; span.textContent = '检测中...'; }
+    try {
+        const r = await api('/api/tests/ai-channel', {
+            method: 'POST',
+            body: JSON.stringify({ provider, model, kind }),
+        });
+        if (r.success) {
+            if (span) { span.className = 'small probe-result text-success'; span.textContent = '✓ ' + r.elapsed + 's ' + (r.detail || ''); }
+            showToast('通道 ' + provider + ':' + model + ' 检测通过', 'success');
+        } else {
+            if (span) { span.className = 'small probe-result text-danger'; span.textContent = '✗ ' + (r.error || '失败'); }
+            showToast('通道 ' + provider + ':' + model + ' 检测失败: ' + String(r.error || '').slice(0, 120), 'danger');
+        }
+    } catch (e) {
+        if (span) { span.className = 'small probe-result text-danger'; span.textContent = '✗ ' + e.message; }
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+function renderAiChainSection(kind, title, hint) {
+    const arr = aiChains[kind] || [];
+    let html = `<div class="border rounded p-3 mb-3">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <span class="fw-bold small">${title}</span>
+            <span class="text-muted small">${hint}</span>
+        </div>`;
+    if (arr.length === 0) {
+        html += `<div class="text-muted small mb-2">（当前为空：沿用旧字段单通道配置；添加入口后优先使用此链）</div>`;
+    }
+    arr.forEach((it, idx) => {
+        const label = it.model ? (it.provider + ':' + it.model) : (it.provider + ':（格式错误）');
+        html += `<div class="ai-chain-row d-flex align-items-center gap-2 my-1 p-2 bg-light rounded flex-wrap">
+            <span class="badge bg-secondary">${idx + 1}</span>
+            <code class="flex-grow-1">${aiEsc(label)}</code>
+            <button class="btn btn-sm btn-outline-secondary" ${idx === 0 ? 'disabled' : ''} onclick="moveAiChain('${kind}',${idx},-1)" title="上移">↑</button>
+            <button class="btn btn-sm btn-outline-secondary" ${idx === arr.length - 1 ? 'disabled' : ''} onclick="moveAiChain('${kind}',${idx},1)" title="下移">↓</button>
+            <button class="btn btn-sm btn-outline-primary" onclick="probeAiChain('${kind}','${aiJsStr(it.provider)}','${aiJsStr(it.model)}',this)">检测</button>
+            <button class="btn btn-sm btn-outline-danger" onclick="removeAiChain('${kind}',${idx})" title="移除">✕</button>
+            <span class="small probe-result"></span>
+        </div>`;
+    });
+    const names = Object.keys(aiProviders);
+    const options = names.length
+        ? names.map(n => `<option value="${aiEsc(n)}">${aiEsc(n)}</option>`).join('')
+        : '<option value="">（请先新增供应商）</option>';
+    html += `<div class="input-group input-group-sm mt-2" style="max-width:600px">
+        <select class="form-select" id="ai-add-provider-${kind}" style="max-width:150px">${options}</select>
+        <input class="form-control" id="ai-add-model-${kind}" placeholder="${kind === 'text' ? '文本模型，如 auto / agnes-3.0-flash' : '生图模型，如 gpt-image-2.6 / agnes-image-2.5-flash'}">
+        <button class="btn btn-outline-success" onclick="addAiChainEntry('${kind}')">+ 添加到${kind === 'text' ? '文本' : '生图'}链</button>
+    </div></div>`;
+    return html;
+}
+
+function renderAiChannelPanel() {
+    const body = document.getElementById('ai-channel-body');
+    if (!body) return;
+    let html = '';
+    html += `<div class="alert alert-light border small mb-3">
+        <div><strong>规则：</strong>文本链与生图链<strong>相互独立</strong>，各自从上到下依次尝试；当前入口按原配置重试耗尽后才切下一个；内容审核拒绝与 401/403 等不可重试错误会立即切换。只加生图模型时只需在「生图模型顺序」中加一行，反之亦然。</div>
+        <div class="mt-1">调用链留空时沿用旧字段 <code>AI_API_BASE_URL / AI_API_KEY / AI_TEXT_MODEL / AI_TEXT_MODEL_FALLBACK / AI_IMAGE_MODEL</code>（单通道）。「检测」使用<strong>已保存</strong>的配置，修改后请先保存。</div>
+    </div>`;
+    if (aiChannelRawInvalid) {
+        html += `<div class="alert alert-warning small">AI_PROVIDERS 当前不是合法 JSON，已按空供应商显示；保存会覆盖原值，请先核对。</div>`;
+    }
+    html += `<h6 class="fw-bold"><i class="bi bi-hdd-network"></i> 供应商</h6>`;
+    const names = Object.keys(aiProviders);
+    if (!names.length) {
+        html += `<p class="text-muted small">暂无供应商。点击下方新增，例如 <code>chat2api</code>、<code>agnes</code>。</p>`;
+    } else {
+        html += '<div class="row g-2 mb-2">';
+        names.forEach(name => {
+            const p = aiProviders[name];
+            const textOpts = `<option value="openai-chat" ${p.text_api === 'openai-chat' ? 'selected' : ''}>openai-chat（/chat/completions）</option>`;
+            const imageOpts = [['chat-markdown', 'chat-markdown（chat 通道返回图片链接）'], ['openai-images', 'openai-images（/images/generations）']]
+                .map(pair => `<option value="${pair[0]}" ${p.image_api === pair[0] ? 'selected' : ''}>${pair[1]}</option>`).join('');
+            html += `<div class="col-md-6"><div class="card"><div class="card-body p-2">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <code class="fw-bold">${aiEsc(name)}</code>
+                    <button class="btn btn-sm btn-outline-danger" onclick="removeAiProvider('${aiJsStr(name)}')">删除</button>
+                </div>
+                <div class="mb-1"><input class="form-control form-control-sm" placeholder="Base URL，如 https://apihub.agnes-ai.com/v1" value="${aiEsc(p.base_url)}" oninput="aiProviderField('${aiJsStr(name)}','base_url',this.value)"></div>
+                <div class="mb-1"><input class="form-control form-control-sm" placeholder="API Key" value="${aiEsc(p.api_key)}" oninput="aiProviderField('${aiJsStr(name)}','api_key',this.value)"></div>
+                <div class="row g-1 mb-1">
+                    <div class="col-6"><label class="form-label small text-muted mb-0">文本协议（仅文本链使用）</label><select class="form-select form-select-sm" onchange="aiProviderField('${aiJsStr(name)}','text_api',this.value)">${textOpts}</select></div>
+                    <div class="col-6"><label class="form-label small text-muted mb-0">生图协议（仅生图链使用）</label><select class="form-select form-select-sm" onchange="aiProviderField('${aiJsStr(name)}','image_api',this.value)">${imageOpts}</select></div>
+                </div>
+                <div class="mb-0"><input class="form-control form-control-sm" placeholder="代理（可选，如 socks5h://127.0.0.1:7898；可直连时留空）" value="${aiEsc(p.proxy)}" oninput="aiProviderField('${aiJsStr(name)}','proxy',this.value)"></div>
+            </div></div></div>`;
+        });
+        html += '</div>';
+    }
+    html += `<div class="d-flex gap-2 align-items-center mb-3">
+        <input class="form-control form-control-sm" style="max-width:220px" id="new-provider-name" placeholder="新供应商名称，如 agnes">
+        <button class="btn btn-sm btn-outline-primary" onclick="addAiProvider()">+ 新增供应商</button>
+    </div>`;
+    html += renderAiChainSection('text', '<i class="bi bi-chat-text"></i> 文本模型顺序', '封面提示词 / SEO / Podcast 文案');
+    html += renderAiChainSection('image', '<i class="bi bi-image"></i> 生图模型顺序', '书封面 / Podcast 封面');
+    body.innerHTML = html;
+}
+
+async function saveAiChannels() {
+    for (const entry of Object.entries(aiProviders)) {
+        const name = entry[0], p = entry[1];
+        if (!p.base_url || !/^https?:\/\//.test(p.base_url)) {
+            showToast('供应商 ' + name + ' 的 Base URL 必须以 http:// 或 https:// 开头', 'danger');
+            return;
+        }
+    }
+    for (const kind of ['text', 'image']) {
+        for (const it of aiChains[kind]) {
+            if (!it.provider || !it.model) {
+                showToast((kind === 'text' ? '文本' : '生图') + '链存在格式错误的入口，请移除后重试', 'danger');
+                return;
+            }
+            if (!aiProviders[it.provider]) {
+                showToast('链中的供应商 ' + it.provider + ' 不存在', 'danger');
+                return;
+            }
+        }
+    }
+    const settings = [
+        { key: 'AI_PROVIDERS', value: Object.keys(aiProviders).length ? JSON.stringify(aiProviders, null, 2) : '' },
+        { key: 'AI_TEXT_CHAIN', value: aiChains.text.map(it => it.provider + ':' + it.model).join(', ') },
+        { key: 'AI_IMAGE_CHAIN', value: aiChains.image.map(it => it.provider + ':' + it.model).join(', ') },
+    ];
+    try {
+        const result = await api('/api/config/global-settings/batch', {
+            method: 'POST',
+            body: JSON.stringify({ settings }),
+        });
+        if (result.errors && result.errors.length) {
+            showToast('保存通道配置部分失败: ' + result.errors.map(e => e.key).join(', '), 'danger');
+            return;
+        }
+        aiChannelDirty = false;
+        showToast('AI 通道配置已保存');
+        await loadSettings();
+    } catch (e) {
+        showToast('保存通道配置失败: ' + e.message, 'danger');
+    }
 }
 
 loadSettings();

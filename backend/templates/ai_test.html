@@ -95,6 +95,7 @@
 <script>
 const RELEVANT_KEYS = [
     "AI_API_BASE_URL", "AI_API_KEY",
+    "AI_TEXT_CHAIN", "AI_IMAGE_CHAIN",
     "AI_TEXT_MODEL", "AI_TEXT_MODEL_FALLBACK", "AI_IMAGE_MODEL",
     "AI_CONNECT_TIMEOUT", "AI_TEXT_TIMEOUT", "AI_IMAGE_TIMEOUT", "AI_MAX_RETRIES",
     "ENABLE_COVER_GENERATION", "ENABLE_SEO_GENERATION",
@@ -222,6 +223,9 @@ function renderResult(result) {
             html += '<div class="card mt-3"><div class="card-header">SEO 文案生成</div><div class="card-body">';
             if (seo.success) {
                 html += '<span class="badge bg-success mb-2">成功</span>';
+                if (seo.route && seo.route.label) {
+                    html += ` <span class="badge bg-info text-dark mb-2">实际命中: ${escapeHtml(seo.route.label)}</span>`;
+                }
                 if (seo.content) {
                     html += `<pre class="bg-light p-3 rounded" style="max-height:300px;overflow:auto">${escapeHtml(JSON.stringify(seo.content, null, 2))}</pre>`;
                 }
@@ -239,6 +243,9 @@ function renderResult(result) {
             }
             if (cover.success) {
                 html += '<span class="badge bg-success mb-2">成功</span>';
+                if (cover.route && cover.route.label) {
+                    html += ` <span class="badge bg-info text-dark mb-2">实际命中: ${escapeHtml(cover.route.label)}</span>`;
+                }
                 html += `<p class="small text-muted">文件: ${escapeHtml(cover.file || '')} (${(cover.size / 1024).toFixed(1)} KB)</p>`;
                 if (cover.preview) {
                     html += `<img src="${cover.preview}" class="img-fluid rounded shadow-sm" style="max-width:400px">`;

@@ -258,10 +258,28 @@ CONFIG_SCHEMA: dict[str, dict] = {
         "type": "bool", "category": "🎨 AI 生成", "label": "启用SEO生成",
         "default": True,
     },
+    "AI_PROVIDERS": {
+        "type": "str", "category": "🎨 AI 生成", "label": "AI 供应商列表(JSON)",
+        "default": "",
+        "description": "JSON：供应商名 → {base_url, api_key, text_api, image_api, proxy}。建议在设置页「AI 通道与顺序」面板中可视化编辑，一般无需手改",
+        "secret": True, "global": True,
+    },
+    "AI_TEXT_CHAIN": {
+        "type": "str", "category": "🎨 AI 生成", "label": "AI 文本模型顺序",
+        "default": "",
+        "description": "文本模型调用顺序（从上到下依次尝试，耗尽当前入口重试后才切换下一个），格式 provider:model，逗号或换行分隔；留空则沿用旧字段 AI_API_BASE_URL / AI_TEXT_MODEL / AI_TEXT_MODEL_FALLBACK",
+        "global": True,
+    },
+    "AI_IMAGE_CHAIN": {
+        "type": "str", "category": "🎨 AI 生成", "label": "AI 生图模型顺序",
+        "default": "",
+        "description": "生图模型调用顺序（从上到下依次尝试，耗尽当前入口重试后才切换下一个），格式 provider:model，逗号或换行分隔；留空则沿用旧字段 AI_API_BASE_URL / AI_IMAGE_MODEL",
+        "global": True,
+    },
     "AI_TEXT_MODEL": {
         "type": "str", "category": "🎨 AI 生成", "label": "AI 文本模型",
         "default": "gpt-6-mini",
-        "description": "统一 AI 服务文本模型（封面提示词 / SEO / Podcast 文案）",
+        "description": "旧版单通道文本模型（仅当 AI_TEXT_CHAIN 留空时生效；封面提示词 / SEO / Podcast 文案）",
     },
     "AI_TEXT_MODEL_FALLBACK": {
         "type": "str", "category": "🎨 AI 生成", "label": "AI 文本备选模型",

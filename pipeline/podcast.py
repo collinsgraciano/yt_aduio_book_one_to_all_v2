@@ -987,7 +987,6 @@ def _podcast_generate_named_cover_image(
             result = ai_client.ai_generate_image(
                 prompt=prompt_in_use,
                 output_path=raw_path,
-                model=model_name,
                 max_retries=1,
             )
             if result.get("success") and _is_nonempty_local_file(raw_path):
@@ -1000,11 +999,13 @@ def _podcast_generate_named_cover_image(
                 return {
                     "path": final_path,
                     "url": result.get("url") or "",
-                    "source": f"ai:{model_name}",
+                    "source": f"ai:{result.get('provider_model') or model_name}",
                     "error": " ; ".join(attempts_log),
                 }
             err = result.get("error") or "图片生成失败"
-            attempts_log.append(f"{model_name} attempt {attempt_index + 1}: {err}")
+            attempts_log.append(
+                f"{result.get('provider_model') or model_name} attempt {attempt_index + 1}: {err}"
+            )
             if result.get("policy_rejected"):
                 prompt_in_use = _podcast_build_safe_retry_cover_prompt(cover_title or filename, cover_subtitle)
                 _podcast_progress(

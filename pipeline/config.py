@@ -112,6 +112,9 @@ DEFAULT_RUNTIME_CONFIG = {
     # ── 统一 AI 服务（文本 + 图片都走这一套） ──
     "AI_API_BASE_URL": "http://45.13.214.22:3000/v1",
     "AI_API_KEY": "",
+    "AI_PROVIDERS": "",
+    "AI_TEXT_CHAIN": "",
+    "AI_IMAGE_CHAIN": "",
     "AI_TEXT_MODEL": "gpt-6-mini",
     "AI_TEXT_MODEL_FALLBACK": "gpt-6",
     "AI_IMAGE_MODEL": "gpt-image-2.6",
@@ -267,6 +270,9 @@ REQUEST_DELAY = 0.3
 REQUEST_TIMEOUT = 300
 AI_API_BASE_URL = "http://45.13.214.22:3000/v1"
 AI_API_KEY = ""
+AI_PROVIDERS = ""
+AI_TEXT_CHAIN = ""
+AI_IMAGE_CHAIN = ""
 AI_TEXT_MODEL = "gpt-6-mini"
 AI_TEXT_MODEL_FALLBACK = "gpt-6"
 AI_IMAGE_MODEL = "gpt-image-2.6"
@@ -405,6 +411,9 @@ def collect_runtime_config_snapshot():
         "cloud_runtime_settings_table": getattr(sys.modules[__name__], "CLOUD_RUNTIME_SETTINGS_TABLE", "channel_runtime_settings"),
         "ai_api_base_url": getattr(sys.modules[__name__], "AI_API_BASE_URL", "http://45.13.214.22:3000/v1"),
         "ai_api_key_configured": bool(str(getattr(sys.modules[__name__], "AI_API_KEY", "") or "").strip()),
+        "ai_text_chain": getattr(sys.modules[__name__], "AI_TEXT_CHAIN", ""),
+        "ai_image_chain": getattr(sys.modules[__name__], "AI_IMAGE_CHAIN", ""),
+        "ai_providers_configured": bool(str(getattr(sys.modules[__name__], "AI_PROVIDERS", "") or "").strip()),
         "ai_text_model": getattr(sys.modules[__name__], "AI_TEXT_MODEL", "gpt-6-mini"),
         "ai_text_model_fallback": getattr(sys.modules[__name__], "AI_TEXT_MODEL_FALLBACK", "gpt-6"),
         "ai_image_model": getattr(sys.modules[__name__], "AI_IMAGE_MODEL", "gpt-image-2.6"),
@@ -523,10 +532,33 @@ def validate_runtime_config():
         if not music_dir or not _vos.path.exists(music_dir):
             warnings.append("已开启 BGM 混音，但本地 MUSIC_DIR 不存在；混音阶段会跳过")
     if ai_features_enabled:
-        if not ai_api_key:
-            errors.append("启用 AI 生成时，AI_API_KEY 不能为空（统一 AI 服务认证密钥）")
-        if not str(getattr(sys.modules[__name__], "AI_API_BASE_URL", "") or "").strip():
-            errors.append("启用 AI 生成时，AI_API_BASE_URL 不能为空（统一 AI 服务地址）")
+        _legacy_ai_ok = bool(ai_api_key) and bool(
+            str(getattr(sys.modules[__name__], "AI_API_BASE_URL", "") or "").strip()
+        )
+        _chain_ai_ok = False
+        try:
+            import json as _vjson
+
+            _providers_raw = str(getattr(sys.modules[__name__], "AI_PROVIDERS", "") or "").strip()
+            _chain_raw = (
+                str(getattr(sys.modules[__name__], "AI_TEXT_CHAIN", "") or "").strip()
+                or str(getattr(sys.modules[__name__], "AI_IMAGE_CHAIN", "") or "").strip()
+            )
+            if _providers_raw and _chain_raw:
+                _providers_map = _vjson.loads(_providers_raw)
+                if isinstance(_providers_map, dict):
+                    _chain_ai_ok = any(
+                        isinstance(v, dict)
+                        and str(v.get("base_url") or "").strip()
+                        for v in _providers_map.values()
+                    )
+        except Exception:
+            _chain_ai_ok = False
+        if not (_legacy_ai_ok or _chain_ai_ok):
+            errors.append(
+                "启用 AI 生成时，需配置旧字段 AI_API_KEY + AI_API_BASE_URL，"
+                "或在 AI_PROVIDERS + AI_TEXT_CHAIN/AI_IMAGE_CHAIN 中配置可用通道"
+            )
     if str(getattr(sys.modules[__name__], "YOUTUBE_PRIVACY_STATUS", "")).strip().lower() == "schedule":
         try:
             hours = int(getattr(sys.modules[__name__], "YOUTUBE_SCHEDULE_AFTER_HOURS", 0) or 0)
