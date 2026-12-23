@@ -261,7 +261,7 @@ CONFIG_SCHEMA: dict[str, dict] = {
     "AI_PROVIDERS": {
         "type": "str", "category": "🎨 AI 生成", "label": "AI 供应商列表(JSON)",
         "default": "",
-        "description": "JSON：供应商名 → {base_url, api_key, text_api, image_api, proxy}。建议在设置页「AI 通道与顺序」面板中可视化编辑，一般无需手改",
+        "description": "JSON：供应商名 → {base_url, api_key, text_api, image_api, image_size, proxy}。image_api 支持 chat-markdown / openai-images / modelscope-async（异步任务，配合 image_size 如 1280x720）。建议在设置页「AI 通道与顺序」面板中可视化编辑，一般无需手改",
         "secret": True, "global": True,
     },
     "AI_TEXT_CHAIN": {

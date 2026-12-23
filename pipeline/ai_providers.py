@@ -8,6 +8,7 @@
           "api_key": "sk-...",
           "text_api": "openai-chat",       # 文本协议：/chat/completions
           "image_api": "chat-markdown",    # 图片协议：chat 通道返回 Markdown 图片链接
+          "image_size": "1280x720",        # 可选：生图尺寸（WxH，modelscope-async 协议使用）
           "proxy": ""                       # 可选，如 socks5h://127.0.0.1:7898
         },
         "agnes": {
@@ -15,6 +16,14 @@
           "api_key": "sk-...",
           "text_api": "openai-chat",
           "image_api": "openai-images",    # 图片协议：POST /images/generations
+          "proxy": ""
+        },
+        "modelscope": {
+          "base_url": "https://api-inference.modelscope.cn/v1",
+          "api_key": "ms-...",
+          "text_api": "openai-chat",
+          "image_api": "modelscope-async", # 图片协议：异步任务提交 + 轮询 /tasks/{task_id}
+          "image_size": "1280x720",
           "proxy": ""
         }
       }
@@ -42,6 +51,7 @@ DEFAULT_LEGACY_IMAGE_MODEL = "gpt-image-2.6"
 TEXT_API_OPENAI_CHAT = "openai-chat"
 IMAGE_API_CHAT_MARKDOWN = "chat-markdown"
 IMAGE_API_OPENAI_IMAGES = "openai-images"
+IMAGE_API_MODELSCOPE_ASYNC = "modelscope-async"
 
 _TEXT_API_ALIASES = {
     "": TEXT_API_OPENAI_CHAT,
@@ -61,6 +71,10 @@ _IMAGE_API_ALIASES = {
     "openai-images": IMAGE_API_OPENAI_IMAGES,
     "openai_images": IMAGE_API_OPENAI_IMAGES,
     "images-generations": IMAGE_API_OPENAI_IMAGES,
+    "modelscope": IMAGE_API_MODELSCOPE_ASYNC,
+    "modelscope-async": IMAGE_API_MODELSCOPE_ASYNC,
+    "modelscope_async": IMAGE_API_MODELSCOPE_ASYNC,
+    "ms-async": IMAGE_API_MODELSCOPE_ASYNC,
 }
 
 
@@ -91,6 +105,7 @@ class ProviderConfig:
     api_key: str = ""
     text_api: str = TEXT_API_OPENAI_CHAT
     image_api: str = IMAGE_API_CHAT_MARKDOWN
+    image_size: str = ""
     proxy: str = ""
 
     def chain_entry(self, model: str) -> "ChainEntry":
@@ -101,6 +116,7 @@ class ProviderConfig:
             api_key=self.api_key,
             text_api=self.text_api,
             image_api=self.image_api,
+            image_size=self.image_size,
             proxy=self.proxy,
             legacy=False,
         )
@@ -116,6 +132,7 @@ class ChainEntry:
     api_key: str = ""
     text_api: str = TEXT_API_OPENAI_CHAT
     image_api: str = IMAGE_API_CHAT_MARKDOWN
+    image_size: str = ""
     proxy: str = ""
     legacy: bool = False
 
@@ -139,7 +156,7 @@ def _normalize_image_api(value) -> str:
     key = str(value or "").strip().lower()
     if key not in _IMAGE_API_ALIASES:
         raise AIProviderConfigError(
-            f"不支持的图片协议 image_api={value!r}（支持 chat-markdown 或 openai-images）"
+            f"不支持的图片协议 image_api={value!r}（支持 chat-markdown、openai-images 或 modelscope-async）"
         )
     return _IMAGE_API_ALIASES[key]
 
@@ -181,6 +198,7 @@ def parse_providers(raw) -> dict[str, ProviderConfig]:
             api_key=str(item.get("api_key") or item.get("apiKey") or "").strip(),
             text_api=_normalize_text_api(item.get("text_api") or item.get("textApi")),
             image_api=_normalize_image_api(item.get("image_api") or item.get("imageApi")),
+            image_size=str(item.get("image_size") or item.get("imageSize") or "").strip(),
             proxy=str(item.get("proxy") or "").strip(),
         )
     return providers
@@ -341,22 +359,35 @@ def _headers_for(entry: ChainEntry) -> dict:
     }
 
 
-def post_json(
+def request_json(
     entry: ChainEntry,
+    method: str,
     path: str,
-    payload: dict,
+    payload: dict | None = None,
     timeout=None,
+    extra_headers: dict | None = None,
 ) -> dict:
-    """向入口对应供应商发送一次 JSON POST 请求；失败抛出 ProviderRequestError。"""
+    """向入口对应供应商发送一次 JSON 请求（GET/POST）；失败抛出 ProviderRequestError。"""
     url = f"{entry.base_url}{path}"
+    headers = _headers_for(entry)
+    if extra_headers:
+        headers.update(extra_headers)
     try:
-        resp = requests.post(
-            url,
-            headers=_headers_for(entry),
-            json=payload,
-            timeout=timeout,
-            proxies=_proxies_for(entry),
-        )
+        if str(method).upper() == "GET":
+            resp = requests.get(
+                url,
+                headers=headers,
+                timeout=timeout,
+                proxies=_proxies_for(entry),
+            )
+        else:
+            resp = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=timeout,
+                proxies=_proxies_for(entry),
+            )
     except requests.exceptions.RequestException as exc:
         raise ProviderRequestError(
             f"AI 接口 {path} 请求失败（{entry.label()}）: {type(exc).__name__}: {exc}"
@@ -390,6 +421,31 @@ def post_json(
             f"AI 接口 {path} 返回错误（{entry.label()}）: {err_detail[:500]}"
         )
     return data if isinstance(data, dict) else {"data": data}
+
+
+def post_json(
+    entry: ChainEntry,
+    path: str,
+    payload: dict,
+    timeout=None,
+    extra_headers: dict | None = None,
+) -> dict:
+    """向入口对应供应商发送一次 JSON POST 请求；失败抛出 ProviderRequestError。"""
+    return request_json(
+        entry, "POST", path, payload=payload, timeout=timeout, extra_headers=extra_headers
+    )
+
+
+def get_json(
+    entry: ChainEntry,
+    path: str,
+    timeout=None,
+    extra_headers: dict | None = None,
+) -> dict:
+    """向入口对应供应商发送一次 JSON GET 请求；失败抛出 ProviderRequestError。"""
+    return request_json(
+        entry, "GET", path, payload=None, timeout=timeout, extra_headers=extra_headers
+    )
 
 
 def download_url_bytes(entry: ChainEntry, url: str, timeout=None) -> bytes:

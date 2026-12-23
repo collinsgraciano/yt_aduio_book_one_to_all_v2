@@ -13,6 +13,7 @@
       text_api  : openai-chat（/chat/completions）
       image_api : chat-markdown（chat 通道返回 Markdown 图片链接，兼容旧 chat2api）
                   openai-images（POST /images/generations，Agnes 等）
+                  modelscope-async（ModelScope 异步任务：提交后轮询 /tasks/{task_id}）
 
 兼容旧配置（AI_TEXT_CHAIN / AI_IMAGE_CHAIN 留空时）：
   AI_API_BASE_URL          OpenAI 兼容 Base URL（默认 http://45.13.214.22:3000/v1）
@@ -549,6 +550,99 @@ def _image_attempt_openai_images(entry, prompt: str, output_path: str, timeout) 
     raise AIClientError(f"生图模型 {entry.label()} 未返回可取用的图片内容")
 
 
+def _extract_output_image_urls(payload) -> list[str]:
+    """从 ModelScope 异步任务响应（或 /images/generations 响应）中提取图片 URL 列表。"""
+    urls: list[str] = []
+    if not isinstance(payload, dict):
+        return urls
+    images = payload.get("output_images")
+    if isinstance(images, list):
+        for item in images:
+            text = str(item or "").strip()
+            if text:
+                urls.append(text)
+    if not urls:
+        data = payload.get("data")
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    text = str(item.get("url") or "").strip()
+                    if text:
+                        urls.append(text)
+    return urls
+
+
+def _image_attempt_modelscope_async(entry, prompt: str, output_path: str, timeout) -> tuple[str, str]:
+    """图片协议 modelscope-async：提交异步生图任务 → 轮询 /tasks/{task_id} → 下载图片。
+
+    提交：POST /images/generations，请求头 X-ModelScope-Async-Mode: true，返回 task_id；
+    轮询：GET /tasks/{task_id}，请求头 X-ModelScope-Task-Type: image_generation，
+          task_status 为 SUCCEED 时取 output_images[0]，FAILED 时报错（错误信息保留原文，
+          便于识别审核/违规拒绝关键词）。
+    尺寸：供应商配置 image_size（如 1280x720）会作为 size 参数传入。
+    """
+    payload = {"model": entry.model, "prompt": str(prompt or "")}
+    size = str(getattr(entry, "image_size", "") or "").strip()
+    if size:
+        payload["size"] = size
+    response_data = ai_providers.post_json(
+        entry,
+        "/images/generations",
+        payload,
+        timeout=timeout,
+        extra_headers={"X-ModelScope-Async-Mode": "true"},
+    )
+    urls = _extract_output_image_urls(response_data)
+    task_id = str(response_data.get("task_id") or "").strip()
+    if not urls:
+        if not task_id:
+            raise AIClientError(
+                f"ModelScope 生图未返回 task_id（{entry.label()}）: {str(response_data)[:200]}"
+            )
+        if isinstance(timeout, (tuple, list)) and len(timeout) > 1:
+            connect, read = timeout[0], timeout[1]
+        else:
+            connect, read = 30, timeout or 300
+        deadline = time.monotonic() + max(60, int(read or 300))
+        last_status = ""
+        poll_interval = 3
+        while time.monotonic() < deadline:
+            time.sleep(poll_interval)
+            remaining = max(10, min(60, int(deadline - time.monotonic())))
+            data = ai_providers.get_json(
+                entry,
+                f"/tasks/{task_id}",
+                timeout=(connect, remaining),
+                extra_headers={"X-ModelScope-Task-Type": "image_generation"},
+            )
+            status = str(data.get("task_status") or "").strip().upper()
+            if status:
+                last_status = status
+            if status == "SUCCEED":
+                urls = _extract_output_image_urls(data)
+                if not urls:
+                    raise AIClientError(
+                        f"ModelScope 生图任务 {task_id} 成功但未返回图片（{entry.label()}）"
+                    )
+                break
+            if status in ("FAILED", "CANCELED", "CANCELLED", "TIMEOUT"):
+                detail = data.get("message") or data.get("error") or data.get("errors") or status
+                if not isinstance(detail, str):
+                    detail = json.dumps(detail, ensure_ascii=False)
+                raise AIClientError(
+                    f"ModelScope 生图任务 {task_id} 失败（{entry.label()}）: {str(detail)[:300]}"
+                )
+        else:
+            raise AIClientError(
+                f"ModelScope 生图任务 {task_id} 轮询超时（{entry.label()}，最后状态={last_status or '未知'}）"
+            )
+    source_url = urls[0]
+    saved_path = _download_image_url(source_url, output_path, purpose="image", entry=entry)
+    if saved_path and _is_nonempty_file(saved_path):
+        return saved_path, source_url
+    raise AIClientError(f"生图模型 {entry.label()} 未返回可取用的图片内容")
+
+
 def _image_attempt_chat_markdown(entry, prompt: str, output_path: str, timeout) -> tuple[str, str]:
     """图片协议 chat-markdown（兼容旧 chat2api）：chat 通道返回图片链接/JSON。"""
     payload = {
@@ -605,6 +699,8 @@ def _image_attempt_once(entry, prompt: str, output_path: str, timeout) -> tuple[
     """按入口的图片协议执行一次生图尝试，返回 (保存路径, 原始图片 URL)。"""
     if entry.image_api == ai_providers.IMAGE_API_OPENAI_IMAGES:
         return _image_attempt_openai_images(entry, prompt, output_path, timeout)
+    if entry.image_api == ai_providers.IMAGE_API_MODELSCOPE_ASYNC:
+        return _image_attempt_modelscope_async(entry, prompt, output_path, timeout)
     return _image_attempt_chat_markdown(entry, prompt, output_path, timeout)
 
 

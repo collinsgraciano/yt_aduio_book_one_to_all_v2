@@ -483,3 +483,161 @@ def test_probe_ai_entry_reports_failure(monkeypatch):
     assert result["success"] is False
     assert "401" in result["error"]
     assert result["elapsed"] >= 0
+
+
+# ---------------------------------------------------------------------------
+# ModelScope 异步生图协议（modelscope-async）
+# ---------------------------------------------------------------------------
+
+MS_PROVIDERS = {
+    "modelscope": {
+        "base_url": "https://api-inference.modelscope.cn/v1",
+        "api_key": "ms-test",
+        "text_api": "openai-chat",
+        "image_api": "modelscope-async",
+        "image_size": "1280x720",
+    },
+    "agnes": {
+        "base_url": "https://apihub.agnes-ai.com/v1",
+        "api_key": "sk-agnes",
+        "text_api": "openai-chat",
+        "image_api": "openai-images",
+    },
+}
+
+
+def test_parse_providers_modelscope_alias_and_image_size():
+    providers = ai_providers.parse_providers(json.dumps({
+        "ms": {"base_url": "https://api-inference.modelscope.cn/v1", "api_key": "k",
+               "image_api": "modelscope", "imageSize": "1280x720"},
+    }))
+    p = providers["ms"]
+    assert p.image_api == ai_providers.IMAGE_API_MODELSCOPE_ASYNC
+    assert p.image_size == "1280x720"
+    assert p.chain_entry("Qwen/Qwen-Image-2.1").image_size == "1280x720"
+
+
+def test_image_chain_modelscope_async_polls_task(monkeypatch, tmp_path):
+    _configure(monkeypatch, providers=MS_PROVIDERS, image_chain="modelscope:Qwen/Qwen-Image-2.1", retries=1)
+    posts, gets = [], []
+
+    def fake_post(entry, path, payload, timeout=None, extra_headers=None):
+        posts.append((entry.label(), path, dict(payload), dict(extra_headers or {})))
+        return {"task_status": "PENDING", "task_id": "task-abc"}
+
+    polls = iter([
+        {"task_status": "RUNNING"},
+        {"task_status": "SUCCEED", "output_images": ["https://oss.example/out.png"]},
+    ])
+
+    def fake_get(entry, path, timeout=None, extra_headers=None):
+        gets.append((path, dict(extra_headers or {})))
+        return next(polls)
+
+    monkeypatch.setattr(ai_providers, "post_json", fake_post)
+    monkeypatch.setattr(ai_providers, "get_json", fake_get)
+    monkeypatch.setattr(ai_providers, "download_url_bytes", lambda entry, url, timeout=None: _png_bytes())
+    out = tmp_path / "cover.jpg"
+    result = ai_client.ai_generate_image("a fox reading", str(out))
+    assert result["success"] is True
+    assert out.exists() and out.stat().st_size > 0
+    assert result["provider_model"] == "modelscope:Qwen/Qwen-Image-2.1"
+    assert result["url"] == "https://oss.example/out.png"
+    assert posts == [(
+        "modelscope:Qwen/Qwen-Image-2.1",
+        "/images/generations",
+        {"model": "Qwen/Qwen-Image-2.1", "prompt": "a fox reading", "size": "1280x720"},
+        {"X-ModelScope-Async-Mode": "true"},
+    )]
+    assert gets == [("/tasks/task-abc", {"X-ModelScope-Task-Type": "image_generation"})] * 2
+
+
+def test_image_chain_modelscope_submit_returns_images_directly(monkeypatch, tmp_path):
+    _configure(monkeypatch, providers=MS_PROVIDERS, image_chain="modelscope:Qwen/Qwen-Image-2.1", retries=1)
+
+    def fake_post(entry, path, payload, timeout=None, extra_headers=None):
+        return {"task_status": "SUCCEED", "output_images": ["https://oss.example/direct.png"]}
+
+    def fake_get(*args, **kwargs):
+        raise AssertionError("提交响应已带图片时不应再轮询")
+
+    monkeypatch.setattr(ai_providers, "post_json", fake_post)
+    monkeypatch.setattr(ai_providers, "get_json", fake_get)
+    monkeypatch.setattr(ai_providers, "download_url_bytes", lambda entry, url, timeout=None: _png_bytes())
+    out = tmp_path / "cover.jpg"
+    result = ai_client.ai_generate_image("p", str(out))
+    assert result["success"] is True
+    assert result["url"] == "https://oss.example/direct.png"
+
+
+def test_image_chain_modelscope_failed_task_switches(monkeypatch, tmp_path):
+    _configure(
+        monkeypatch,
+        providers=MS_PROVIDERS,
+        image_chain="modelscope:Qwen/Qwen-Image-2.1, agnes:agnes-image-2.5-flash",
+        retries=3,
+    )
+    calls = []
+
+    def fake_post(entry, path, payload, timeout=None, extra_headers=None):
+        calls.append(entry.label())
+        if entry.provider == "modelscope":
+            return {"task_id": "task-bad"}
+        return {"data": [{"url": "https://cdn.example/ok.png"}]}
+
+    def fake_get(entry, path, timeout=None, extra_headers=None):
+        calls.append("poll")
+        return {"task_status": "FAILED", "message": "request blocked by content moderation"}
+
+    monkeypatch.setattr(ai_providers, "post_json", fake_post)
+    monkeypatch.setattr(ai_providers, "get_json", fake_get)
+    monkeypatch.setattr(ai_providers, "download_url_bytes", lambda entry, url, timeout=None: _png_bytes())
+    out = tmp_path / "cover.jpg"
+    result = ai_client.ai_generate_image("unsafe prompt", str(out))
+    assert result["success"] is True
+    # 审核失败立即切换（不重试 modelscope 入口）
+    assert calls == ["modelscope:Qwen/Qwen-Image-2.1", "poll", "agnes:agnes-image-2.5-flash"]
+    assert len(result["trace"]) == 1
+    assert result["trace"][0]["policy"] is True
+    assert "moderation" in result["trace"][0]["error"]
+
+
+def test_request_json_passes_extra_headers_and_method(monkeypatch):
+    entry = ai_providers.ProviderConfig(
+        name="ms", base_url="https://api-inference.modelscope.cn/v1", api_key="ms-test",
+        image_api="modelscope-async", image_size="1280x720",
+    ).chain_entry("Qwen/Qwen-Image-2.1")
+    calls = []
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"ok": True}
+
+    def fake_post(url, headers=None, json=None, timeout=None, proxies=None):
+        calls.append(("POST", url, headers))
+        return _Resp()
+
+    def fake_get(url, headers=None, timeout=None, proxies=None):
+        calls.append(("GET", url, headers))
+        return _Resp()
+
+    monkeypatch.setattr(ai_providers.requests, "post", fake_post)
+    monkeypatch.setattr(ai_providers.requests, "get", fake_get)
+
+    assert ai_providers.post_json(
+        entry, "/images/generations", {"a": 1}, extra_headers={"X-ModelScope-Async-Mode": "true"}
+    ) == {"ok": True}
+    assert ai_providers.get_json(
+        entry, "/tasks/1", extra_headers={"X-ModelScope-Task-Type": "image_generation"}
+    ) == {"ok": True}
+    assert calls[0][0] == "POST"
+    assert calls[0][1] == "https://api-inference.modelscope.cn/v1/images/generations"
+    assert calls[0][2]["X-ModelScope-Async-Mode"] == "true"
+    assert calls[0][2]["Accept-Encoding"] == "identity"
+    assert calls[0][2]["Authorization"] == "Bearer ms-test"
+    assert calls[1][0] == "GET"
+    assert calls[1][1] == "https://api-inference.modelscope.cn/v1/tasks/1"
+    assert calls[1][2]["X-ModelScope-Task-Type"] == "image_generation"

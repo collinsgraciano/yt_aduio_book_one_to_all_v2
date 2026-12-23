@@ -285,6 +285,7 @@ function syncAiChannelPanel(force) {
             api_key: p.api_key || '',
             text_api: p.text_api || 'openai-chat',
             image_api: p.image_api || 'chat-markdown',
+            image_size: p.image_size || '',
             proxy: p.proxy || ''
         };
     });
@@ -305,7 +306,7 @@ function addAiProvider() {
     if (!name) { showToast('请输入供应商名称', 'info'); return; }
     if (!/^[A-Za-z0-9_-]+$/.test(name)) { showToast('供应商名称只能包含字母、数字、下划线和短横线', 'danger'); return; }
     if (aiProviders[name]) { showToast('供应商已存在: ' + name, 'danger'); return; }
-    aiProviders[name] = { base_url: '', api_key: '', text_api: 'openai-chat', image_api: 'chat-markdown', proxy: '' };
+    aiProviders[name] = { base_url: '', api_key: '', text_api: 'openai-chat', image_api: 'chat-markdown', image_size: '', proxy: '' };
     aiChannelDirty = true;
     renderAiChannelPanel();
 }
@@ -403,7 +404,7 @@ function renderAiChainSection(kind, title, hint) {
         : '<option value="">（请先新增供应商）</option>';
     html += `<div class="input-group input-group-sm mt-2" style="max-width:600px">
         <select class="form-select" id="ai-add-provider-${kind}" style="max-width:150px">${options}</select>
-        <input class="form-control" id="ai-add-model-${kind}" placeholder="${kind === 'text' ? '文本模型，如 auto / agnes-3.0-flash' : '生图模型，如 gpt-image-2.6 / agnes-image-2.5-flash'}">
+        <input class="form-control" id="ai-add-model-${kind}" placeholder="${kind === 'text' ? '文本模型，如 auto / agnes-3.0-flash / Qwen/Qwen3.8-Flash-Next' : '生图模型，如 gpt-image-2.6 / agnes-image-2.5-flash / Qwen/Qwen-Image-2.1'}">
         <button class="btn btn-outline-success" onclick="addAiChainEntry('${kind}')">+ 添加到${kind === 'text' ? '文本' : '生图'}链</button>
     </div></div>`;
     return html;
@@ -429,7 +430,7 @@ function renderAiChannelPanel() {
         names.forEach(name => {
             const p = aiProviders[name];
             const textOpts = `<option value="openai-chat" ${p.text_api === 'openai-chat' ? 'selected' : ''}>openai-chat（/chat/completions）</option>`;
-            const imageOpts = [['chat-markdown', 'chat-markdown（chat 通道返回图片链接）'], ['openai-images', 'openai-images（/images/generations）']]
+            const imageOpts = [['chat-markdown', 'chat-markdown（chat 通道返回图片链接）'], ['openai-images', 'openai-images（/images/generations）'], ['modelscope-async', 'modelscope-async（ModelScope 异步任务）']]
                 .map(pair => `<option value="${pair[0]}" ${p.image_api === pair[0] ? 'selected' : ''}>${pair[1]}</option>`).join('');
             html += `<div class="col-md-6"><div class="card"><div class="card-body p-2">
                 <div class="d-flex justify-content-between align-items-center mb-2">
@@ -442,6 +443,7 @@ function renderAiChannelPanel() {
                     <div class="col-6"><label class="form-label small text-muted mb-0">文本协议（仅文本链使用）</label><select class="form-select form-select-sm" onchange="aiProviderField('${aiJsStr(name)}','text_api',this.value)">${textOpts}</select></div>
                     <div class="col-6"><label class="form-label small text-muted mb-0">生图协议（仅生图链使用）</label><select class="form-select form-select-sm" onchange="aiProviderField('${aiJsStr(name)}','image_api',this.value)">${imageOpts}</select></div>
                 </div>
+                <div class="mb-1"><input class="form-control form-control-sm" placeholder="生图尺寸（可选，WxH 如 1280x720；仅 modelscope-async 使用）" value="${aiEsc(p.image_size || '')}" oninput="aiProviderField('${aiJsStr(name)}','image_size',this.value)"></div>
                 <div class="mb-0"><input class="form-control form-control-sm" placeholder="代理（可选，如 socks5h://127.0.0.1:7898；可直连时留空）" value="${aiEsc(p.proxy)}" oninput="aiProviderField('${aiJsStr(name)}','proxy',this.value)"></div>
             </div></div></div>`;
         });
@@ -461,6 +463,10 @@ async function saveAiChannels() {
         const name = entry[0], p = entry[1];
         if (!p.base_url || !/^https?:\/\//.test(p.base_url)) {
             showToast('供应商 ' + name + ' 的 Base URL 必须以 http:// 或 https:// 开头', 'danger');
+            return;
+        }
+        if (p.image_size && !/^\d+x\d+$/.test(String(p.image_size).trim())) {
+            showToast('供应商 ' + name + ' 的生图尺寸格式应为 WxH（如 1280x720）', 'danger');
             return;
         }
     }
