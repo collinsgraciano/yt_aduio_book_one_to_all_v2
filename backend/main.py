@@ -18,7 +18,7 @@ from fastapi.templating import Jinja2Templates
 
 from .settings import settings as app_settings
 from .auth import AuthMiddleware, COOKIE_NAME, COOKIE_MAX_AGE, create_auth_cookie_value
-from .api import channels, oauth, tasks, books, config, settings as system_api, tests, tests_hf, tasks_hf, scheduled_tasks, b2_backup, analytics
+from .api import channels, oauth, tasks, books, config, settings as system_api, tests, tests_hf, tasks_hf, scheduled_tasks, b2_backup, analytics, maintenance
 
 # ─── 日志配置 ───
 logging.basicConfig(
@@ -86,6 +86,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"B2备份调度器启动失败（非致命）: {e}")
 
+    # 启动残留状态定时清理线程（book_processing_states，每小时一次，TTL 默认 24 小时）
+    try:
+        from .services.state_cleanup_service import start_state_cleanup
+        start_state_cleanup()
+    except Exception as e:
+        logger.warning(f"残留状态清理线程启动失败（非致命）: {e}")
+
     # 启动频道播放量每日同步线程（每天 06:00，启动时补跑当天缺失的快照）
     try:
         from .services.analytics_service import start_daily_sync
@@ -96,6 +103,11 @@ async def lifespan(app: FastAPI):
     yield
 
     # ── 关闭 ──
+    try:
+        from .services.state_cleanup_service import stop_state_cleanup
+        stop_state_cleanup()
+    except Exception:
+        pass
     try:
         from .services.analytics_service import stop_daily_sync
         stop_daily_sync()
@@ -174,6 +186,7 @@ app.include_router(tests_hf.router)
 app.include_router(tasks_hf.router)
 app.include_router(scheduled_tasks.router)
 app.include_router(b2_backup.router)
+app.include_router(maintenance.router)
 app.include_router(analytics.router)
 
 # ─── Jinja2 模板 ───

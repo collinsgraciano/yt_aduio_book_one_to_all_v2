@@ -150,6 +150,11 @@ CONFIG_SCHEMA: dict[str, dict] = {
         "default": True, "global": True,
         "description": "任务结束后（无论成功/失败/中断/跳过）自动删除 book_dir 中的中间文件（章节音频、降噪音频、MP4、封面等），仅保留结果报告和上传回执。断点续跑信息已在数据库中，开启可防止磁盘被残留文件占满",
     },
+    "STATE_CLEANUP_TTL_HOURS": {
+        "type": "int", "category": "⚙️ 流程控制", "label": "残留状态保留小时数",
+        "default": 24, "min": 0, "max": 720, "global": True,
+        "description": "book_processing_states 中超过该小时数未更新的断点状态会被每小时一次的定时清理删除（默认 24 小时；0 = 关闭定时清理）。书已处理成功（books.status 含该频道）但残留的状态行会被立即清理，不受此值影响",
+    },
     "PRIORITIZE_INTERRUPTED_BOOKS": {
         "type": "bool", "category": "⚙️ 流程控制", "label": "优先恢复中断书籍",
         "default": True,
