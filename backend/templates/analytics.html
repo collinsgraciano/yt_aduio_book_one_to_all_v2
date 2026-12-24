@@ -37,11 +37,12 @@
                     <th class="text-end sortable" data-sort="weekly_views" onclick="setSort('weekly_views')" title="点击按近 7 天排序">近 7 天 <i class="sort-icon bi bi-arrow-down-up text-muted opacity-50"></i></th>
                     <th class="text-end sortable" data-sort="total_subs" onclick="setSort('total_subs')" title="点击按订阅数排序">订阅数 <i class="sort-icon bi bi-arrow-down-up text-muted opacity-50"></i></th>
                     <th class="text-end sortable" data-sort="total_videos" onclick="setSort('total_videos')" title="点击按视频数排序">视频数 <i class="sort-icon bi bi-arrow-down-up text-muted opacity-50"></i></th>
-                    <th>创建时间</th>
+                    <th>频道入库时间</th>
+                    <th>抓取时间</th>
                 </tr>
             </thead>
             <tbody id="stat-body">
-                <tr><td colspan="7" class="text-center text-muted py-4">加载中...</td></tr>
+                <tr><td colspan="8" class="text-center text-muted py-4">加载中...</td></tr>
             </tbody>
         </table>
     </div>
@@ -128,7 +129,7 @@ function renderTable() {
     const body = document.getElementById('stat-body');
     updateSortIndicators();
     if (!rows.length) {
-        body.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-4">暂无频道</td></tr>';
+        body.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">暂无频道</td></tr>';
         return;
     }
 
@@ -146,7 +147,7 @@ function renderTable() {
         <td class="text-end"><div class="small text-muted fw-normal">总近 7 天</div><div>${sumWeekly === null ? '<span class="text-muted">-</span>' : fmtDelta(sumWeekly)}</div></td>
         <td class="text-end">${fmtNum(sumSubs)}</td>
         <td class="text-end">${fmtNum(sumVideos)}</td>
-        <td></td>
+        <td colspan="2"></td>
     </tr>`;
 
     html += sortRows(rows).map(r => {
@@ -160,7 +161,8 @@ function renderTable() {
             <td class="text-end">${fmtDelta(r.weekly_views, r.weekly_span_days)}</td>
             <td class="text-end">${fmtNum(r.total_subs)}</td>
             <td class="text-end">${fmtNum(r.total_videos)}</td>
-            <td class="small">${r.fetched_at ? fmtTime(r.fetched_at) : '-'}</td>
+            <td class="small">${r.channel_created_at ? fmtTime(r.channel_created_at) : '<span class="text-muted">-</span>'}</td>
+            <td class="small text-muted">${r.fetched_at ? fmtTime(r.fetched_at) : '-'}</td>
         </tr>`;
     }).join('');
     body.innerHTML = html;
