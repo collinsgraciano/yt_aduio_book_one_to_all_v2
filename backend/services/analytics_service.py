@@ -102,19 +102,77 @@ def _fetch_channel_stats(channel_name: str) -> dict:
     if not items:
         raise RuntimeError("频道未返回统计数据")
     stats = items[0].get("statistics") or {}
+    # 区分「playCount 缺失」与「播放量真的是 0」：缺失说明 API 返回不完整，
+    # 抛错让本次快照失败，绝不把缺失写成 0（否则会把日播放打成大负数）。
+    raw_views = stats.get("viewCount")
+    if raw_views in (None, ""):
+        raise RuntimeError("YouTube 未返回 viewCount（统计字段缺失），已跳过本次快照")
     subs = stats.get("subscriberCount")
+    raw_videos = stats.get("videoCount")
     return {
         "channel_name": channel_name,
-        "total_views": int(stats.get("viewCount") or 0),
+        "total_views": int(raw_views),
         "total_subs": int(subs) if subs not in (None, "") else None,
-        "total_videos": int(stats.get("videoCount") or 0),
+        "total_videos": int(raw_videos) if raw_videos not in (None, "") else None,
     }
+
+
+def evaluate_snapshot(prev: dict | None, cur: dict) -> tuple[str, str | None]:
+    """判断本次抓取结果是否应写入快照。
+
+    返回 (action, warning)：
+    - ("write", None)      正常写入
+    - ("write", "…")       累计播放量回退但视频数同步减少 → 判定为频道真实变化（如视频被删/下架），
+                           记录告警后仍写入
+    - ("skip",  "…")       累计播放量下降但视频数未减少 → 疑似 YouTube API 抖动，跳过写入保留上次快照
+    """
+    if not prev:
+        return "write", None
+    prev_views = prev.get("total_views")
+    cur_views = cur.get("total_views")
+    if prev_views is None or cur_views is None or int(cur_views) >= int(prev_views):
+        return "write", None
+
+    prev_videos = prev.get("total_videos")
+    cur_videos = cur.get("total_videos")
+    drop = int(prev_views) - int(cur_views)
+    videos_known = prev_videos is not None and cur_videos is not None
+    if videos_known and int(cur_videos) < int(prev_videos):
+        return "write", (
+            f"累计播放量回退 {drop}（{prev_views} → {cur_views}），"
+            f"视频数同步减少（{prev_videos} → {cur_videos}），判定为频道真实变化，仍写入快照"
+        )
+    return "skip", (
+        f"累计播放量下降 {drop}（{prev_views} → {cur_views}）但视频数未减少"
+        f"（{prev_videos} → {cur_videos}），疑似 YouTube API 抖动，跳过写入并保留上次快照"
+    )
 
 
 def sync_channel(channel_name: str) -> dict:
     """抓取单个频道并 UPSERT 今日快照。"""
     stats = _fetch_channel_stats(channel_name)
     stat_date = _today()
+    prev = fetch_one(
+        sql.SQL("""
+            SELECT total_views, total_videos
+            FROM public.channel_view_snapshots
+            WHERE channel_name = %s AND stat_date < %s
+            ORDER BY stat_date DESC
+            LIMIT 1
+        """),
+        (channel_name, stat_date),
+    )
+    action, warning = evaluate_snapshot(dict(prev) if prev else None, stats)
+    if action == "skip":
+        logger.warning("[播放量] 频道 %s 跳过写入：%s", channel_name, warning)
+        return {
+            **stats,
+            "stat_date": stat_date.isoformat(),
+            "skipped": True,
+            "warning": warning,
+        }
+    if warning:
+        logger.warning("[播放量] 频道 %s 累计回退告警：%s", channel_name, warning)
     execute(
         sql.SQL("""
             INSERT INTO public.channel_view_snapshots
@@ -131,7 +189,7 @@ def sync_channel(channel_name: str) -> dict:
             stats["total_views"], stats["total_subs"], stats["total_videos"],
         ),
     )
-    return {**stats, "stat_date": stat_date.isoformat()}
+    return {**stats, "stat_date": stat_date.isoformat(), "skipped": False, "warning": warning}
 
 
 def sync_all(force: bool = False) -> dict:
@@ -163,17 +221,21 @@ def sync_all(force: bool = False) -> dict:
 
         synced = 0
         failed = []
+        skipped = []
         for c in channels:
             name = c["channel_name"]
             try:
-                sync_channel(name)
-                synced += 1
-                logger.info("[播放量] 频道 %s 快照已更新", name)
+                res = sync_channel(name)
+                if res.get("skipped"):
+                    skipped.append({"channel_name": name, "warning": res.get("warning")})
+                else:
+                    synced += 1
+                    logger.info("[播放量] 频道 %s 快照已更新", name)
             except Exception as e:
                 failed.append({"channel_name": name, "error": str(e)[:200]})
                 logger.warning("[播放量] 频道 %s 抓取失败: %s", name, e)
 
-        return {"ok": True, "synced": synced, "failed": failed, "total": len(channels)}
+        return {"ok": True, "synced": synced, "failed": failed, "skipped": skipped, "total": len(channels)}
     finally:
         _sync_lock.release()
 

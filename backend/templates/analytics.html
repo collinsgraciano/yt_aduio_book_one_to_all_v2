@@ -22,6 +22,7 @@
 <div class="alert alert-light border small mb-3">
     每天 06:00 自动抓取一次频道累计播放量（不随页面刷新抓取）；日播放 = 今日累计 − 上一次快照，近 7 天 = 今日累计 − 7 天前快照。
     YouTube 累计数据通常滞后约 1 天，数据源为频道公开统计，抓取走频道自身代理。
+    若累计播放量比上次快照低（视频被删除 / 下架 / 播放量被清零等），该格显示 0 并标注「累计回退」，原负值在悬停提示中可见。
     点击「日播放 / 近 7 天 / 订阅数 / 视频数」表头可按对应字段排序（默认按日播放从多到少）。
 </div>
 
@@ -36,12 +37,11 @@
                     <th class="text-end sortable" data-sort="weekly_views" onclick="setSort('weekly_views')" title="点击按近 7 天排序">近 7 天 <i class="sort-icon bi bi-arrow-down-up text-muted opacity-50"></i></th>
                     <th class="text-end sortable" data-sort="total_subs" onclick="setSort('total_subs')" title="点击按订阅数排序">订阅数 <i class="sort-icon bi bi-arrow-down-up text-muted opacity-50"></i></th>
                     <th class="text-end sortable" data-sort="total_videos" onclick="setSort('total_videos')" title="点击按视频数排序">视频数 <i class="sort-icon bi bi-arrow-down-up text-muted opacity-50"></i></th>
-                    <th>快照日期</th>
-                    <th>抓取时间</th>
+                    <th>创建时间</th>
                 </tr>
             </thead>
             <tbody id="stat-body">
-                <tr><td colspan="8" class="text-center text-muted py-4">加载中...</td></tr>
+                <tr><td colspan="7" class="text-center text-muted py-4">加载中...</td></tr>
             </tbody>
         </table>
     </div>
@@ -61,6 +61,10 @@ function fmtNum(v) {
 
 function fmtDelta(v, spanDays) {
     if (v === null || v === undefined) return '<span class="text-muted">-</span>';
+    if (Number(v) < 0) {
+        const raw = fmtNum(v);
+        return `<span title="累计播放量较上次快照下降 ${raw}，按 0 显示">0 <span class="badge bg-warning-subtle text-warning-emphasis border fw-normal">累计回退</span></span>`;
+    }
     const sign = v > 0 ? '+' : '';
     const extra = (spanDays && spanDays > 1) ? ` <span class="text-muted small">(${spanDays}天)</span>` : '';
     return sign + fmtNum(v) + extra;
@@ -124,7 +128,7 @@ function renderTable() {
     const body = document.getElementById('stat-body');
     updateSortIndicators();
     if (!rows.length) {
-        body.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">暂无频道</td></tr>';
+        body.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-4">暂无频道</td></tr>';
         return;
     }
 
@@ -142,7 +146,7 @@ function renderTable() {
         <td class="text-end"><div class="small text-muted fw-normal">总近 7 天</div><div>${sumWeekly === null ? '<span class="text-muted">-</span>' : fmtDelta(sumWeekly)}</div></td>
         <td class="text-end">${fmtNum(sumSubs)}</td>
         <td class="text-end">${fmtNum(sumVideos)}</td>
-        <td colspan="2"></td>
+        <td></td>
     </tr>`;
 
     html += sortRows(rows).map(r => {
@@ -156,8 +160,7 @@ function renderTable() {
             <td class="text-end">${fmtDelta(r.weekly_views, r.weekly_span_days)}</td>
             <td class="text-end">${fmtNum(r.total_subs)}</td>
             <td class="text-end">${fmtNum(r.total_videos)}</td>
-            <td class="small">${r.snapshot_date || '<span class="text-muted">-</span>'}</td>
-            <td class="small text-muted">${r.fetched_at ? fmtTime(r.fetched_at) : '-'}</td>
+            <td class="small">${r.fetched_at ? fmtTime(r.fetched_at) : '-'}</td>
         </tr>`;
     }).join('');
     body.innerHTML = html;
@@ -186,8 +189,11 @@ async function syncNow() {
             showToast(res.message || '同步未执行', 'warning');
         } else {
             const failed = res.failed || [];
+            const skipped = res.skipped || [];
             if (failed.length) {
                 showToast(`完成 ${res.synced}/${res.total}，失败 ${failed.length} 个：` + failed.map(f => f.channel_name).join('、'), 'warning');
+            } else if (skipped.length) {
+                showToast(`已刷新 ${res.synced} 个频道，跳过 ${skipped.length} 个疑似抖动：` + skipped.map(s => s.channel_name).join('、'), 'warning');
             } else if (res.total === 0) {
                 showToast('没有可抓取的频道（需启用且已授权）', 'info');
             } else {
