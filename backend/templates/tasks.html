@@ -178,7 +178,9 @@
                 <table class="table table-hover align-middle">
                     <thead><tr>
                         <th style="width:40px;"><input type="checkbox" id="sched-select-all" onchange="toggleSelectAllSched(this)" title="全选/取消全选"></th>
-                        <th>ID</th><th>名称</th><th>分组</th><th>频道</th><th>调度规则</th><th>状态</th><th>配置</th><th>下次执行</th><th>上次执行</th><th>上次结果</th><th>操作</th>
+                        <th>ID</th><th>名称</th><th>分组</th><th>频道</th><th>调度规则</th><th>状态</th><th>配置</th>
+                        <th id="sched-th-next-run" style="cursor:pointer; user-select:none; white-space:nowrap;" onclick="toggleSchedSortByNextRun()" title="点击按下次执行时间排序（升序 / 降序 / 取消）">下次执行 <span id="sched-next-run-sort-icon"><i class="bi bi-arrow-down-up text-muted"></i></span></th>
+                        <th>上次执行</th><th>上次结果</th><th>操作</th>
                     </tr></thead>
                     <tbody id="scheduled-tasks-tbody"></tbody>
                 </table>
@@ -414,6 +416,7 @@ let _schedLoaded = false;             // 定时任务列表是否已成功加载
 let _tasksLoaded = false;             // 运行任务列表是否已成功加载过
 let _schedTasksData = [];             // 最近一次定时任务列表（确认框计数/选择保持用）
 let _schedSearchKeyword = '';         // 定时任务搜索关键词（小写，前端过滤）
+let _schedSortNextRun = '';           // 下次执行排序列：'' 不排序 / 'asc' 最早在前 / 'desc' 最晚在前
 let _tasksData = [];                  // 最近一次任务列表
 let _tasksHasActive = false;          // 当前页是否存在 运行中/排队中/停止中 任务
 let _tasksTimer = null;               // 任务列表自动刷新定时器
@@ -1050,6 +1053,30 @@ async function loadScheduledTasks(opts = {}) {
     }
 }
 
+// 下次执行排序：无排序 → 升序（最早在前）→ 降序（最晚在前）→ 无排序
+function toggleSchedSortByNextRun() {
+    _schedSortNextRun = _schedSortNextRun === '' ? 'asc' : (_schedSortNextRun === 'asc' ? 'desc' : '');
+    updateSchedSortIndicator();
+    renderScheduledTaskRows();
+}
+
+function updateSchedSortIndicator() {
+    const iconEl = document.getElementById('sched-next-run-sort-icon');
+    const th = document.getElementById('sched-th-next-run');
+    if (iconEl) {
+        if (_schedSortNextRun === 'asc') iconEl.innerHTML = '<i class="bi bi-arrow-down text-primary"></i>';
+        else if (_schedSortNextRun === 'desc') iconEl.innerHTML = '<i class="bi bi-arrow-up text-primary"></i>';
+        else iconEl.innerHTML = '<i class="bi bi-arrow-down-up text-muted"></i>';
+    }
+    if (th) {
+        th.title = _schedSortNextRun === 'asc'
+            ? '当前：下次执行升序（最早在前），点击切换为降序'
+            : (_schedSortNextRun === 'desc'
+                ? '当前：下次执行降序（最晚在前），点击取消排序'
+                : '点击按下次执行时间排序（升序 / 降序 / 取消）');
+    }
+}
+
 // 按当前搜索关键词渲染定时任务行（数据来自 _schedTasksData，切换搜索无需重新请求）
 function renderScheduledTaskRows() {
     const tbody = document.getElementById('scheduled-tasks-tbody');
@@ -1057,7 +1084,24 @@ function renderScheduledTaskRows() {
     const groupFilter = document.getElementById('filter-group')?.value || '';
     const kw = _schedSearchKeyword;
     const allTasks = _schedTasksData || [];
-    const tasks = kw ? allTasks.filter(t => schedTaskMatchesKeyword(t, kw)) : allTasks;
+    const tasks = (kw ? allTasks.filter(t => schedTaskMatchesKeyword(t, kw)) : allTasks).slice();
+    if (_schedSortNextRun) {
+        const dir = _schedSortNextRun === 'asc' ? 1 : -1;
+        const tsOf = t => {
+            if (!t.next_run_at) return null;
+            const v = Date.parse(t.next_run_at);
+            return isNaN(v) ? null : v;
+        };
+        tasks.sort((a, b) => {
+            const ta = tsOf(a), tb = tsOf(b);
+            // 没有下次执行时间的任务（如已禁用）始终排在最后
+            if (ta === null && tb === null) return 0;
+            if (ta === null) return 1;
+            if (tb === null) return -1;
+            if (ta === tb) return 0;
+            return (ta - tb) * dir;
+        });
+    }
 
     if (tasks.length === 0) {
         tbody.innerHTML = renderSchedEmptyState(groupFilter, kw);
