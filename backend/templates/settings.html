@@ -280,12 +280,16 @@ function syncAiChannelPanel(force) {
     }
     Object.keys(aiProviders).forEach(name => {
         const p = aiProviders[name] || {};
+        const wm = p.watermark;
         aiProviders[name] = {
             base_url: p.base_url || '',
             api_key: p.api_key || '',
             text_api: p.text_api || 'openai-chat',
             image_api: p.image_api || 'chat-markdown',
             image_size: p.image_size || '',
+            watermark: (wm === false || ['false', '0', 'no', 'off'].includes(String(wm).toLowerCase()))
+                ? 'false'
+                : ((wm === true || ['true', '1', 'yes', 'on'].includes(String(wm).toLowerCase())) ? 'true' : ''),
             proxy: p.proxy || ''
         };
     });
@@ -306,7 +310,7 @@ function addAiProvider() {
     if (!name) { showToast('请输入供应商名称', 'info'); return; }
     if (!/^[A-Za-z0-9_-]+$/.test(name)) { showToast('供应商名称只能包含字母、数字、下划线和短横线', 'danger'); return; }
     if (aiProviders[name]) { showToast('供应商已存在: ' + name, 'danger'); return; }
-    aiProviders[name] = { base_url: '', api_key: '', text_api: 'openai-chat', image_api: 'chat-markdown', image_size: '', proxy: '' };
+    aiProviders[name] = { base_url: '', api_key: '', text_api: 'openai-chat', image_api: 'chat-markdown', image_size: '', watermark: '', proxy: '' };
     aiChannelDirty = true;
     renderAiChannelPanel();
 }
@@ -443,7 +447,13 @@ function renderAiChannelPanel() {
                     <div class="col-6"><label class="form-label small text-muted mb-0">文本协议（仅文本链使用）</label><select class="form-select form-select-sm" onchange="aiProviderField('${aiJsStr(name)}','text_api',this.value)">${textOpts}</select></div>
                     <div class="col-6"><label class="form-label small text-muted mb-0">生图协议（仅生图链使用）</label><select class="form-select form-select-sm" onchange="aiProviderField('${aiJsStr(name)}','image_api',this.value)">${imageOpts}</select></div>
                 </div>
-                <div class="mb-1"><input class="form-control form-control-sm" placeholder="生图尺寸（可选，WxH 如 1280x720；仅 modelscope-async 使用）" value="${aiEsc(p.image_size || '')}" oninput="aiProviderField('${aiJsStr(name)}','image_size',this.value)"></div>
+                <div class="mb-1"><input class="form-control form-control-sm" placeholder="生图尺寸（可选，WxH 如 1280x720 / 1536x864；modelscope-async 与 openai-images 使用，部分供应商要求宽高为 32 的倍数）" value="${aiEsc(p.image_size || '')}" oninput="aiProviderField('${aiJsStr(name)}','image_size',this.value)"></div>
+                <div class="mb-1"><label class="form-label small text-muted mb-0">生图水印（openai-images 协议；不设置=不传该参数，SenseNova 默认带水印需选「关闭」）</label>
+                    <select class="form-select form-select-sm" onchange="aiProviderField('${aiJsStr(name)}','watermark',this.value)">
+                        <option value="" ${!p.watermark ? 'selected' : ''}>不设置（不传该参数）</option>
+                        <option value="false" ${p.watermark === 'false' ? 'selected' : ''}>关闭（watermark=false）</option>
+                        <option value="true" ${p.watermark === 'true' ? 'selected' : ''}>开启（watermark=true）</option>
+                    </select></div>
                 <div class="mb-0"><input class="form-control form-control-sm" placeholder="代理（可选，如 socks5h://127.0.0.1:7898；可直连时留空）" value="${aiEsc(p.proxy)}" oninput="aiProviderField('${aiJsStr(name)}','proxy',this.value)"></div>
             </div></div></div>`;
         });
@@ -482,8 +492,23 @@ async function saveAiChannels() {
             }
         }
     }
+    const providersOut = {};
+    Object.keys(aiProviders).forEach(name => {
+        const p = aiProviders[name];
+        const item = {
+            base_url: String(p.base_url || '').trim(),
+            api_key: String(p.api_key || '').trim(),
+            text_api: p.text_api || 'openai-chat',
+            image_api: p.image_api || 'chat-markdown',
+        };
+        if (String(p.image_size || '').trim()) item.image_size = String(p.image_size).trim();
+        if (p.watermark === 'false') item.watermark = false;
+        else if (p.watermark === 'true') item.watermark = true;
+        item.proxy = String(p.proxy || '').trim();
+        providersOut[name] = item;
+    });
     const settings = [
-        { key: 'AI_PROVIDERS', value: Object.keys(aiProviders).length ? JSON.stringify(aiProviders, null, 2) : '' },
+        { key: 'AI_PROVIDERS', value: Object.keys(providersOut).length ? JSON.stringify(providersOut, null, 2) : '' },
         { key: 'AI_TEXT_CHAIN', value: aiChains.text.map(it => it.provider + ':' + it.model).join(', ') },
         { key: 'AI_IMAGE_CHAIN', value: aiChains.image.map(it => it.provider + ':' + it.model).join(', ') },
     ];

@@ -524,13 +524,24 @@ def _save_b64_image(b64_text: str, output_path: str) -> str:
 
 
 def _image_attempt_openai_images(entry, prompt: str, output_path: str, timeout) -> tuple[str, str]:
-    """图片协议 openai-images：POST /images/generations，取 data[0].url 或 b64_json。"""
+    """图片协议 openai-images：POST /images/generations，取 data[0].url 或 b64_json。
+
+    可选参数（供应商配置）：
+      - image_size：作为 size 传入（如 1280x720 / 1536x864；部分供应商要求 32 的倍数）
+      - watermark：非 None 时透传（false 可关闭水印，如 SenseNova 默认带水印）
+    """
     payload = {
         "model": entry.model,
         "prompt": str(prompt or ""),
         "n": 1,
         "response_format": "url",
     }
+    size = str(getattr(entry, "image_size", "") or "").strip()
+    if size:
+        payload["size"] = size
+    watermark = getattr(entry, "watermark", None)
+    if watermark is not None:
+        payload["watermark"] = bool(watermark)
     response_data = ai_providers.post_json(entry, "/images/generations", payload, timeout=timeout)
     items = response_data.get("data") if isinstance(response_data, dict) else None
     if not isinstance(items, list) or not items:

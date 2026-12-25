@@ -641,3 +641,81 @@ def test_request_json_passes_extra_headers_and_method(monkeypatch):
     assert calls[1][0] == "GET"
     assert calls[1][1] == "https://api-inference.modelscope.cn/v1/tasks/1"
     assert calls[1][2]["X-ModelScope-Task-Type"] == "image_generation"
+
+
+# ---------------------------------------------------------------------------
+# openai-images 可选参数：image_size（size）与 watermark
+# ---------------------------------------------------------------------------
+
+SENSE_PROVIDERS = {
+    "sensenova": {
+        "base_url": "https://token.sensenova.cn/v1",
+        "api_key": "sk-sense",
+        "text_api": "openai-chat",
+        "image_api": "openai-images",
+        "image_size": "1536x864",
+        "watermark": False,
+    },
+    "agnes": {
+        "base_url": "https://apihub.agnes-ai.com/v1",
+        "api_key": "sk-agnes",
+        "text_api": "openai-chat",
+        "image_api": "openai-images",
+    },
+}
+
+
+def test_parse_providers_watermark_variants():
+    providers = ai_providers.parse_providers(json.dumps({
+        "a": {"base_url": "https://a/v1", "watermark": False},
+        "b": {"base_url": "https://b/v1", "watermark": "false"},
+        "c": {"base_url": "https://c/v1", "watermark": True},
+        "d": {"base_url": "https://d/v1", "disable_watermark": "1"},
+        "e": {"base_url": "https://e/v1"},
+    }))
+    assert providers["a"].watermark is False
+    assert providers["b"].watermark is False
+    assert providers["c"].watermark is True
+    assert providers["d"].watermark is True
+    assert providers["e"].watermark is None
+    entry = providers["a"].chain_entry("sensenova-u1.6-lite")
+    assert entry.watermark is False and entry.image_size == ""
+
+
+def test_openai_images_passes_size_and_watermark(monkeypatch, tmp_path):
+    _configure(monkeypatch, providers=SENSE_PROVIDERS, image_chain="sensenova:sensenova-u1.6-lite", retries=1)
+    posted = []
+
+    def fake_post(entry, path, payload, timeout=None):
+        posted.append((entry.label(), path, dict(payload)))
+        return {"data": [{"url": "https://cdn.example/sense.png"}]}
+
+    monkeypatch.setattr(ai_providers, "post_json", fake_post)
+    monkeypatch.setattr(ai_providers, "download_url_bytes", lambda entry, url, timeout=None: _png_bytes())
+    out = tmp_path / "cover.jpg"
+    result = ai_client.ai_generate_image("a fox reading", str(out))
+    assert result["success"] is True
+    assert result["provider_model"] == "sensenova:sensenova-u1.6-lite"
+    label, path, payload = posted[0]
+    assert path == "/images/generations"
+    assert payload["model"] == "sensenova-u1.6-lite"
+    assert payload["size"] == "1536x864"
+    assert payload["watermark"] is False
+    assert payload["response_format"] == "url"
+
+
+def test_openai_images_omits_size_and_watermark_when_unset(monkeypatch, tmp_path):
+    _configure(monkeypatch, providers=SENSE_PROVIDERS, image_chain="agnes:agnes-image-2.5-flash", retries=1)
+    posted = []
+
+    def fake_post(entry, path, payload, timeout=None):
+        posted.append(dict(payload))
+        return {"data": [{"url": "https://cdn.example/agnes.png"}]}
+
+    monkeypatch.setattr(ai_providers, "post_json", fake_post)
+    monkeypatch.setattr(ai_providers, "download_url_bytes", lambda entry, url, timeout=None: _png_bytes())
+    result = ai_client.ai_generate_image("a fox reading", str(tmp_path / "cover.jpg"))
+    assert result["success"] is True
+    payload = posted[0]
+    assert "size" not in payload
+    assert "watermark" not in payload

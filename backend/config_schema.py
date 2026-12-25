@@ -266,7 +266,7 @@ CONFIG_SCHEMA: dict[str, dict] = {
     "AI_PROVIDERS": {
         "type": "str", "category": "🎨 AI 生成", "label": "AI 供应商列表(JSON)",
         "default": "",
-        "description": "JSON：供应商名 → {base_url, api_key, text_api, image_api, image_size, proxy}。image_api 支持 chat-markdown / openai-images / modelscope-async（异步任务，配合 image_size 如 1280x720）。建议在设置页「AI 通道与顺序」面板中可视化编辑，一般无需手改",
+        "description": "JSON：供应商名 → {base_url, api_key, text_api, image_api, image_size, watermark, proxy}。image_api 支持 chat-markdown / openai-images / modelscope-async（异步任务）；image_size（如 1280x720 / 1536x864）用于 modelscope-async 与 openai-images；watermark 可关闭生图水印（如 SenseNova 需 false）。建议在设置页「AI 通道与顺序」面板中可视化编辑，一般无需手改",
         "secret": True, "global": True,
     },
     "AI_TEXT_CHAIN": {
@@ -354,6 +354,26 @@ CONFIG_SCHEMA: dict[str, dict] = {
     "VIDEO_RESOLUTION": {
         "type": "enum", "category": "📺 YouTube 上传", "label": "视频分辨率",
         "default": "1080p", "options": ["720p", "1080p"],
+    },
+    "AUDIO_BITRATE_KBPS": {
+        "type": "int", "category": "📺 YouTube 上传", "label": "音频码率(kbps)",
+        "default": 96, "min": 32, "max": 320,
+        "description": "混音/降噪/封装输出的音频码率。源音频约 124kbps，192k 属无效膨胀；96k 可省约一半上传流量（代理按双向计费）",
+    },
+    "VIDEO_X264_PRESET": {
+        "type": "enum", "category": "📺 YouTube 上传", "label": "视频编码预设",
+        "default": "veryfast", "options": ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"],
+        "description": "x264 编码速度预设。veryfast 在静态封面上视频流约为 ultrafast 的 1/5，编码耗时仅增加数秒/10分钟",
+    },
+    "VIDEO_X264_CRF": {
+        "type": "int", "category": "📺 YouTube 上传", "label": "视频 CRF 质量",
+        "default": 23, "min": 16, "max": 32,
+        "description": "x264 恒定质量因子，数值越大体积越小；静态封面 23~26 观感无差异",
+    },
+    "VIDEO_KEYFRAME_INTERVAL": {
+        "type": "int", "category": "📺 YouTube 上传", "label": "关键帧间隔(秒)",
+        "default": 600, "min": 1, "max": 3600,
+        "description": "静态封面视频的关键帧间隔（1fps 下即帧数）。设大值可显著降低视频流码率",
     },
 
     # ═══ 📦 Telegram 音频缓存 ═══

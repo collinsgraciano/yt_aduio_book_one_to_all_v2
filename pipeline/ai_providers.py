@@ -8,7 +8,8 @@
           "api_key": "sk-...",
           "text_api": "openai-chat",       # 文本协议：/chat/completions
           "image_api": "chat-markdown",    # 图片协议：chat 通道返回 Markdown 图片链接
-          "image_size": "1280x720",        # 可选：生图尺寸（WxH，modelscope-async 协议使用）
+          "image_size": "1280x720",        # 可选：生图尺寸（WxH，openai-images / modelscope-async 使用）
+          "watermark": false,              # 可选：是否加水印（openai-images 协议透传；空=不传该参数）
           "proxy": ""                       # 可选，如 socks5h://127.0.0.1:7898
         },
         "agnes": {
@@ -24,6 +25,15 @@
           "text_api": "openai-chat",
           "image_api": "modelscope-async", # 图片协议：异步任务提交 + 轮询 /tasks/{task_id}
           "image_size": "1280x720",
+          "proxy": ""
+        },
+        "sensenova": {
+          "base_url": "https://token.sensenova.cn/v1",
+          "api_key": "sk-...",
+          "text_api": "openai-chat",
+          "image_api": "openai-images",    # 同步 /images/generations（尺寸须为 32 的倍数，如 1536x864）
+          "image_size": "1536x864",
+          "watermark": false,              # SenseNova 默认带「日日新」水印
           "proxy": ""
         }
       }
@@ -106,6 +116,7 @@ class ProviderConfig:
     text_api: str = TEXT_API_OPENAI_CHAT
     image_api: str = IMAGE_API_CHAT_MARKDOWN
     image_size: str = ""
+    watermark: bool | None = None
     proxy: str = ""
 
     def chain_entry(self, model: str) -> "ChainEntry":
@@ -117,6 +128,7 @@ class ProviderConfig:
             text_api=self.text_api,
             image_api=self.image_api,
             image_size=self.image_size,
+            watermark=self.watermark,
             proxy=self.proxy,
             legacy=False,
         )
@@ -133,6 +145,7 @@ class ChainEntry:
     text_api: str = TEXT_API_OPENAI_CHAT
     image_api: str = IMAGE_API_CHAT_MARKDOWN
     image_size: str = ""
+    watermark: bool | None = None
     proxy: str = ""
     legacy: bool = False
 
@@ -159,6 +172,22 @@ def _normalize_image_api(value) -> str:
             f"不支持的图片协议 image_api={value!r}（支持 chat-markdown、openai-images 或 modelscope-async）"
         )
     return _IMAGE_API_ALIASES[key]
+
+
+def _parse_optional_bool(value) -> bool | None:
+    """把 JSON 里的可选布尔配置解析为 True/False/None（None 表示未配置，不发送该参数）。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    key = str(value).strip().lower()
+    if key in ("true", "1", "yes", "on"):
+        return True
+    if key in ("false", "0", "no", "off"):
+        return False
+    return None
 
 
 def parse_providers(raw) -> dict[str, ProviderConfig]:
@@ -199,6 +228,9 @@ def parse_providers(raw) -> dict[str, ProviderConfig]:
             text_api=_normalize_text_api(item.get("text_api") or item.get("textApi")),
             image_api=_normalize_image_api(item.get("image_api") or item.get("imageApi")),
             image_size=str(item.get("image_size") or item.get("imageSize") or "").strip(),
+            watermark=_parse_optional_bool(
+                item.get("watermark") if item.get("watermark") is not None else item.get("disable_watermark")
+            ),
             proxy=str(item.get("proxy") or "").strip(),
         )
     return providers
