@@ -132,19 +132,27 @@
 
         <!-- 定时任务列表 -->
         <div class="card p-3">
-            <div class="d-flex justify-content-between align-items-center mb-2">
-                <div class="d-flex align-items-center gap-2">
+            <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+                <div class="d-flex align-items-center gap-2 flex-wrap">
                     <h5 class="mb-0"><i class="bi bi-clock-history"></i> 已配置的定时任务</h5>
                     <select class="form-select form-select-sm" id="filter-group" style="width:140px;" onchange="loadScheduledTasks()">
                         <option value="">全部分组</option>
                     </select>
+                    <div class="input-group input-group-sm" style="width:300px;">
+                        <span class="input-group-text bg-white"><i class="bi bi-search"></i></span>
+                        <input type="text" class="form-control" id="sched-search" placeholder="搜索 ID / 名称 / 分组 / 频道 / 规则" oninput="onSchedSearchInput()" autocomplete="off">
+                        <button class="btn btn-outline-secondary" type="button" id="btn-sched-clear-search" onclick="clearSchedSearch()" title="清空搜索"><i class="bi bi-x-lg"></i></button>
+                    </div>
+                    <span class="text-muted small" id="sched-count-info"></span>
                 </div>
-                <div class="d-flex gap-2 align-items-center">
+                <div class="d-flex gap-2 align-items-center flex-wrap">
                     <span class="badge bg-light text-dark border" id="vps-time-display" title="VPS 服务器当前时间">
                         <i class="bi bi-clock"></i>
                         <span id="vps-time-text">--:--:--</span>
                     </span>
                     <button class="btn btn-outline-primary btn-sm" id="btn-sched-refresh" onclick="loadScheduledTasks()"><i class="bi bi-arrow-clockwise"></i> 刷新</button>
+                    <button class="btn btn-outline-warning btn-sm" id="btn-sched-pause-all" onclick="setAllScheduledEnabled(false)" title="暂停全部定时任务（不受当前分组/搜索筛选影响）"><i class="bi bi-pause-fill"></i> 一键全部暂停</button>
+                    <button class="btn btn-outline-success btn-sm" id="btn-sched-enable-all" onclick="setAllScheduledEnabled(true)" title="开启全部定时任务（不受当前分组/搜索筛选影响）"><i class="bi bi-play-fill"></i> 一键全部开启</button>
                     <button class="btn btn-outline-danger btn-sm" id="btn-delete-all-sched" onclick="deleteAllScheduled()" title="删除所有定时任务（不受当前分组筛选影响）"><i class="bi bi-trash-fill"></i> 删除全部定时任务</button>
                 </div>
             </div>
@@ -405,6 +413,7 @@ let activeTab = 'scheduled';          // 'scheduled' | 'tasks'
 let _schedLoaded = false;             // 定时任务列表是否已成功加载过（决定是否展示"加载中"占位）
 let _tasksLoaded = false;             // 运行任务列表是否已成功加载过
 let _schedTasksData = [];             // 最近一次定时任务列表（确认框计数/选择保持用）
+let _schedSearchKeyword = '';         // 定时任务搜索关键词（小写，前端过滤）
 let _tasksData = [];                  // 最近一次任务列表
 let _tasksHasActive = false;          // 当前页是否存在 运行中/排队中/停止中 任务
 let _tasksTimer = null;               // 任务列表自动刷新定时器
@@ -928,12 +937,15 @@ async function createScheduledTask() {
 
 let scheduledTasksLoading = false;
 
-function renderSchedEmptyState(groupFilter) {
-    if (groupFilter) {
+function renderSchedEmptyState(groupFilter, kw) {
+    if (groupFilter || kw) {
+        const conds = [];
+        if (groupFilter) conds.push(`分组「${escapeHtml(groupFilter)}」`);
+        if (kw) conds.push(`关键词「${escapeHtml(kw)}」`);
         return `<tr><td colspan="12"><div class="text-center text-muted py-4">
-            <div class="fs-4 mb-1"><i class="bi bi-funnel"></i></div>
-            <div>分组「${escapeHtml(groupFilter)}」下没有定时任务</div>
-            <button class="btn btn-sm btn-outline-secondary mt-2" onclick="clearSchedFilter()"><i class="bi bi-x-circle"></i> 清除分组筛选</button>
+            <div class="fs-4 mb-1"><i class="bi bi-search"></i></div>
+            <div>没有匹配的定时任务（${conds.join('、')}）</div>
+            <button class="btn btn-sm btn-outline-secondary mt-2" onclick="resetSchedFilters()"><i class="bi bi-x-circle"></i> 清除筛选条件</button>
         </div></td></tr>`;
     }
     return `<tr><td colspan="12"><div class="text-center text-muted py-4">
@@ -944,10 +956,47 @@ function renderSchedEmptyState(groupFilter) {
     </div></td></tr>`;
 }
 
-function clearSchedFilter() {
+// 定时任务搜索（与频道管理一致：前端即时过滤，不重新请求）
+function onSchedSearchInput() {
+    _schedSearchKeyword = (document.getElementById('sched-search').value || '').trim().toLowerCase();
+    renderScheduledTaskRows();
+}
+
+function clearSchedSearch() {
+    const input = document.getElementById('sched-search');
+    if (input) input.value = '';
+    _schedSearchKeyword = '';
+    renderScheduledTaskRows();
+    if (input) input.focus();
+}
+
+function resetSchedFilters() {
     const sel = document.getElementById('filter-group');
     if (sel) sel.value = '';
+    const input = document.getElementById('sched-search');
+    if (input) input.value = '';
+    _schedSearchKeyword = '';
     loadScheduledTasks();
+}
+
+// ID / 名称 / 分组 / 频道名 / 显示名 / 调度规则 / 状态 / 上次结果 / 配置覆盖键 任一字段包含关键词即命中（不区分大小写）
+function schedTaskMatchesKeyword(t, kw) {
+    if (!kw) return true;
+    const overrideKeys = t.config_overrides ? Object.keys(t.config_overrides).join(' ') : '';
+    const fields = [
+        `#${t.schedule_id}`, t.schedule_id, t.name, t.group_name,
+        t.channel_name, t.channel_display_name, t.cron_expr,
+        t.schedule_mode === 'daily_random' ? '每天随机 daily_random' : '',
+        t.random_start, t.random_end, t.category, t.last_run_message,
+        overrideKeys, t.is_enabled ? '启用 enabled' : '禁用 disabled',
+    ];
+    return fields.some(f => String(f == null ? '' : f).toLowerCase().includes(kw));
+}
+
+function updateSchedCountInfo(visibleCount, totalCount, kw) {
+    const el = document.getElementById('sched-count-info');
+    if (!el) return;
+    el.textContent = kw ? `共 ${totalCount} 个任务，匹配 ${visibleCount} 个` : `共 ${totalCount} 个任务`;
 }
 
 function focusSchedCreate() {
@@ -979,69 +1028,7 @@ async function loadScheduledTasks(opts = {}) {
         const validIds = new Set(tasks.map(t => t.schedule_id));
         [...selectedSchedTasks].forEach(id => { if (!validIds.has(id)) selectedSchedTasks.delete(id); });
 
-        const tbody = document.getElementById('scheduled-tasks-tbody');
-        if (tasks.length === 0) {
-            tbody.innerHTML = renderSchedEmptyState(groupFilter);
-        } else {
-            tbody.innerHTML = tasks.map(t => {
-                const enabled = t.is_enabled;
-                const statusBadge = enabled
-                    ? '<span class="badge bg-success">启用</span>'
-                    : '<span class="badge bg-secondary">禁用</span>';
-                let lastResult;
-                if (t.last_run_status === 'success' || t.last_run_status === 'failed') {
-                    const cls = t.last_run_status === 'success' ? 'bg-success' : 'bg-danger';
-                    const label = t.last_run_status === 'success' ? '成功' : '失败';
-                    const rawMsg = t.last_run_message || '';
-                    const shortMsg = rawMsg.length > 36 ? rawMsg.slice(0, 36) + '…' : rawMsg;
-                    const hfUrl = `/hf-jobs?channel=${encodeURIComponent(t.channel_name || '')}`;
-                    lastResult = `<a href="${hfUrl}" class="text-decoration-none" title="${escapeHtml(rawMsg || '查看该频道的 HF 外包任务')}（点击查看 HF 外包任务）">
-                        <span class="badge ${cls}">${label}</span>${shortMsg ? ` <small class="text-muted">${escapeHtml(shortMsg)}</small>` : ''} <i class="bi bi-box-arrow-up-right small text-muted"></i>
-                    </a>`;
-                } else {
-                    lastResult = '<span class="text-muted">-</span>';
-                }
-                const isRandom = (t.schedule_mode || 'cron') === 'daily_random';
-                const scheduleCell = isRandom
-                    ? `<span class="badge bg-info-subtle text-info-emphasis border" title="每天在 ${escapeHtml(t.random_start)}–${escapeHtml(t.random_end)} 内随机一个时间点执行（每次执行后重新随机下一天）"><i class="bi bi-shuffle"></i> 每天随机</span><br><small class="text-muted">${escapeHtml(t.random_start || '?')} – ${escapeHtml(t.random_end || '?')}</small>`
-                    : `<code><small>${escapeHtml(t.cron_expr)}</small></code>`;
-                return `
-                <tr>
-                    <td><input type="checkbox" class="sched-task-checkbox" value="${t.schedule_id}" onchange="onSchedCheckChange(this)"></td>
-                    <td><code>#${t.schedule_id}</code></td>
-                    <td>${escapeHtml(t.name || '-')}</td>
-                    <td>${t.group_name ? `<span class="badge bg-primary">${escapeHtml(t.group_name)}</span>` : '<span class="text-muted small">-</span>'}</td>
-                    <td>${escapeHtml(t.channel_display_name || t.channel_name)}</td>
-                    <td>${scheduleCell}</td>
-                    <td>${statusBadge}</td>
-                    <td>${t.config_overrides ? (() => { const keys = Object.keys(t.config_overrides); return `<span class="badge bg-info" title="${escapeHtml(JSON.stringify(t.config_overrides))}"><i class="bi bi-sliders"></i> ${keys.length}项覆盖</span><br><small class="text-muted">${escapeHtml(keys.slice(0,3).join(', '))}${keys.length > 3 ? '...' : ''}</small>`; })() : '<span class="text-muted small">默认</span>'}</td>
-                    <td><small>${fmtTime(t.next_run_at)}</small>${t.next_run_at ? `<br><span class="badge bg-light text-dark border small" data-countdown="${t.next_run_at}">${calcCountdown(t.next_run_at)}</span>` : ''}</td>
-                    <td><small>${fmtTime(t.last_run_at)}</small></td>
-                    <td>${lastResult}</td>
-                    <td>
-                        <button class="btn btn-sm btn-outline-secondary" onclick="openEditModal(${t.schedule_id})" title="编辑">
-                            <i class="bi bi-pencil"></i>
-                        </button>
-                        <button class="btn btn-sm btn-outline-${enabled ? 'warning' : 'success'} ms-1" onclick="toggleScheduledTask(${t.schedule_id})" title="${enabled ? '禁用' : '启用'}">
-                            <i class="bi bi-${enabled ? 'pause-fill' : 'play-fill'}"></i>
-                        </button>
-                        <button class="btn btn-sm btn-outline-primary ms-1" onclick="runScheduledTaskNow(${t.schedule_id})" title="立即执行">
-                            <i class="bi bi-lightning"></i>
-                        </button>
-                        <button class="btn btn-sm btn-outline-danger ms-1" onclick="deleteScheduledTask(${t.schedule_id})" title="删除">
-                            <i class="bi bi-trash"></i>
-                        </button>
-                    </td>
-                </tr>`;
-            }).join('');
-        }
-        // 按已选集合回填勾选状态与全选
-        document.querySelectorAll('.sched-task-checkbox').forEach(cb => {
-            cb.checked = selectedSchedTasks.has(parseInt(cb.value));
-        });
-        const allBox = document.getElementById('sched-select-all');
-        if (allBox) allBox.checked = tasks.length > 0 && selectedSchedTasks.size === tasks.length;
-        updateSchedBatchBar();
+        renderScheduledTaskRows();
         hideTabError('sched');
     } catch (e) {
         // 保留旧表格数据，在列表上方展示错误条并支持重试；轮询失败不弹 toast 避免每 30 秒打扰
@@ -1061,6 +1048,80 @@ async function loadScheduledTasks(opts = {}) {
             if (activeTab === 'scheduled') loadScheduledTasks();
         }
     }
+}
+
+// 按当前搜索关键词渲染定时任务行（数据来自 _schedTasksData，切换搜索无需重新请求）
+function renderScheduledTaskRows() {
+    const tbody = document.getElementById('scheduled-tasks-tbody');
+    if (!tbody) return;
+    const groupFilter = document.getElementById('filter-group')?.value || '';
+    const kw = _schedSearchKeyword;
+    const allTasks = _schedTasksData || [];
+    const tasks = kw ? allTasks.filter(t => schedTaskMatchesKeyword(t, kw)) : allTasks;
+
+    if (tasks.length === 0) {
+        tbody.innerHTML = renderSchedEmptyState(groupFilter, kw);
+    } else {
+        tbody.innerHTML = tasks.map(t => {
+            const enabled = t.is_enabled;
+            const statusBadge = enabled
+                ? '<span class="badge bg-success">启用</span>'
+                : '<span class="badge bg-secondary">禁用</span>';
+            let lastResult;
+            if (t.last_run_status === 'success' || t.last_run_status === 'failed') {
+                const cls = t.last_run_status === 'success' ? 'bg-success' : 'bg-danger';
+                const label = t.last_run_status === 'success' ? '成功' : '失败';
+                const rawMsg = t.last_run_message || '';
+                const shortMsg = rawMsg.length > 36 ? rawMsg.slice(0, 36) + '…' : rawMsg;
+                const hfUrl = `/hf-jobs?channel=${encodeURIComponent(t.channel_name || '')}`;
+                lastResult = `<a href="${hfUrl}" class="text-decoration-none" title="${escapeHtml(rawMsg || '查看该频道的 HF 外包任务')}（点击查看 HF 外包任务）">
+                    <span class="badge ${cls}">${label}</span>${shortMsg ? ` <small class="text-muted">${escapeHtml(shortMsg)}</small>` : ''} <i class="bi bi-box-arrow-up-right small text-muted"></i>
+                </a>`;
+            } else {
+                lastResult = '<span class="text-muted">-</span>';
+            }
+            const isRandom = (t.schedule_mode || 'cron') === 'daily_random';
+            const scheduleCell = isRandom
+                ? `<span class="badge bg-info-subtle text-info-emphasis border" title="每天在 ${escapeHtml(t.random_start)}–${escapeHtml(t.random_end)} 内随机一个时间点执行（每次执行后重新随机下一天）"><i class="bi bi-shuffle"></i> 每天随机</span><br><small class="text-muted">${escapeHtml(t.random_start || '?')} – ${escapeHtml(t.random_end || '?')}</small>`
+                : `<code><small>${escapeHtml(t.cron_expr)}</small></code>`;
+            return `
+            <tr>
+                <td><input type="checkbox" class="sched-task-checkbox" value="${t.schedule_id}" onchange="onSchedCheckChange(this)"></td>
+                <td><code>#${t.schedule_id}</code></td>
+                <td>${escapeHtml(t.name || '-')}</td>
+                <td>${t.group_name ? `<span class="badge bg-primary">${escapeHtml(t.group_name)}</span>` : '<span class="text-muted small">-</span>'}</td>
+                <td>${escapeHtml(t.channel_display_name || t.channel_name)}</td>
+                <td>${scheduleCell}</td>
+                <td>${statusBadge}</td>
+                <td>${t.config_overrides ? (() => { const keys = Object.keys(t.config_overrides); return `<span class="badge bg-info" title="${escapeHtml(JSON.stringify(t.config_overrides))}"><i class="bi bi-sliders"></i> ${keys.length}项覆盖</span><br><small class="text-muted">${escapeHtml(keys.slice(0,3).join(', '))}${keys.length > 3 ? '...' : ''}</small>`; })() : '<span class="text-muted small">默认</span>'}</td>
+                <td><small>${fmtTime(t.next_run_at)}</small>${t.next_run_at ? `<br><span class="badge bg-light text-dark border small" data-countdown="${t.next_run_at}">${calcCountdown(t.next_run_at)}</span>` : ''}</td>
+                <td><small>${fmtTime(t.last_run_at)}</small></td>
+                <td>${lastResult}</td>
+                <td>
+                    <button class="btn btn-sm btn-outline-secondary" onclick="openEditModal(${t.schedule_id})" title="编辑">
+                        <i class="bi bi-pencil"></i>
+                    </button>
+                    <button class="btn btn-sm btn-outline-${enabled ? 'warning' : 'success'} ms-1" onclick="toggleScheduledTask(${t.schedule_id})" title="${enabled ? '禁用' : '启用'}">
+                        <i class="bi bi-${enabled ? 'pause-fill' : 'play-fill'}"></i>
+                    </button>
+                    <button class="btn btn-sm btn-outline-primary ms-1" onclick="runScheduledTaskNow(${t.schedule_id})" title="立即执行">
+                        <i class="bi bi-lightning"></i>
+                    </button>
+                    <button class="btn btn-sm btn-outline-danger ms-1" onclick="deleteScheduledTask(${t.schedule_id})" title="删除">
+                        <i class="bi bi-trash"></i>
+                    </button>
+                </td>
+            </tr>`;
+        }).join('');
+    }
+    // 按已选集合回填勾选状态与全选（全选仅针对当前可见行）
+    document.querySelectorAll('.sched-task-checkbox').forEach(cb => {
+        cb.checked = selectedSchedTasks.has(parseInt(cb.value));
+    });
+    const allBox = document.getElementById('sched-select-all');
+    if (allBox) allBox.checked = tasks.length > 0 && tasks.every(t => selectedSchedTasks.has(t.schedule_id));
+    updateSchedCountInfo(tasks.length, allTasks.length, kw);
+    updateSchedBatchBar();
 }
 
 function onSchedCheckChange(cb) {
@@ -1173,6 +1234,52 @@ async function deleteAllScheduled() {
         loadScheduledTasks();
         loadGroups();
     } catch (e) { showToast('删除失败: ' + e.message, 'danger'); }
+}
+
+// 一键全部开启 / 一键全部暂停（不受当前分组/搜索筛选影响）
+async function setAllScheduledEnabled(enabled) {
+    const action = enabled ? '开启' : '暂停';
+    const btn = document.getElementById(enabled ? 'btn-sched-enable-all' : 'btn-sched-pause-all');
+    if (btn && btn.disabled) return;
+    // 先获取全量任务（不受当前分组筛选/搜索影响）用于确认框计数
+    let tasks;
+    try {
+        const d = await api('/api/scheduled-tasks');
+        tasks = d.tasks || [];
+    } catch (e) { showToast('获取定时任务列表失败: ' + e.message, 'danger'); return; }
+    if (tasks.length === 0) { showToast('当前没有定时任务', 'info'); return; }
+
+    const already = tasks.filter(t => !!t.is_enabled === enabled).length;
+    const toChange = tasks.length - already;
+    if (toChange === 0) {
+        showToast(`全部 ${tasks.length} 个定时任务均已${action}`, 'info');
+        return;
+    }
+    const groupFilter = document.getElementById('filter-group')?.value || '';
+    const kw = _schedSearchKeyword;
+    const filterNote = (groupFilter || kw) ? '<br>注意：当前列表存在分组/搜索筛选，但此操作会影响<b>全部</b>定时任务。' : '';
+    const ok = await dangerConfirm({
+        title: `一键全部${action}定时任务`,
+        html: enabled
+            ? `将开启全部 <b>${tasks.length}</b> 个定时任务（其中 ${already} 个已开启、${toChange} 个将被开启并重新计算下次执行时间）。${filterNote}`
+            : `将暂停全部 <b>${tasks.length}</b> 个定时任务（其中 ${already} 个已暂停、${toChange} 个将被暂停，暂停后不再自动投递）。${filterNote}`,
+        confirmText: `全部${action}`,
+        tone: enabled ? 'primary' : 'danger',
+    });
+    if (!ok) return;
+    try {
+        if (btn) btn.disabled = true;
+        const res = await api('/api/scheduled-tasks/batch-toggle', {
+            method: 'POST',
+            body: JSON.stringify({ schedule_ids: tasks.map(t => t.schedule_id), enabled: !!enabled }),
+        });
+        const skippedTxt = res.skipped > 0 ? `，跳过 ${res.skipped} 个（状态已一致或不存在）` : '';
+        setSchedBatchResult(`<i class="bi bi-${enabled ? 'play-fill' : 'pause-fill'}"></i> 已全部${action}：更新 <strong>${res.updated}</strong> 个定时任务${skippedTxt}`, 'success');
+        showToast(`已${action} ${res.updated} 个定时任务${skippedTxt}`);
+        loadScheduledTasks();
+        loadGroups();
+    } catch (e) { showToast(`一键全部${action}失败: ` + e.message, 'danger'); }
+    finally { if (btn) btn.disabled = false; }
 }
 
 // ── 批量操作（M1）：启停 / 立即执行 / 克隆 / 改分组 ──
