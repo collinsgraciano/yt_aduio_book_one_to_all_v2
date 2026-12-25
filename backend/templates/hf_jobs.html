@@ -19,13 +19,20 @@
     <div class="col-md-3"><div class="card stat-card p-3" style="border-left-color:#dc3545"><div class="text-muted small">失败 (failed)</div><div class="fs-2 fw-bold" id="stat-failed">-</div></div></div>
 </div>
 
-<!-- VPS 中继调度器 + 测试 Worker 状态（合并卡片） -->
+<!-- VPS 中继调度器 + 测试 Worker 状态（合并卡片，默认折叠，展开才拉数据） -->
 <div class="card p-4 mb-3">
-    <div class="d-flex justify-content-between align-items-center mb-2">
-        <h5 class="mb-0"><i class="bi bi-server"></i> VPS 中继调度器 &amp; Worker 状态</h5>
-        <button class="btn btn-outline-primary btn-sm" onclick="refreshRuntimeStatus()"><i class="bi bi-arrow-clockwise"></i> 刷新状态</button>
+    <div class="d-flex justify-content-between align-items-center" style="cursor:pointer" onclick="toggleRuntimeStatus()">
+        <h5 class="mb-0">
+            <i class="bi bi-chevron-right" id="runtime-toggle-icon" style="display:inline-block;transition:transform .15s"></i>
+            <i class="bi bi-server"></i> VPS 中继调度器 &amp; Worker 状态
+            <small class="text-muted ms-2 fw-normal" id="runtime-collapsed-hint">（已折叠，点击展开）</small>
+        </h5>
+        <div class="d-flex gap-2">
+            <button class="btn btn-outline-primary btn-sm d-none" id="runtime-refresh-btn" onclick="event.stopPropagation(); refreshRuntimeStatus()"><i class="bi bi-arrow-clockwise"></i> 刷新状态</button>
+            <button class="btn btn-outline-secondary btn-sm" id="runtime-toggle-btn" onclick="event.stopPropagation(); toggleRuntimeStatus()">展开</button>
+        </div>
     </div>
-    <div class="row g-4">
+    <div class="row g-4 mt-0 d-none" id="runtime-status-body">
         <!-- 左：中继状态 + 调度器控制 -->
         <div class="col-lg-5">
             <div class="text-muted small fw-semibold text-uppercase mb-2"><i class="bi bi-hdd-network"></i> 中继调度器</div>
@@ -144,8 +151,25 @@ async function loadStatus() {
 }
 
 let relayStatusLoading = false;
+let runtimeExpanded = false;   // 中继调度器 & Worker 状态卡片：默认折叠，展开才拉数据
+
+function toggleRuntimeStatus() {
+    runtimeExpanded = !runtimeExpanded;
+    const body = document.getElementById('runtime-status-body');
+    const icon = document.getElementById('runtime-toggle-icon');
+    const hint = document.getElementById('runtime-collapsed-hint');
+    const toggleBtn = document.getElementById('runtime-toggle-btn');
+    const refreshBtn = document.getElementById('runtime-refresh-btn');
+    body.classList.toggle('d-none', !runtimeExpanded);
+    refreshBtn.classList.toggle('d-none', !runtimeExpanded);
+    icon.style.transform = runtimeExpanded ? 'rotate(90deg)' : 'none';
+    hint.classList.toggle('d-none', runtimeExpanded);
+    toggleBtn.textContent = runtimeExpanded ? '收起' : '展开';
+    if (runtimeExpanded) refreshRuntimeStatus();
+}
 
 async function loadRelayStatus(force = false) {
+    if (!runtimeExpanded) return;   // 折叠状态不请求中继状态
     if (relayStatusLoading) return;
     relayStatusLoading = true;
     const area = document.getElementById('relay-status-area');
@@ -177,6 +201,7 @@ async function loadRelayStatus(force = false) {
 let testWorkersLoading = false;
 
 async function loadTestWorkers(force = false) {
+    if (!runtimeExpanded) return;   // 折叠状态不请求 Worker 状态
     if (testWorkersLoading) return;
     testWorkersLoading = true;
     const area = document.getElementById('test-workers-area');
