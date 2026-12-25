@@ -42,7 +42,7 @@ def test_audio_bitrate_default_and_clamp():
 
 def test_video_encode_options_default_and_fallback():
     _reset_cfg()
-    assert cfg.video_encode_options() == {"preset": "veryfast", "crf": 23, "keyint": 600}
+    assert cfg.video_encode_options() == {"preset": "veryfast", "crf": 26, "keyint": 600}
 
     cfg.apply_runtime_config({
         "VIDEO_X264_PRESET": "fast",
@@ -51,13 +51,13 @@ def test_video_encode_options_default_and_fallback():
     })
     assert cfg.video_encode_options() == {"preset": "fast", "crf": 26, "keyint": 300}
 
-    # 非法预设回退 veryfast；crf / keyint 夹到合法区间
+    # 非法预设回退 veryfast；crf / keyint 夹到合法区间（crf 上限 51）
     cfg.apply_runtime_config({
         "VIDEO_X264_PRESET": "bogus",
         "VIDEO_X264_CRF": "99",
         "VIDEO_KEYFRAME_INTERVAL": "0",
     })
-    assert cfg.video_encode_options() == {"preset": "veryfast", "crf": 32, "keyint": 1}
+    assert cfg.video_encode_options() == {"preset": "veryfast", "crf": 51, "keyint": 1}
     _reset_cfg()
 
 

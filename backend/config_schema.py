@@ -367,8 +367,8 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "VIDEO_X264_CRF": {
         "type": "int", "category": "📺 YouTube 上传", "label": "视频 CRF 质量",
-        "default": 23, "min": 16, "max": 32,
-        "description": "x264 恒定质量因子，数值越大体积越小；静态封面 23~26 观感无差异",
+        "default": 26, "min": 16, "max": 51,
+        "description": "x264 恒定质量因子（0~51，数值越大体积越小）；默认 26，静态封面 26~30 观感无明显差异，超过 35 渐变背景易出现色带",
     },
     "VIDEO_KEYFRAME_INTERVAL": {
         "type": "int", "category": "📺 YouTube 上传", "label": "关键帧间隔(秒)",

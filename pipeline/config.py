@@ -160,9 +160,9 @@ DEFAULT_RUNTIME_CONFIG = {
     "VIDEO_RESOLUTION": "1080p",
     # 上传体积优化：源音频约 124kbps，192k 输出属无效膨胀；96k 可省约一半上传流量
     "AUDIO_BITRATE_KBPS": 96,
-    # 视频流编码（静态封面 + 音频）：veryfast + crf23 + 600s 关键帧间隔，视频流约为 ultrafast 的 1/5
+    # 视频流编码（静态封面 + 音频）：veryfast + crf26 + 600s 关键帧间隔，视频流约为 ultrafast 的 1/5
     "VIDEO_X264_PRESET": "veryfast",
-    "VIDEO_X264_CRF": 23,
+    "VIDEO_X264_CRF": 26,
     "VIDEO_KEYFRAME_INTERVAL": 600,
     "LOCAL_MUSIC_DIR": "/data/music",
     "ENABLE_BGM_MIX": True,
@@ -285,16 +285,17 @@ def video_encode_options() -> dict:
     """视频流编码参数：preset / crf / 关键帧间隔（秒，1fps 下即帧数）。
 
     读取 VIDEO_X264_PRESET / VIDEO_X264_CRF / VIDEO_KEYFRAME_INTERVAL，
-    非法值回退默认 veryfast / 23 / 600，保证 ffmpeg 命令行始终合法。
+    非法值回退默认 veryfast / 26 / 600；CRF 夹到 x264 合法区间 16~51，
+    保证 ffmpeg 命令行始终合法。
     """
     preset = str(get_config("VIDEO_X264_PRESET", "veryfast") or "veryfast").strip().lower()
     if preset not in VIDEO_X264_PRESETS:
         preset = "veryfast"
     try:
-        crf = int(get_config("VIDEO_X264_CRF", 23) or 23)
+        crf = int(get_config("VIDEO_X264_CRF", 26) or 26)
     except (TypeError, ValueError):
-        crf = 23
-    crf = max(16, min(32, crf))
+        crf = 26
+    crf = max(16, min(51, crf))
     try:
         keyint = int(get_config("VIDEO_KEYFRAME_INTERVAL", 600) or 600)
     except (TypeError, ValueError):
@@ -370,7 +371,7 @@ ENABLE_VIDEO_GENERATION = True
 VIDEO_RESOLUTION = "1080p"
 AUDIO_BITRATE_KBPS = 96
 VIDEO_X264_PRESET = "veryfast"
-VIDEO_X264_CRF = 23
+VIDEO_X264_CRF = 26
 VIDEO_KEYFRAME_INTERVAL = 600
 LOCAL_MUSIC_DIR = "/data/music"
 ENABLE_BGM_MIX = True
