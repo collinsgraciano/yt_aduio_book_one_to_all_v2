@@ -19,91 +19,96 @@
     <div class="col-md-3"><div class="card stat-card p-3" style="border-left-color:#dc3545"><div class="text-muted small">失败 (failed)</div><div class="fs-2 fw-bold" id="stat-failed">-</div></div></div>
 </div>
 
-<div class="row">
-    <!-- 左侧：VPS 中继状态 + 调度器控制 -->
-    <div class="col-md-4">
-        <div class="card p-4 mb-3">
-            <h5><i class="bi bi-server"></i> VPS 中继调度器</h5>
+<!-- VPS 中继调度器 + 测试 Worker 状态（合并卡片） -->
+<div class="card p-4 mb-3">
+    <div class="d-flex justify-content-between align-items-center mb-2">
+        <h5 class="mb-0"><i class="bi bi-server"></i> VPS 中继调度器 &amp; Worker 状态</h5>
+        <button class="btn btn-outline-primary btn-sm" onclick="refreshRuntimeStatus()"><i class="bi bi-arrow-clockwise"></i> 刷新状态</button>
+    </div>
+    <div class="row g-4">
+        <!-- 左：中继状态 + 调度器控制 -->
+        <div class="col-lg-5">
+            <div class="text-muted small fw-semibold text-uppercase mb-2"><i class="bi bi-hdd-network"></i> 中继调度器</div>
             <div id="relay-status-area">
                 <p class="text-muted"><span class="spinner-border spinner-border-sm"></span> 加载中...</p>
             </div>
             <hr class="my-3">
-            <div class="d-grid gap-2">
-                <button class="btn btn-success btn-sm" onclick="schedulerControl('start')"><i class="bi bi-play-fill"></i> 启动调度器</button>
-                <button class="btn btn-outline-danger btn-sm" onclick="schedulerControl('stop')"><i class="bi bi-stop-fill"></i> 停止调度器</button>
-                <button class="btn btn-outline-warning btn-sm" onclick="schedulerControl('reset-stuck')"><i class="bi bi-arrow-repeat"></i> 重置卡住的任务</button>
-                <button class="btn btn-outline-danger btn-sm" onclick="deleteAllPending()"><i class="bi bi-trash"></i> 删除所有待处理任务</button>
+            <div class="row g-2">
+                <div class="col-sm-6 d-grid"><button class="btn btn-success btn-sm" onclick="schedulerControl('start')"><i class="bi bi-play-fill"></i> 启动调度器</button></div>
+                <div class="col-sm-6 d-grid"><button class="btn btn-outline-danger btn-sm" onclick="schedulerControl('stop')"><i class="bi bi-stop-fill"></i> 停止调度器</button></div>
+                <div class="col-sm-6 d-grid"><button class="btn btn-outline-warning btn-sm" onclick="schedulerControl('reset-stuck')"><i class="bi bi-arrow-repeat"></i> 重置卡住的任务</button></div>
+                <div class="col-sm-6 d-grid"><button class="btn btn-outline-danger btn-sm" onclick="deleteAllPending()"><i class="bi bi-trash"></i> 删除所有待处理任务</button></div>
             </div>
         </div>
-
-        <div class="card p-4 mb-3">
-            <h5><i class="bi bi-cpu"></i> 测试 Worker 状态</h5>
+        <!-- 右：测试 Worker 状态 -->
+        <div class="col-lg-7">
+            <div class="text-muted small fw-semibold text-uppercase mb-2"><i class="bi bi-cpu"></i> 测试 Worker 状态</div>
             <div id="test-workers-area">
                 <p class="text-muted"><span class="spinner-border spinner-border-sm"></span> 加载中...</p>
             </div>
         </div>
+    </div>
+</div>
 
-        <div class="card p-4">
-            <h5><i class="bi bi-info-circle"></i> 说明</h5>
-            <ul class="small text-muted mb-0">
-                <li><strong>轨道A（本机自跑）</strong>：频道详情页直接启动任务，pipeline 在 VPS 本地执行</li>
-                <li><strong>轨道B（HF外包）</strong>：投递任务到 <code>hf_jobs</code> 队列，VPS 中继调度器自动派发给 HF 流水线 Worker</li>
-                <li>HF Worker 不持有任何凭证，所有 TG/YouTube API 调用均通过 VPS 中继代理</li>
-                <li>HF Space 冷启动可能需要 30-60 秒</li>
-            </ul>
+<!-- 任务列表 -->
+<div class="card p-3 mb-3">
+    <div class="d-flex justify-content-between align-items-center mb-2">
+        <h5 class="mb-0"><i class="bi bi-list-task"></i> HF 外包任务列表</h5>
+        <div class="d-flex gap-2 flex-wrap justify-content-end">
+            <button class="btn btn-danger btn-sm" id="batch-delete-btn" onclick="batchDeleteSelected()" disabled>
+                <i class="bi bi-trash"></i> 批量删除 (<span id="selected-count">0</span>)
+            </button>
+            <button class="btn btn-outline-danger btn-sm" onclick="clearAllJobs()"><i class="bi bi-trash3"></i> 一键清空全部任务</button>
+            <select class="form-select form-select-sm" id="filter-status" style="width:130px;" onchange="loadJobs()">
+                <option value="">全部状态</option>
+                <option value="pending">待处理</option>
+                <option value="processing">处理中</option>
+                <option value="done">已完成</option>
+                <option value="failed">失败</option>
+            </select>
+            <select class="form-select form-select-sm" id="filter-channel" style="width:150px;" onchange="loadJobs()">
+                <option value="">全部频道</option>
+            </select>
         </div>
     </div>
-
-    <!-- 右侧：任务列表 -->
-    <div class="col-md-8">
-        <div class="card p-3">
-            <div class="d-flex justify-content-between align-items-center mb-2">
-                <h5 class="mb-0"><i class="bi bi-list-task"></i> HF 外包任务列表</h5>
-                <div class="d-flex gap-2 flex-wrap justify-content-end">
-                    <button class="btn btn-danger btn-sm" id="batch-delete-btn" onclick="batchDeleteSelected()" disabled>
-                        <i class="bi bi-trash"></i> 批量删除 (<span id="selected-count">0</span>)
-                    </button>
-                    <button class="btn btn-outline-danger btn-sm" onclick="clearAllJobs()"><i class="bi bi-trash3"></i> 一键清空全部任务</button>
-                    <select class="form-select form-select-sm" id="filter-status" style="width:130px;" onchange="loadJobs()">
-                        <option value="">全部状态</option>
-                        <option value="pending">待处理</option>
-                        <option value="processing">处理中</option>
-                        <option value="done">已完成</option>
-                        <option value="failed">失败</option>
-                    </select>
-                    <select class="form-select form-select-sm" id="filter-channel" style="width:150px;" onchange="loadJobs()">
-                        <option value="">全部频道</option>
-                    </select>
-                </div>
-            </div>
-            <div class="table-responsive">
-                <table class="table table-hover align-middle">
-                    <thead><tr>
-                        <th style="width:32px;"><input class="form-check-input" type="checkbox" id="select-all" title="全选当前页" onchange="toggleSelectAll(this)"></th>
-                        <th>Job ID</th><th>类型</th><th>书籍ID</th><th>频道</th><th>状态</th><th>Worker</th><th>创建时间</th><th>完成时间</th><th>操作</th>
-                    </tr></thead>
-                    <tbody id="jobs-tbody"></tbody>
-                </table>
-            </div>
-            <div class="text-muted small mb-1"><i class="bi bi-clock-history"></i> 系统每小时自动清理创建超过 7 天的任务记录</div>
-            <div class="d-flex justify-content-between align-items-center mt-3">
-                <span class="text-muted small" id="page-info"></span>
-                <div class="btn-group">
-                    <button class="btn btn-sm btn-outline-secondary" id="prev-btn" onclick="changePage(-1)">上一页</button>
-                    <button class="btn btn-sm btn-outline-secondary" id="next-btn" onclick="changePage(1)">下一页</button>
-                </div>
-            </div>
-        </div>
-
-        <!-- 任务详情面板 -->
-        <div class="card p-3 mt-3 d-none" id="job-detail-card">
-            <div class="d-flex justify-content-between align-items-center mb-2">
-                <h5 class="mb-0"><i class="bi bi-info-circle"></i> 任务详情 #<span id="detail-job-id"></span></h5>
-                <button class="btn btn-sm btn-outline-secondary" onclick="document.getElementById('job-detail-card').classList.add('d-none')">&times;</button>
-            </div>
-            <div id="job-detail-body"></div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle">
+            <thead><tr>
+                <th style="width:32px;"><input class="form-check-input" type="checkbox" id="select-all" title="全选当前页" onchange="toggleSelectAll(this)"></th>
+                <th>Job ID</th><th>类型</th><th>书籍ID</th><th>频道</th><th>状态</th><th>Worker</th><th>创建时间</th><th>完成时间</th><th>总耗时</th><th>操作</th>
+            </tr></thead>
+            <tbody id="jobs-tbody"></tbody>
+        </table>
+    </div>
+    <div class="text-muted small mb-1"><i class="bi bi-clock-history"></i> 系统每小时自动清理创建超过 7 天的任务记录</div>
+    <div class="d-flex justify-content-between align-items-center mt-3">
+        <span class="text-muted small" id="page-info"></span>
+        <div class="btn-group">
+            <button class="btn btn-sm btn-outline-secondary" id="prev-btn" onclick="changePage(-1)">上一页</button>
+            <button class="btn btn-sm btn-outline-secondary" id="next-btn" onclick="changePage(1)">下一页</button>
         </div>
     </div>
+</div>
+
+<!-- 任务详情面板 -->
+<div class="card p-3 mb-3 d-none" id="job-detail-card">
+    <div class="d-flex justify-content-between align-items-center mb-2">
+        <h5 class="mb-0"><i class="bi bi-info-circle"></i> 任务详情 #<span id="detail-job-id"></span></h5>
+        <button class="btn btn-sm btn-outline-secondary" onclick="document.getElementById('job-detail-card').classList.add('d-none')">&times;</button>
+    </div>
+    <div id="job-detail-body"></div>
+</div>
+
+<!-- 说明 -->
+<div class="card p-3">
+    <h5><i class="bi bi-info-circle"></i> 说明</h5>
+    <ul class="small text-muted mb-0">
+        <li><strong>轨道A（本机自跑）</strong>：频道详情页直接启动任务，pipeline 在 VPS 本地执行</li>
+        <li><strong>轨道B（HF外包）</strong>：投递任务到 <code>hf_jobs</code> 队列，VPS 中继调度器自动派发给 HF 流水线 Worker</li>
+        <li>HF Worker 不持有任何凭证，所有 TG/YouTube API 调用均通过 VPS 中继代理</li>
+        <li>HF Space 冷启动可能需要 30-60 秒</li>
+        <li><strong>总耗时</strong>：任务从创建到完成的时间（处理中任务为创建至今，实时刷新）</li>
+    </ul>
 </div>
 {% endblock %}
 
@@ -387,6 +392,7 @@ async function loadJobs() {
                 <td><small class="text-muted">${escapeHtml((j.worker_id || '').substring(0, 16))}</small></td>
                 <td><small>${fmtTime(j.created_at)}</small></td>
                 <td><small>${fmtTime(j.finished_at)}</small></td>
+                <td><small class="job-duration" data-start="${escapeHtml(j.created_at || '')}" data-finish="${escapeHtml(j.finished_at || '')}" data-status="${escapeHtml(j.status || '')}">${fmtDuration(j.created_at, j.finished_at, j.status)}</small></td>
                 <td>
                     <button class="btn btn-outline-danger btn-sm py-0 px-2" title="删除此任务"
                         onclick="event.stopPropagation(); deleteJob(${j.job_id}, '${escapeHtml(j.status || '')}')">
@@ -394,7 +400,7 @@ async function loadJobs() {
                     </button>
                 </td>
             </tr>`;
-        }).join('') || '<tr><td colspan="10" class="text-center text-muted">暂无任务</td></tr>';
+        }).join('') || '<tr><td colspan="11" class="text-center text-muted">暂无任务</td></tr>';
         updateBatchUI();
         document.getElementById('page-info').textContent = `第 ${currentPage}/${totalPages || 1} 页，共 ${data.total} 条`;
         document.getElementById('prev-btn').disabled = currentPage <= 1;
@@ -425,6 +431,7 @@ async function showJobDetail(jobId) {
         html += `<tr><td class="text-muted">创建时间</td><td>${fmtTime(j.created_at)}</td></tr>`;
         html += `<tr><td class="text-muted">认领时间</td><td>${fmtTime(j.claimed_at)}</td></tr>`;
         html += `<tr><td class="text-muted">完成时间</td><td>${fmtTime(j.finished_at)}</td></tr>`;
+        html += `<tr><td class="text-muted">总耗时</td><td>${fmtDuration(j.created_at, j.finished_at, j.status)}</td></tr>`;
         if (j.result) {
             html += `<tr><td class="text-muted">结果</td><td><pre class="small bg-light p-2 rounded" style="max-height:200px;overflow:auto">${escapeHtml(JSON.stringify(j.result, null, 2))}</pre></td></tr>`;
         }
@@ -447,6 +454,50 @@ function changePage(delta) {
 // ═══════════════════════════════════════════
 // 工具函数
 // ═══════════════════════════════════════════
+
+function formatSeconds(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return `${sec}秒`;
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    let out = '';
+    if (d) out += `${d}天`;
+    if (h) out += `${h}小时`;
+    if (m) out += `${m}分`;
+    if (!d && !h) out += `${s}秒`;
+    return out;
+}
+
+// 任务总耗时：创建 → 完成；处理中任务为创建至今；待处理无耗时
+function fmtDuration(start, end, status) {
+    if (!start) return '-';
+    const s = new Date(start).getTime();
+    if (isNaN(s)) return '-';
+    let e;
+    if (end) {
+        e = new Date(end).getTime();
+    } else if (status === 'processing') {
+        e = Date.now();
+    } else {
+        return '-';
+    }
+    if (isNaN(e)) return '-';
+    return formatSeconds((e - s) / 1000);
+}
+
+// 仅刷新「处理中」任务的耗时显示（不动其它列，避免整表重绘）
+function refreshDurations() {
+    document.querySelectorAll('.job-duration[data-status="processing"]').forEach(el => {
+        el.textContent = fmtDuration(el.dataset.start, el.dataset.finish, 'processing');
+    });
+}
+
+function refreshRuntimeStatus() {
+    loadRelayStatus(true);
+    loadTestWorkers(true);
+}
 
 function hfJobStatusBadge(status) {
     const map = {
@@ -493,6 +544,7 @@ function pollHfStatus() {
     if (document.hidden) return;
     loadStatus();
     loadRelayStatus();
+    refreshDurations();
 }
 
 // 先加载频道下拉（并应用 ?channel= 参数），再加载任务列表，避免首屏按「全部频道」取数
