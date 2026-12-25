@@ -64,32 +64,70 @@ def test_daily_random_stays_inside_window():
     assert 9 * 60 <= tomorrow.hour * 60 + tomorrow.minute <= 9 * 60 + 30
 
 
-def test_enable_daily_random_no_duplicate_same_day():
-    """重新开启时：当天已执行过的随机任务排到明天窗口，未执行的仍排今天窗口。"""
+def test_interval_next_run_within_jitter():
+    """daily_random 间隔：锚点 + 24 小时 ± 30 分钟。"""
+    anchor = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    for _ in range(50):
+        nxt = ss._interval_next_run(anchor)
+        assert nxt.tzinfo is not None
+        delta = nxt - anchor
+        low = timedelta(hours=24, minutes=-ss.INTERVAL_JITTER_MINUTES)
+        high = timedelta(hours=24, minutes=ss.INTERVAL_JITTER_MINUTES)
+        assert low <= delta <= high
+        assert nxt.second == 0 and nxt.microsecond == 0
+
+    # 无时区锚点按 UTC 处理
+    naive = ss._interval_next_run(datetime(2026, 1, 1, 12, 0))
+    assert naive.tzinfo is not None
+
+
+def test_compute_next_run_after_execution():
+    """执行完成后：daily_random 按「执行时刻 + 24h ± 30min」排下一次；cron 从执行时刻起算。"""
+    executed = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    random_task = {"schedule_mode": "daily_random", "random_start": "01:00", "random_end": "23:00"}
+    for _ in range(20):
+        nxt = ss._compute_next_run_after_execution(random_task, executed)
+        delta = nxt - executed
+        assert timedelta(hours=23, minutes=30) <= delta <= timedelta(hours=24, minutes=30)
+        # 不会在 24 小时后跑进随机窗口的其它时间点（不受窗口影响）
+        assert nxt >= executed + timedelta(hours=23, minutes=30)
+
+    cron_task = {"schedule_mode": "cron", "cron_expr": "0 9 * * *"}
+    assert ss._compute_next_run_after_execution(cron_task, executed) == \
+        datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc)
+
+
+def test_enable_daily_random_keeps_24h_interval():
+    """启用/恢复时：距上次执行不足约 24 小时则排在「上次执行 + 24h ± 30min」，
+    已超过约 24 小时或从未执行则回落到随机窗口（打散用）。"""
     local_tz = ss._local_tz()
     base_local = datetime.now(local_tz).replace(hour=8, minute=0, second=0, microsecond=0)
     base_utc = base_local.astimezone(timezone.utc)
     task = {"schedule_mode": "daily_random", "random_start": "09:00", "random_end": "09:30"}
-    tomorrow_date = base_local.date() + timedelta(days=1)
 
-    # 今天已执行过（last_run_at 为本地当天）→ 下次排到明天窗口
-    ran_today = {**task, "last_run_at": base_local.replace(hour=7, minute=30).astimezone(timezone.utc)}
-    nxt = ss._compute_next_run_on_enable(ran_today, from_time=base_utc).astimezone(local_tz)
-    assert nxt.date() == tomorrow_date
-    assert 9 * 60 <= nxt.hour * 60 + nxt.minute <= 9 * 60 + 30
+    # 3 小时前刚执行过 → 必须排在 约 21 小时后（last_run + 24h ± 30min），不能马上又在今天窗口执行
+    ran_recently = {**task, "last_run_at": base_utc - timedelta(hours=3)}
+    nxt = ss._compute_next_run_on_enable(ran_recently, from_time=base_utc)
+    delta = nxt - ran_recently["last_run_at"]
+    assert timedelta(hours=23, minutes=30) <= delta <= timedelta(hours=24, minutes=30)
+    assert nxt > base_utc
 
-    # 昨天执行过（今天还没跑）→ 仍在今天窗口
-    ran_yesterday = {
-        **task,
-        "last_run_at": (base_local - timedelta(days=1)).replace(hour=9, minute=10).astimezone(timezone.utc),
-    }
-    nxt2 = ss._compute_next_run_on_enable(ran_yesterday, from_time=base_utc).astimezone(local_tz)
+    # 30 小时前执行过（已超过 24h ± 30min）→ 回落到随机窗口（今天 09:00–09:30，因为基准 08:00 还没到）
+    ran_long_ago = {**task, "last_run_at": base_utc - timedelta(hours=30)}
+    nxt2 = ss._compute_next_run_on_enable(ran_long_ago, from_time=base_utc).astimezone(local_tz)
     assert nxt2.date() == base_local.date()
     assert 9 * 60 <= nxt2.hour * 60 + nxt2.minute <= 9 * 60 + 30
 
-    # 从未执行过 → 今天窗口
+    # 从未执行过 → 随机窗口（今天）
     nxt3 = ss._compute_next_run_on_enable(task, from_time=base_utc).astimezone(local_tz)
     assert nxt3.date() == base_local.date()
+    assert 9 * 60 <= nxt3.hour * 60 + nxt3.minute <= 9 * 60 + 30
+
+    # 上次执行是 24.5 小时后仍在窗口外也满足间隔约束的边界：20 小时前执行过但「+24h-30min」已在未来
+    ran_20h = {**task, "last_run_at": base_utc - timedelta(hours=20)}
+    nxt4 = ss._compute_next_run_on_enable(ran_20h, from_time=base_utc)
+    delta4 = nxt4 - ran_20h["last_run_at"]
+    assert timedelta(hours=23, minutes=30) <= delta4 <= timedelta(hours=24, minutes=30)
 
     # cron 模式行为不变：从当前时刻起算下一个未来触发点，不受 last_run_at 影响
     cron_task = {"schedule_mode": "cron", "cron_expr": "0 9 * * *", "last_run_at": base_utc}
@@ -97,17 +135,48 @@ def test_enable_daily_random_no_duplicate_same_day():
         ss.compute_next_run(cron_task, from_time=base_utc)
 
 
+def test_record_run_result_uses_interval_for_daily_random(monkeypatch):
+    """_record_run_result：daily_random 执行后 next_run_at ≈ now + 24h ± 30min，并写回 last_run_at。"""
+    captured = {}
+
+    def fake_fetch_one(statement, params=None):
+        return {"cron_expr": "", "is_enabled": True, "schedule_mode": "daily_random",
+                "random_start": "01:00", "random_end": "23:00"}
+
+    def fake_execute(statement, params=None):
+        captured["params"] = params
+        return 1
+
+    monkeypatch.setattr(ss, "fetch_one", fake_fetch_one)
+    monkeypatch.setattr(ss, "execute", fake_execute)
+
+    before = datetime.now(timezone.utc)
+    ss._record_run_result(42, "success", "投递 3 个任务")
+    after = datetime.now(timezone.utc)
+    last_run, status, message, next_run, sid = captured["params"]
+    assert sid == 42 and status == "success" and message == "投递 3 个任务"
+    assert before - timedelta(seconds=1) <= last_run <= after + timedelta(seconds=1)
+    delta = next_run - last_run
+    assert timedelta(hours=23, minutes=30) <= delta <= timedelta(hours=24, minutes=30)
+
+    # 已禁用任务：next_run_at 置空
+    captured.clear()
+    monkeypatch.setattr(ss, "fetch_one", lambda s, p=None: fake_fetch_one(s, p) | {"is_enabled": False})
+    ss._record_run_result(42, "failed", "x")
+    assert captured["params"][3] is None
+
+
 def test_set_enabled_uses_no_duplicate_schedule(monkeypatch):
-    """set_scheduled_task_enabled 启用当天已跑过的随机任务时应写入明天窗口的时间。"""
-    local_tz = ss._local_tz()
-    now_local = datetime.now(local_tz)
+    """set_scheduled_task_enabled 启用刚执行过的随机任务时，next_run_at 排在约 24 小时后而非窗口内。"""
+    now = datetime.now(timezone.utc)
+    last_run = now - timedelta(hours=2)
     row = {
         "schedule_id": 7,
         "is_enabled": False,
         "schedule_mode": "daily_random",
         "random_start": "00:00",
         "random_end": "23:59",
-        "last_run_at": now_local.replace(hour=0, minute=0, second=1, microsecond=0).astimezone(timezone.utc),
+        "last_run_at": last_run,
     }
     captured = {}
 
@@ -124,8 +193,8 @@ def test_set_enabled_uses_no_duplicate_schedule(monkeypatch):
     res = ss.set_scheduled_task_enabled(7, True)
     assert res["changed"] is True
     assert captured["enabled"] is True and captured["sid"] == 7
-    nxt_local = captured["next_run"].astimezone(local_tz)
-    assert nxt_local.date() == now_local.date() + timedelta(days=1)
+    delta = captured["next_run"] - last_run
+    assert timedelta(hours=23, minutes=30) <= delta <= timedelta(hours=24, minutes=30)
 
     # 已处于目标状态 → 幂等跳过，不写库
     row["is_enabled"] = True

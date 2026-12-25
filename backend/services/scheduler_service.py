@@ -36,11 +36,16 @@ _last_hf_cleanup_at = 0.0
 
 
 # ═══════════════════════════════════════════════════════════
-# Cron 工具 + 调度规则（固定 Cron / 每天随机时间点）
+# Cron 工具 + 调度规则（固定 Cron / 约 24 小时一次·随机错峰）
 # ═══════════════════════════════════════════════════════════
 
 SCHEDULE_MODE_CRON = "cron"
 SCHEDULE_MODE_DAILY_RANDOM = "daily_random"
+# daily_random（约 24 小时间隔 + 随机错峰）：
+# 每次执行完成后按「实际执行时间 + 24 小时 ± INTERVAL_JITTER_MINUTES 分钟」排下一次，
+# 随机仅用于错峰避免频道扎堆；random_start/random_end 窗口仅用于首次执行 / 长期停用后恢复时打散。
+INTERVAL_HOURS = 24
+INTERVAL_JITTER_MINUTES = 30
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 
@@ -60,7 +65,7 @@ def _validate_cron(cron_expr: str) -> bool:
 
 
 def normalize_schedule_mode(mode) -> str:
-    """规范化调度方式：cron（固定 Cron）/ daily_random（每天窗口内随机一个时间点）。"""
+    """规范化调度方式：cron（固定 Cron）/ daily_random（约 24 小时一次 + 随机错峰）。"""
     m = (mode or "").strip().lower()
     if m in ("", SCHEDULE_MODE_CRON):
         return SCHEDULE_MODE_CRON
@@ -117,7 +122,8 @@ def random_window_slots(random_start: str, random_end: str,
 
     - next_day=False：从当前时刻起，若今天窗口尚未结束则可选今天剩余分钟，否则顺延到明天完整窗口；
       当前分钟已开始，为保证下次执行严格晚于当前时间，候选从下一分钟算起。
-    - next_day=True：强制选择「明天」的完整窗口（本次执行结束后用于排下一次，保证每天至多执行一次）。
+    - next_day=True：强制选择「明天」的完整窗口（仅保留给特殊场景；daily_random 的执行后重排
+      已改为「执行时刻 + 24 小时 ± 随机错峰」，不再使用该参数）。
     """
     sm, em = validate_random_window(random_start, random_end)
     local_tz = _local_tz()
@@ -152,7 +158,8 @@ def compute_next_run(task: dict, from_time: datetime | None = None, next_day: bo
     """按任务的调度规则计算下次运行时间（UTC）。
 
     - cron 模式：croniter 从 from_time 起算下一次；
-    - daily_random 模式：在 [random_start, random_end] 窗口内随机取一个分钟点。
+    - daily_random 模式：在 [random_start, random_end] 窗口内随机取一个分钟点
+      （用于首次执行 / 长期停用后恢复时打散；正常执行后的重排见 _compute_next_run_after_execution）。
     """
     mode = normalize_schedule_mode(task.get("schedule_mode"))
     if mode == SCHEDULE_MODE_DAILY_RANDOM:
@@ -163,27 +170,48 @@ def compute_next_run(task: dict, from_time: datetime | None = None, next_day: bo
     return _calc_next_run((task.get("cron_expr") or "").strip(), from_time)
 
 
-def _compute_next_run_on_enable(task: dict, from_time: datetime | None = None) -> datetime:
-    """启用/恢复任务时计算下次运行时间（UTC）。
+def _interval_next_run(anchor: datetime) -> datetime:
+    """按「锚点时间 + 24 小时 ± 随机错峰」计算下一次执行时间（UTC）。"""
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    offset = _rand.randint(-INTERVAL_JITTER_MINUTES, INTERVAL_JITTER_MINUTES)
+    return anchor + timedelta(hours=INTERVAL_HOURS, minutes=offset)
 
-    daily_random 模式遵循「每天至多执行一次」：若任务在本地「今天」已经执行过
-    （last_run_at 落在本地当天），下次从「明天」的随机窗口开始，避免暂停后重新
-    开启导致当天重复执行；否则仍在今天剩余窗口（窗口已过则顺延明天）内随机。
-    cron 模式与 compute_next_run 一致：从当前时刻起算下一个未来触发点（不补跑）。
+
+def _compute_next_run_after_execution(task: dict, executed_at: datetime) -> datetime:
+    """执行完成后计算下次运行时间（UTC）。
+
+    - cron：从执行时刻起算下一个触发点；
+    - daily_random：执行时刻 + 24 小时 ± 随机错峰（每个频道约 24 小时执行一次）。
     """
     mode = normalize_schedule_mode(task.get("schedule_mode"))
     if mode == SCHEDULE_MODE_DAILY_RANDOM:
+        return _interval_next_run(executed_at)
+    return compute_next_run(task, from_time=executed_at)
+
+
+def _compute_next_run_on_enable(task: dict, from_time: datetime | None = None) -> datetime:
+    """启用/恢复任务时计算下次运行时间（UTC）。
+
+    - cron：从当前时刻起算下一个未来触发点（不补跑）；
+    - daily_random（约 24 小时间隔 + 随机错峰）：若「上次执行时间 + 24 小时 ± 随机错峰」
+      尚未到来，则排在该时刻（保证与上次间隔约 24 小时、不会几小时内重复执行）；
+      否则（从未执行 / 距上次已超过约 24 小时）回落到随机窗口：在今天剩余窗口
+      （窗口已过则明天）内随机选一个时间点，把新任务或长期停用后恢复的任务打散，
+      避免集中扎堆。
+    """
+    mode = normalize_schedule_mode(task.get("schedule_mode"))
+    now = from_time or datetime.now(timezone.utc)
+    if mode == SCHEDULE_MODE_DAILY_RANDOM:
         last_run = task.get("last_run_at")
         if last_run is not None:
-            local_tz = _local_tz()
             try:
-                if getattr(last_run, "tzinfo", None) is None:
-                    last_run = last_run.replace(tzinfo=timezone.utc)
-                now_local = from_time.astimezone(local_tz) if from_time else datetime.now(local_tz)
-                if last_run.astimezone(local_tz).date() == now_local.date():
-                    return compute_next_run(task, from_time=from_time, next_day=True)
+                candidate = _interval_next_run(last_run)
+                if candidate > now:
+                    return candidate
             except (TypeError, ValueError, AttributeError):
                 pass
+        return compute_next_run(task, from_time=from_time)
     return compute_next_run(task, from_time=from_time)
 
 
@@ -256,7 +284,7 @@ def create_scheduled_task(
     random_start: str = "",
     random_end: str = "",
 ) -> dict:
-    """创建定时任务。支持固定 Cron 或每天窗口内随机时间点两种调度方式。"""
+    """创建定时任务。支持固定 Cron 或 daily_random（约 24 小时一次 + 随机错峰）两种调度方式。"""
     channel_name = channel_name.strip()
     if not channel_name:
         raise ValueError("频道名不能为空")
@@ -419,7 +447,8 @@ def build_auto_task_kwargs(template: dict, channel_name: str,
 
     复制模板的 name / category / group_name / config_overrides；
     config_overrides 中的 PROJECT_FLAG 替换为新频道名；
-    调度规则固定为 daily_random（random_start–random_end 窗口内随机时间点），启用状态。
+    调度规则固定为 daily_random（首次在 random_start–random_end 窗口内随机打散，
+    之后每次执行完按「执行时刻 + 24 小时 ± 随机错峰」排下一次），启用状态。
     """
     overrides = template.get("config_overrides") or None
     if overrides and not isinstance(overrides, dict):
@@ -534,7 +563,8 @@ def update_scheduled_task(
     elif schedule_touched or final_mode == SCHEDULE_MODE_CRON or existing.get("next_run_at") is None:
         # cron 模式沿用原行为（任何编辑都从当前时刻重算下一次）；
         # 随机模式仅在调度规则变更/缺少下次时间时重新随机，改名称/分组不会打乱已排好的时间点；
-        # 当天已执行过的随机任务仍排到明天窗口（避免改规则/改配置后当天再跑一次）
+        # daily_random 调度规则变更时：距上次执行不足约 24 小时则仍排在「上次执行 + 24h ± 错峰」，
+        # 超过约 24 小时或从未执行则回落到随机窗口（打散）
         merged = {**existing, **updates}
         updates["next_run_at"] = _compute_next_run_on_enable(merged)
 
@@ -937,8 +967,8 @@ def _record_run_result(schedule_id: int, status: str, message: str):
     next_run = None
     if task and task["is_enabled"]:
         try:
-            # 本次执行完毕后：cron 从 now 起算下一次；随机模式在「明天」的窗口内重新随机（每天至多执行一次）
-            next_run = compute_next_run(task, from_time=now, next_day=True)
+            # 本次执行完毕后：cron 从 now 起算下一次；daily_random 按 now + 24h ± 随机错峰（约 24 小时一次）
+            next_run = _compute_next_run_after_execution(task, now)
         except Exception:
             next_run = None
 

@@ -28,7 +28,7 @@ def get_server_time():
 class PreviewCronRequest(BaseModel):
     cron_expr: str = ""
     count: int = 3
-    # 调度方式：cron（固定 Cron）/ daily_random（每天在 random_start~random_end 窗口内随机一个时间点）
+    # 调度方式：cron（固定 Cron）/ daily_random（约 24 小时一次 + 随机错峰，窗口用于首次/恢复打散）
     schedule_mode: str = "cron"
     random_start: str = ""
     random_end: str = ""
@@ -39,7 +39,7 @@ def preview_cron(body: PreviewCronRequest):
     """校验调度规则并预览（服务器本地时区）。
 
     - cron 模式：校验 Cron 表达式并返回接下来 N 次执行时间（与调度器共用 croniter）；
-    - daily_random 模式：校验随机窗口，返回下一次随机窗口的最早/最晚可选时间（实际执行时间在创建/上次执行后随机确定）。
+    - daily_random 模式：校验错峰窗口，返回下一次窗口的最早/最晚可选时间（首次/长期停用恢复时在此窗口内随机打散，之后每次执行完约 24 小时一次、±30 分钟随机错峰）。
     """
     try:
         mode = scheduler_service.normalize_schedule_mode(body.schedule_mode)

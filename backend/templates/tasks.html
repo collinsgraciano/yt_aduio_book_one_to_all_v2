@@ -71,7 +71,7 @@
                     <label class="form-label small text-muted">执行方式</label>
                     <select class="form-select form-select-sm" id="sched-mode" onchange="onScheduleModeChange('sched')">
                         <option value="cron">固定 Cron 表达式</option>
-                        <option value="daily_random">每天随机时间点</option>
+                        <option value="daily_random">约 24 小时一次（随机错峰）</option>
                     </select>
                 </div>
                 <div class="col-md-6">
@@ -93,7 +93,7 @@
                         </div>
                     </div>
                     <div id="sched-random-group" class="d-none">
-                        <label class="form-label small text-muted">随机时间段（每天在此时段内随机一个时间点）</label>
+                        <label class="form-label small text-muted">随机错峰时间段（首次 / 长期停用后恢复时，在此时间段内随机一个时间点打散）</label>
                         <div class="d-flex align-items-center gap-2 flex-wrap">
                             <input type="time" class="form-control form-control-sm" id="sched-random-start" value="03:00" step="60" style="max-width:130px;" oninput="scheduleRulePreview('sched')" onchange="scheduleRulePreview('sched')">
                             <span class="text-muted small">至</span>
@@ -125,7 +125,7 @@
             </div>
             <div class="form-text small mt-2">
                 <strong>固定 Cron</strong>：格式 <code>分 时 日 月 周</code>（如 <code>0 3 * * *</code> = 每天 3:00，时区为服务器本地时区）。
-                <strong>每天随机时间点</strong>：在指定时间段内随机选一个时间执行（分钟粒度），每个任务独立随机、每次执行后重新随机下一天的时间，适合把同一批频道的投递打散，避免集中扎堆。
+                <strong>约 24 小时一次（随机错峰）</strong>：每个任务执行完毕后，按「本次执行时间 + 24 小时 ± 随机错峰（±30 分钟）」排下一次，保证同一个频道约隔 24 小时才执行一次、不会相隔几小时就执行两次；首次执行或长期停用后恢复时，会在下方时间段内随机选一个时间点（分钟粒度），每个任务独立随机，用来把同一批频道的投递错开、避免集中扎堆。
                 可多选频道，为每个频道创建相同的定时任务；到期时自动投递 HF 外包任务，VPS 中继调度器会自动派发给 Worker。
             </div>
         </div>
@@ -271,7 +271,7 @@
                         <label class="form-label small text-muted">执行方式</label>
                         <select class="form-select form-select-sm" id="edit-mode" onchange="onScheduleModeChange('edit')">
                             <option value="cron">固定 Cron 表达式</option>
-                            <option value="daily_random">每天随机时间点</option>
+                            <option value="daily_random">约 24 小时一次（随机错峰）</option>
                         </select>
                     </div>
                     <div class="col-md-4">
@@ -284,12 +284,12 @@
                             <input type="text" class="form-control form-control-sm" id="edit-cron" oninput="scheduleRulePreview('edit')">
                         </div>
                         <div id="edit-random-group" class="d-none">
-                            <label class="form-label small text-muted">随机时间段（每天在此时段内随机一个时间点）</label>
+                            <label class="form-label small text-muted">随机错峰时间段（首次 / 长期停用后恢复时，在此时间段内随机一个时间点打散）</label>
                             <div class="d-flex align-items-center gap-2 flex-wrap">
                                 <input type="time" class="form-control form-control-sm" id="edit-random-start" step="60" style="max-width:130px;" oninput="scheduleRulePreview('edit')" onchange="scheduleRulePreview('edit')">
                                 <span class="text-muted small">至</span>
                                 <input type="time" class="form-control form-control-sm" id="edit-random-end" step="60" style="max-width:130px;" oninput="scheduleRulePreview('edit')" onchange="scheduleRulePreview('edit')">
-                                <span class="small text-muted">保存时若调度规则有变化，会重新随机下一次执行时间</span>
+                                <span class="small text-muted">保存时若调度规则有变化，会重新计算下一次执行时间</span>
                             </div>
                         </div>
                     </div>
@@ -544,7 +544,7 @@ function setCron(expr) {
     scheduleRulePreview('sched');
 }
 
-// ── 调度规则（固定 Cron / 每天随机时间点）实时校验与时间预览 ──
+// ── 调度规则（固定 Cron / 约 24 小时一次·随机错峰）实时校验与时间预览 ──
 const _ruleCheck = {}; // kind('sched'|'edit') -> { seq, timer, valid }
 const RULE_EL = {
     sched: { mode: 'sched-mode', cron: 'sched-cron', cronGroup: 'sched-cron-group', randomGroup: 'sched-random-group', start: 'sched-random-start', end: 'sched-random-end', preview: 'sched-cron-preview', note: 'sched-mode-note' },
@@ -581,7 +581,7 @@ function applyRuleModeToggle(kind) {
     if (ids.note) {
         const note = document.getElementById(ids.note);
         if (note) note.innerHTML = mode === 'daily_random'
-            ? '每次执行结束后，在「明天」的时间段内重新随机下一个时间点（每天至多执行一次）；批量创建时每个频道各自独立随机。'
+            ? '每个任务执行完成后按「本次执行时间 + 24 小时 ± 随机错峰（±30 分钟）」排下一次（约 24 小时执行一次）；随机错峰时间段仅用于首次执行 / 长期停用后恢复时随机打散，避免频道扎堆；批量创建时每个频道各自独立随机。'
             : '按 Cron 表达式重复执行；时区为服务器时区。';
     }
 }
@@ -635,7 +635,7 @@ function scheduleRulePreview(kind, immediate) {
                 const w = res.next_window || {};
                 const e = w.earliest || {}, l = w.latest || {};
                 setRulePreviewState(kind, true,
-                    `<i class="bi bi-shuffle"></i> 每天在 <strong>${escapeHtml(res.random_start)}–${escapeHtml(res.random_end)}</strong> 内随机一个时间点执行（服务器时区${res.timezone ? ' ' + escapeHtml(res.timezone) : ''}）；下一个可选窗口：${escapeHtml(e.text || '')} ~ ${escapeHtml((l.text || '').slice(-5))}，实际时间在${kind === 'edit' ? '保存' : '创建'}时随机确定`);
+                    `<i class="bi bi-shuffle"></i> 约 <strong>每 24 小时执行一次</strong>（执行时间 + 24h ± 30 分钟随机错峰）；首次 / 长期停用恢复时在 <strong>${escapeHtml(res.random_start)}–${escapeHtml(res.random_end)}</strong> 内随机一个时间点打散（服务器时区${res.timezone ? ' ' + escapeHtml(res.timezone) : ''}）；当前可选窗口：${escapeHtml(e.text || '')} ~ ${escapeHtml((l.text || '').slice(-5))}，实际时间在${kind === 'edit' ? '保存' : '创建'}时随机确定`);
             } else {
                 const runs = (res.next_runs || []).map(r => escapeHtml(r.text || '')).join(' → ');
                 setRulePreviewState(kind, true,
@@ -989,7 +989,7 @@ function schedTaskMatchesKeyword(t, kw) {
     const fields = [
         `#${t.schedule_id}`, t.schedule_id, t.name, t.group_name,
         t.channel_name, t.channel_display_name, t.cron_expr,
-        t.schedule_mode === 'daily_random' ? '每天随机 daily_random' : '',
+        t.schedule_mode === 'daily_random' ? '约24小时 24小时 随机错峰 每天随机 daily_random' : '',
         t.random_start, t.random_end, t.category, t.last_run_message,
         overrideKeys, t.is_enabled ? '启用 enabled' : '禁用 disabled',
     ];
@@ -1126,7 +1126,7 @@ function renderScheduledTaskRows() {
             }
             const isRandom = (t.schedule_mode || 'cron') === 'daily_random';
             const scheduleCell = isRandom
-                ? `<span class="badge bg-info-subtle text-info-emphasis border" title="每天在 ${escapeHtml(t.random_start)}–${escapeHtml(t.random_end)} 内随机一个时间点执行（每次执行后重新随机下一天）"><i class="bi bi-shuffle"></i> 每天随机</span><br><small class="text-muted">${escapeHtml(t.random_start || '?')} – ${escapeHtml(t.random_end || '?')}</small>`
+                ? `<span class="badge bg-info-subtle text-info-emphasis border" title="约每 24 小时执行一次（本次执行时间 + 24 小时 ± 30 分钟随机错峰）；${escapeHtml(t.random_start)}–${escapeHtml(t.random_end)} 仅用于首次 / 长期停用恢复时随机打散"><i class="bi bi-shuffle"></i> 24h 随机错峰</span><br><small class="text-muted">错峰窗口 ${escapeHtml(t.random_start || '?')} – ${escapeHtml(t.random_end || '?')}</small>`
                 : `<code><small>${escapeHtml(t.cron_expr)}</small></code>`;
             return `
             <tr>
@@ -1609,7 +1609,7 @@ async function openEditModal(scheduleId) {
         document.getElementById('edit-group').value = task.group_name || '';
         document.getElementById('edit-cron').value = task.cron_expr || '';
         document.getElementById('edit-category').value = task.category || '';
-        // 调度方式：固定 Cron / 每天随机时间点
+        // 调度方式：固定 Cron / 约 24 小时一次（随机错峰）
         document.getElementById('edit-mode').value = task.schedule_mode === 'daily_random' ? 'daily_random' : 'cron';
         document.getElementById('edit-random-start').value = task.random_start || '03:00';
         document.getElementById('edit-random-end').value = task.random_end || '04:00';

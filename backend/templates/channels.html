@@ -107,15 +107,15 @@
                         <small class="text-muted">复制该任务的配置覆盖 / 分类 / 分组</small>
                     </div>
                     <div class="col-md-3 mb-2">
-                        <label class="form-label small">随机开始</label>
+                        <label class="form-label small">错峰开始</label>
                         <input type="time" class="form-control form-control-sm" id="at-random-start">
                     </div>
                     <div class="col-md-3 mb-2">
-                        <label class="form-label small">随机结束</label>
+                        <label class="form-label small">错峰结束</label>
                         <input type="time" class="form-control form-control-sm" id="at-random-end">
                     </div>
                 </div>
-                <p class="text-muted small mb-0">新增频道后自动创建「每天随机时间点」任务，时间在随机开始–随机结束窗口内随机（不支持跨天）。</p>
+                <p class="text-muted small mb-0">新增频道后自动创建「约 24 小时一次（随机错峰）」定时任务：首次执行在错峰开始–错峰结束时间段内随机一个时间点（用来错开各频道），之后每次执行完约隔 24 小时（±30 分钟随机错峰）再执行（不支持跨天）。</p>
             </div>
             <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary" onclick="saveDefaults()">保存</button></div>
         </div>
@@ -803,7 +803,7 @@ async function doCreateChannel(form, force, secret = null, reuseFrom = '') {
     if (reuseFrom) payload.reuse_from_channel = reuseFrom;
     const res = await api('/api/channels', { method: 'POST', body: JSON.stringify(payload) });
     const t = res && res.auto_scheduled_task;
-    showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（每天 ${t.random_start}–${t.random_end} 随机）` : '频道创建成功');
+    showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（首次在 ${t.random_start}–${t.random_end} 内随机错峰，之后约 24 小时一次）` : '频道创建成功');
     _reuseSource = '';
     _pendingChannelCreate = null;
     const secretInput = document.getElementById('ch-secret');
@@ -931,7 +931,7 @@ async function saveDefaults() {
         random_end: document.getElementById('at-random-end').value,
     };
     if (!atCfg.template_id || atCfg.template_id < 1) { showToast('模板任务 ID 应为正整数', 'warning'); return; }
-    if (!atCfg.random_start || !atCfg.random_end) { showToast('请填写随机开始/结束时间', 'warning'); return; }
+    if (!atCfg.random_start || !atCfg.random_end) { showToast('请填写错峰开始/结束时间', 'warning'); return; }
     try {
         await api('/api/channels/defaults', { method: 'PUT', body: JSON.stringify(config) });
         await api('/api/channels/auto-task-config', { method: 'PUT', body: JSON.stringify(atCfg) });
