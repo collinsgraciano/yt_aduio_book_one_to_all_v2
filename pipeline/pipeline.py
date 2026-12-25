@@ -265,6 +265,8 @@ class BookResult:
     part_results: list = field(default_factory=list)
     part_count: int = 1
     completed_part_count: int = 0
+    # 已上传分片的视频文件大小合计（字节），用于任务结果汇报与上传流量核算
+    upload_total_bytes: int = 0
     playlist_required: bool = False
     playlist_completed: bool = False
     estimated_total_duration_seconds: int = 0
@@ -651,6 +653,30 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
 # ---------------------------------------------------------------------------
 # 分片辅助（原文件行 6879-6923 / 7343-7362 / 7365-7427 / 7430-7437）
 # ---------------------------------------------------------------------------
+def _safe_local_file_size_bytes(path) -> int:
+    """返回本地文件字节数；路径为空、文件不存在或读取失败时返回 0。"""
+    try:
+        target = str(path or "").strip()
+        if target and os.path.exists(target):
+            return int(os.path.getsize(target))
+    except Exception:
+        pass
+    return 0
+
+
+def _part_upload_size_bytes(part_state) -> int:
+    """取分片视频文件字节数：优先读状态里持久化的值，缺失时回退 stat 现存文件。"""
+    if not isinstance(part_state, dict):
+        return 0
+    try:
+        size = int(part_state.get("video_size_bytes") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size > 0:
+        return size
+    return _safe_local_file_size_bytes(part_state.get("video_path"))
+
+
 def build_part_result_record(part_plan, part_state):
     return {
         "part_index": part_plan["part_index"],
@@ -661,6 +687,7 @@ def build_part_result_record(part_plan, part_state):
         "actual_duration_seconds": part_state.get("actual_duration_seconds", 0),
         "audio_path": part_state.get("audio_path", ""),
         "video_path": part_state.get("video_path", ""),
+        "video_size_bytes": _part_upload_size_bytes(part_state),
         "video_id": part_state.get("video_id", ""),
         "uploaded_at": part_state.get("uploaded_at", ""),
         "publish_at": part_state.get("publish_at", ""),
@@ -698,6 +725,7 @@ def sync_result_from_split_state(result, state, split_plan):
     latest_schedule_reason = ""
     all_timestamps = []
     completed_part_count = 0
+    upload_total_bytes = 0
 
     for part_plan in split_plan.get("parts", []):
         part_state = get_split_part_state(state, part_plan["part_index"]) or {}
@@ -708,6 +736,7 @@ def sync_result_from_split_state(result, state, split_plan):
         if _split_part_is_completed(part_state):
             completed_part_count += 1
             result.success_count += len(part_plan.get("items", []))
+            upload_total_bytes += _part_upload_size_bytes(part_state)
 
         if part_state.get("youtube_url"):
             result.youtube_urls.append(part_state["youtube_url"])
@@ -730,6 +759,7 @@ def sync_result_from_split_state(result, state, split_plan):
     result.merged_audio_path = latest_audio_path
     result.video_path = latest_video_path
     result.completed_part_count = progress["completed_part_count"]
+    result.upload_total_bytes = upload_total_bytes
     result.playlist_required = playlist_required
     result.playlist_completed = playlist_completed
     result.pending_resume = not progress["fully_completed"]
@@ -988,6 +1018,8 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
                 if not ok_vid:
                     raise RuntimeError("分片 MP4 封装失败")
             part_state["video_path"] = video_path
+            # 文件大小在此刻落库：任务结束后中间文件会被清理，事后无法再 stat
+            part_state["video_size_bytes"] = _safe_local_file_size_bytes(video_path)
 
         if enable_upload and channel:
             part_state["last_stage"] = "upload_youtube"
@@ -1741,6 +1773,9 @@ def finalize_book_result(result, book_dir, book_record=None):
     else:
         result.audio_ready = bool(result.merged_audio_path and os.path.exists(result.merged_audio_path))
         result.video_ready = bool(result.video_path and os.path.exists(result.video_path))
+        if result.video_ready:
+            # 单本模式的上传文件即这一个 MP4，清理中间文件前先记录字节数
+            result.upload_total_bytes = _safe_local_file_size_bytes(result.video_path)
         result.upload_ready = bool(result.youtube_url)
 
         required_stages = [result.audio_ready]

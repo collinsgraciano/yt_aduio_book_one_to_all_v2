@@ -706,10 +706,40 @@ def _serialize_failed_split_parts(result) -> list[dict]:
     return failed_parts
 
 
+def _upload_size_mb(size_bytes: int) -> float:
+    try:
+        return round(float(size_bytes or 0) / (1024 * 1024), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _serialize_split_upload_sizes(result) -> list[dict]:
+    """输出每个分片的视频文件大小明细（字节 + MB），便于核对上传流量。"""
+    items = []
+    for item in (getattr(result, "part_results", None) or []):
+        if not isinstance(item, dict):
+            continue
+        try:
+            size_bytes = int(item.get("video_size_bytes") or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        items.append(
+            {
+                "part_index": item.get("part_index"),
+                "status": item.get("status") or "",
+                "video_size_bytes": size_bytes,
+                "video_size_mb": _upload_size_mb(size_bytes),
+                "youtube_url": item.get("youtube_url") or "",
+            }
+        )
+    return items
+
+
 def _build_pipeline_failure_result(result, book_id: str, book_name: str, duration: int) -> dict:
     part_count = int(getattr(result, "part_count", 1) or 1)
     completed_part_count = int(getattr(result, "completed_part_count", 0) or 0)
     is_split = bool(getattr(result, "split_mode", False)) or part_count > 1
+    upload_total_bytes = int(getattr(result, "upload_total_bytes", 0) or 0)
     return {
         "book_id": book_id,
         "book_name": book_name,
@@ -719,6 +749,9 @@ def _build_pipeline_failure_result(result, book_id: str, book_name: str, duratio
         "pending_resume": bool(getattr(result, "pending_resume", False)),
         "part_count": part_count,
         "completed_part_count": completed_part_count,
+        "upload_total_bytes": upload_total_bytes,
+        "upload_total_mb": _upload_size_mb(upload_total_bytes),
+        "part_upload_sizes": _serialize_split_upload_sizes(result) if is_split else [],
         "youtube_url": getattr(result, "youtube_url", "") or "",
         "audio_ready": bool(getattr(result, "audio_ready", False)),
         "video_ready": bool(getattr(result, "video_ready", False)),
@@ -799,6 +832,7 @@ def _pipeline_process_one_job(job: dict) -> tuple[str, dict, str]:
             # 仅在整本书所有必需阶段（含全部分片上传与播放列表）真正完成后才写 PROJECT_FLAG
             _finalize_project_flag(book_record, result, book_name, project_flag)
             # 注意：不修改 book_status，它只反映 TG 章节状态，与 YouTube 上传无关
+            upload_total_bytes = int(getattr(result, "upload_total_bytes", 0) or 0)
             result_dict = {
                 "success": True,
                 "pending_resume": False,
@@ -810,6 +844,9 @@ def _pipeline_process_one_job(job: dict) -> tuple[str, dict, str]:
                 "schedule_reason": getattr(result, "youtube_schedule_reason", ""),
                 "part_count": int(getattr(result, "part_count", 1) or 1),
                 "completed_part_count": int(getattr(result, "completed_part_count", 0) or 0),
+                "upload_total_bytes": upload_total_bytes,
+                "upload_total_mb": _upload_size_mb(upload_total_bytes),
+                "part_upload_sizes": _serialize_split_upload_sizes(result),
                 "duration_seconds": duration,
             }
             _pipeline_current_progress = f"完成: {book_name} → {youtube_url}"

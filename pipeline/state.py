@@ -829,6 +829,7 @@ def initialize_split_processing_state(book_record, book_dir, chapters_sorted, sp
                 "last_stage": previous.get("last_stage", ""),
                 "audio_path": previous.get("audio_path", ""),
                 "video_path": previous.get("video_path", ""),
+                "video_size_bytes": int(previous.get("video_size_bytes", 0) or 0),
                 "video_id": previous.get("video_id", ""),
                 "uploaded_at": previous.get("uploaded_at", ""),
                 "publish_at": previous.get("publish_at", ""),
