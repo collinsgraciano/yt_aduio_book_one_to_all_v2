@@ -147,7 +147,11 @@ def generate_video(audio_path, image_path, output_path, resolution="1080p"):
         log.error("无法生成视频：封面文件不存在 %s", image_path)
         return False
 
-    log.info("开始通过 FFmpeg 封装 MP4 视频...")
+    _enc = cfg.video_encode_options()
+    log.info(
+        "开始通过 FFmpeg 封装 MP4 视频... (分辨率=%s, preset=%s, crf=%s, gop=%s, 音频码率=%sk)",
+        resolution, _enc["preset"], _enc["crf"], _enc["keyint"], cfg.audio_bitrate_kbps(),
+    )
 
     target_size_map = {"720p": (1280, 720), "1080p": (1920, 1080), "1440p": (2560, 1440), "4k": (3840, 2160)}
     target_res = target_size_map.get(str(resolution).lower(), (1920, 1080))
@@ -184,6 +188,8 @@ def generate_video(audio_path, image_path, output_path, resolution="1080p"):
 
     res_to_scale = {"720p": "1280:720", "1080p": "1920:1080", "1440p": "2560:1440", "4k": "3840:2160"}
     scale_vf = res_to_scale.get(str(resolution).lower(), "1920:1080")
+    encode_opts = cfg.video_encode_options()
+    audio_bitrate_arg = f"{cfg.audio_bitrate_kbps()}k"
 
     base_cmd = [
         "ffmpeg", "-y",
@@ -193,14 +199,16 @@ def generate_video(audio_path, image_path, output_path, resolution="1080p"):
         "-i", audio_path,
         "-vf", f"scale={scale_vf}:force_original_aspect_ratio=decrease,pad={scale_vf}:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
         "-c:v", "libx264",
-        "-preset", "ultrafast",
+        "-preset", encode_opts["preset"],
+        "-crf", str(encode_opts["crf"]),
+        "-g", str(encode_opts["keyint"]),
         "-tune", "stillimage",
         "-shortest",
     ]
 
     attempts = [
         ("copy-audio", ["-c:a", "copy"]),
-        ("aac-fallback", ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]),
+        ("aac-fallback", ["-c:a", "aac", "-b:a", audio_bitrate_arg, "-movflags", "+faststart"]),
     ]
 
     last_error = ""

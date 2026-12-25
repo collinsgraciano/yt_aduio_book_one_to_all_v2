@@ -158,6 +158,12 @@ DEFAULT_RUNTIME_CONFIG = {
     "APPEND_TAGS_TO_DESC": True,
     "ENABLE_VIDEO_GENERATION": True,
     "VIDEO_RESOLUTION": "1080p",
+    # 上传体积优化：源音频约 124kbps，192k 输出属无效膨胀；96k 可省约一半上传流量
+    "AUDIO_BITRATE_KBPS": 96,
+    # 视频流编码（静态封面 + 音频）：veryfast + crf23 + 600s 关键帧间隔，视频流约为 ultrafast 的 1/5
+    "VIDEO_X264_PRESET": "veryfast",
+    "VIDEO_X264_CRF": 23,
+    "VIDEO_KEYFRAME_INTERVAL": 600,
     "LOCAL_MUSIC_DIR": "/data/music",
     "ENABLE_BGM_MIX": True,
     "MUSIC_DIR": "/data/music",
@@ -251,6 +257,52 @@ def relay_headers() -> dict:
     return {"X-Relay-Key": key} if key else {}
 
 
+# 音频码率允许范围（kbps）：32 为语音下限，320 为 mp3 上限
+AUDIO_BITRATE_KBPS_MIN = 32
+AUDIO_BITRATE_KBPS_MAX = 320
+
+
+def audio_bitrate_kbps() -> int:
+    """最终音频输出码率（kbps），读取 AUDIO_BITRATE_KBPS 并夹到 32~320，异常回退 96。
+
+    所有会写进最终上传文件的音频编码（BGM 混音、DeepFilter 降噪回写、封装 AAC 回退）
+    统一调用本函数，避免各处硬编码 192k 造成上传体积膨胀。
+    """
+    try:
+        value = int(get_config("AUDIO_BITRATE_KBPS", 96) or 96)
+    except (TypeError, ValueError):
+        value = 96
+    return max(AUDIO_BITRATE_KBPS_MIN, min(AUDIO_BITRATE_KBPS_MAX, value))
+
+
+# x264 预设允许值（与 ffmpeg -preset 取值一致，按编码速度从快到慢排列）
+VIDEO_X264_PRESETS = (
+    "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow",
+)
+
+
+def video_encode_options() -> dict:
+    """视频流编码参数：preset / crf / 关键帧间隔（秒，1fps 下即帧数）。
+
+    读取 VIDEO_X264_PRESET / VIDEO_X264_CRF / VIDEO_KEYFRAME_INTERVAL，
+    非法值回退默认 veryfast / 23 / 600，保证 ffmpeg 命令行始终合法。
+    """
+    preset = str(get_config("VIDEO_X264_PRESET", "veryfast") or "veryfast").strip().lower()
+    if preset not in VIDEO_X264_PRESETS:
+        preset = "veryfast"
+    try:
+        crf = int(get_config("VIDEO_X264_CRF", 23) or 23)
+    except (TypeError, ValueError):
+        crf = 23
+    crf = max(16, min(32, crf))
+    try:
+        keyint = int(get_config("VIDEO_KEYFRAME_INTERVAL", 600) or 600)
+    except (TypeError, ValueError):
+        keyint = 600
+    keyint = max(1, min(3600, keyint))
+    return {"preset": preset, "crf": crf, "keyint": keyint}
+
+
 # ---------------------------------------------------------------------------
 # 模块级占位：apply_runtime_config() 会把这些键写进本模块 globals。
 # 此处显式声明一份，保证：
@@ -316,6 +368,10 @@ APPEND_TAGS_TO_TITLE = False
 APPEND_TAGS_TO_DESC = True
 ENABLE_VIDEO_GENERATION = True
 VIDEO_RESOLUTION = "1080p"
+AUDIO_BITRATE_KBPS = 96
+VIDEO_X264_PRESET = "veryfast"
+VIDEO_X264_CRF = 23
+VIDEO_KEYFRAME_INTERVAL = 600
 LOCAL_MUSIC_DIR = "/data/music"
 ENABLE_BGM_MIX = True
 MUSIC_DIR = "/data/music"

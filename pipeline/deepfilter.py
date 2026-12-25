@@ -253,9 +253,9 @@ def denoise_audio_keep_format(audio_path: str, output_path: str = "", segment_wo
         else:
             cmd = ["ffmpeg", "-y", "-i", temp_wav]
             if target.suffix.lower() == ".mp3":
-                cmd += ["-codec:a", "libmp3lame", "-b:a", "192k"]
+                cmd += ["-codec:a", "libmp3lame", "-b:a", f"{cfg.audio_bitrate_kbps()}k"]
             elif target.suffix.lower() in {".m4a", ".aac"}:
-                cmd += ["-codec:a", "aac", "-b:a", "192k"]
+                cmd += ["-codec:a", "aac", "-b:a", f"{cfg.audio_bitrate_kbps()}k"]
             elif target.suffix.lower() == ".flac":
                 cmd += ["-codec:a", "flac"]
             elif target.suffix.lower() == ".ogg":

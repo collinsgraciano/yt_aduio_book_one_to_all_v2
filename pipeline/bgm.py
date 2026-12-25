@@ -591,7 +591,7 @@ def mix_with_bgm(
         gc.collect()
         load_music_segment_cached.cache_clear()
 
-        mixed.export(output_path, format="mp3", bitrate="192k")
+        mixed.export(output_path, format="mp3", bitrate=f"{cfg.audio_bitrate_kbps()}k")
         del mixed
         gc.collect()
         if narr_temp_path:
@@ -682,7 +682,7 @@ def _ffmpeg_overlay(
             "-i", bgm_temp_path,
             "-filter_complex", filter_complex,
             "-c:a", "libmp3lame",
-            "-b:a", "192k",
+            "-b:a", f"{cfg.audio_bitrate_kbps()}k",
             output_path,
         ]
         result = subprocess.run(
