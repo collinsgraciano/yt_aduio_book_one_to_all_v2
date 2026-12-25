@@ -7,6 +7,7 @@
   4. state       → 断点续跑状态管理
   5. audio       → 音频下载/合并/时长
   5.5 tg_audio   → Telegram 音频缓存下载
+  5.6 hf_audio   → Hugging Face 数据集音频缓存下载（三级取源·第一级）
   6. deepfilter  → 模块级 if ENABLE_DEEPFILTER: setup_deep_filter()
   7. bgm         → 信号处理（numpy/scipy）
   8. cover       → AI 封面（统一 AI 客户端 ai_client）
@@ -25,6 +26,7 @@ from . import db
 from . import state
 from . import audio
 from . import tg_audio
+from . import hf_audio
 from . import deepfilter
 from . import bgm
 from . import cover

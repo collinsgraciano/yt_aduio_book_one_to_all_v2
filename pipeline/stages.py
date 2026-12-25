@@ -13,9 +13,11 @@ from .runtime import log
 
 
 def preset_tg_cached_denoised(chapter_items, chapter_paths, tg_cached_indices, denoised_targets):
-    """将 TG 缓存章节（已降噪）提前复制到 denoised 目录，DeepFilter 会自动跳过已存在文件。
+    """将音频缓存章节（HF 数据集 / TG 缓存，均已是降噪音频）提前复制到 denoised 目录，
+    DeepFilter 会自动跳过已存在文件。
 
     在 process_standard_book 和 process_split_part 中完全一致的逻辑，提取为共享函数。
+    参数名沿用历史命名（tg_cached_indices 现为「命中缓存」的 source_index 集合）。
     """
     if not tg_cached_indices:
         return
@@ -26,4 +28,4 @@ def preset_tg_cached_denoised(chapter_items, chapter_paths, tg_cached_indices, d
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if not os.path.exists(dst) or os.path.getsize(dst) == 0:
                 shutil.copy2(src, dst)
-                log.info("[TG缓存] 已预置降噪文件: %s", os.path.basename(dst))
+                log.info("[音频缓存] 已预置降噪文件: %s", os.path.basename(dst))

@@ -372,6 +372,12 @@ async def page_test_tg_download(request: Request):
     return templates.TemplateResponse("tg_download_test.html", {"request": request})
 
 
+@app.get("/tests/hf-audio", response_class=HTMLResponse)
+async def page_test_hf_audio(request: Request):
+    """HF 音频缓存测试。"""
+    return templates.TemplateResponse("hf_audio_test.html", {"request": request})
+
+
 @app.get("/tests/bgm", response_class=HTMLResponse)
 async def page_test_bgm(request: Request):
     """BGM 混音测试。"""

@@ -446,18 +446,23 @@ def generate_youtube_timestamps(chapters_data, chapter_audio_paths=None):
 # ============================================================================
 
 def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map=None):
-    """批量下载章节音频，支持 Telegram 缓存回退。
+    """批量下载章节音频（三级取源）。
+
+    取源顺序（任一级失败自动降级到下一级）：
+      1. HF 数据集缓存（ENABLE_HF_AUDIO_CACHE / HF_AUDIO_REPO，已降噪音频直链）→ 跳过 DeepFilter
+      2. Telegram 缓存（audiobook_chapters.telegram_file_id，已降噪音频）→ 跳过 DeepFilter
+      3. 掌阅原始直链（后续由 DeepFilter 降噪）
 
     参数:
-        chapter_items: 章节列表，每项含 source_index / chapter / title
+        chapter_items: 章节列表，每项含 source_index / chapter / title（可选 chapter_id）
         chapters_dir: 下载目录
-        book_id: 书籍ID（用于查询 TG 缓存）
+        book_id: 书籍ID（用于查询缓存）
         tg_cache_map: 预取的 {audio_url: telegram_file_id} 映射；
                       若为 None 且 book_id 非空，则自动查询
 
-    返回: (chapter_paths, tg_cached_indices)
+    返回: (chapter_paths, cached_indices)
         chapter_paths: 成功下载的文件路径列表（按 source_index 排序）
-        tg_cached_indices: 从 TG 缓存下载的 source_index 集合（已降噪，可跳过 DeepFilter）
+        cached_indices: 命中音频缓存（HF 或 TG，均已降噪）的 source_index 集合
     """
     if not chapter_items:
         return [], set()
@@ -471,6 +476,10 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
 
     # 延迟导入避免循环依赖
     from .tg_audio import fetch_tg_cache_map, download_audio_from_telegram
+    from .hf_audio import _is_hf_cache_enabled, download_audio_from_hf
+
+    hf_cache_enabled = bool(book_id) and _is_hf_cache_enabled()
+    hf_max_retries = max(1, int(getattr(cfg, "MAX_RETRIES", 3) or 3))
 
     # 自动查询 TG 缓存（如果未传入且 book_id 有效）
     if tg_cache_map is None and book_id:
@@ -481,8 +490,10 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
 
     def dl_one(item):
         cfg.adopt_thread_snapshot(job_config_snapshot)
-        mp3_url = item["chapter"].get("mp3Url", "")
+        chapter = item.get("chapter") or {}
+        mp3_url = chapter.get("mp3Url", "")
         title = item.get("title") or f"chapter_{item['source_index']:04d}"
+        chapter_id = item.get("chapter_id") or chapter.get("id") or item["source_index"]
         if not mp3_url:
             return {
                 "source_index": item["source_index"],
@@ -491,14 +502,39 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
                 "attempts": 0,
                 "elapsed_seconds": 0.0,
                 "error": "章节缺少 mp3Url",
+                "from_cache": "",
                 "from_tg": False,
             }
 
         path = os.path.join(chapters_dir, f"{item['source_index']:04d}_{sanitize_filename(title)}.mp3")
 
-        # 检查 TG 缓存：如果该章节的 mp3Url 在缓存映射中，从 Telegram 下载已降噪音频
-        # tg_cache_map 的值现在是 dict: {file_id, bot_id, bot_user_id}
-        # 兼容旧格式（纯 file_id 字符串）
+        # ── 一级：HF 数据集缓存（已降噪音频，直连、可并发、无 20MB 限制）──
+        hf_error = ""
+        if hf_cache_enabled:
+            hf_result = download_audio_from_hf(book_id, chapter_id, path, max_retries=hf_max_retries)
+            if hf_result.get("ok"):
+                log.info(
+                    "[HF缓存] 章节 %s 命中 HF 缓存（%s/%s，%dKB），跳过原始下载与 DeepFilter",
+                    title, book_id, chapter_id, hf_result.get("file_size", 0) // 1024,
+                )
+                return {
+                    "source_index": item["source_index"],
+                    "title": title,
+                    "path": path,
+                    "attempts": 1,
+                    "elapsed_seconds": 0.0,
+                    "error": "",
+                    "from_cache": "hf",
+                    "from_tg": False,
+                }
+            if hf_result.get("not_found"):
+                log.info("[HF缓存] 章节 %s 未命中 HF 缓存（%s/%s），回退 TG 缓存/掌阅直链", title, book_id, chapter_id)
+            else:
+                hf_error = hf_result.get("error", "") or "HF 下载失败"
+                log.warning("[HF缓存] 章节 %s 下载失败（%s/%s）: %s，回退 TG 缓存/掌阅直链", title, book_id, chapter_id, hf_error)
+
+        # ── 二级：Telegram 缓存（已降噪音频；tg_cache_map 值兼容 dict / 纯 file_id 字符串）──
+        tg_error = ""
         tg_cache_info = tg_cache_map.get(mp3_url)
         if tg_cache_info:
             if isinstance(tg_cache_info, dict):
@@ -519,32 +555,46 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
                     tg_file_id, path, max_retries=3,
                     bot_id=tg_bot_id, bot_user_id=tg_bot_user_id,
                 )
-                return {
-                    "source_index": item["source_index"],
-                    "title": title,
-                    "path": path if tg_result["ok"] else None,
-                    "attempts": 1,
-                    "elapsed_seconds": 0.0,
-                    "error": tg_result["error"],
-                    "from_tg": True,
-                }
+                if tg_result["ok"]:
+                    return {
+                        "source_index": item["source_index"],
+                        "title": title,
+                        "path": path,
+                        "attempts": 1,
+                        "elapsed_seconds": 0.0,
+                        "error": "",
+                        "from_cache": "tg",
+                        "from_tg": True,
+                    }
+                tg_error = tg_result.get("error", "") or "TG 下载失败"
+                log.warning("[TG缓存] 章节 %s 下载失败: %s，回退掌阅直链 + DeepFilter", title, tg_error)
 
-        # 常规下载
+        # ── 三级：掌阅原始直链（后续由 DeepFilter 降噪）──
         result = download_audio_file(mp3_url, path, timeout_seconds=300)
         time.sleep(request_delay)
+        error = "" if result["ok"] else result["error"]
+        if not result["ok"]:
+            prev_errors = []
+            if hf_error:
+                prev_errors.append(f"HF: {hf_error}")
+            if tg_error:
+                prev_errors.append(f"TG: {tg_error}")
+            if prev_errors:
+                error = f"{error}（前级失败: {'; '.join(prev_errors)}）"
         return {
             "source_index": item["source_index"],
             "title": title,
             "path": path if result["ok"] else None,
             "attempts": result["attempts"],
             "elapsed_seconds": result["elapsed_seconds"],
-            "error": result["error"],
+            "error": error,
+            "from_cache": "direct" if result["ok"] else "",
             "from_tg": False,
         }
 
     download_workers = int(getattr(cfg, "DOWNLOAD_WORKERS", 4))
     paths_map = {}
-    tg_cached_map = {}  # source_index -> bool (是否从 TG 缓存下载)
+    cache_result_map = {}  # source_index -> "hf" | "tg" | "direct" | ""
     failures = {}
     total = len(chapter_items)
 
@@ -591,7 +641,7 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
                         result = future.result()
                         idx = result["source_index"]
                         paths_map[idx] = result["path"]
-                        tg_cached_map[idx] = result.get("from_tg", False)
+                        cache_result_map[idx] = result.get("from_cache", "")
                         if not result["path"]:
                             failures[idx] = result
                         progress.update(1)
@@ -614,7 +664,7 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
 
     ordered_indexes = [item["source_index"] for item in chapter_items]
     chapter_paths = [paths_map[idx] for idx in ordered_indexes if paths_map.get(idx)]
-    tg_cached_indices = {idx for idx in ordered_indexes if tg_cached_map.get(idx)}
+    cached_indices = {idx for idx in ordered_indexes if cache_result_map.get(idx) in ("hf", "tg")}
 
     if len(chapter_paths) != len(ordered_indexes):
         missing_details = []
@@ -631,10 +681,15 @@ def download_chapter_items(chapter_items, chapters_dir, book_id="", tg_cache_map
                 missing_details.append(f"{idx:04d}_未知章节(未返回结果)")
         raise RuntimeError(f"章节下载不完整，失败章节: {'; '.join(missing_details)}")
 
-    if tg_cached_indices:
-        log.info("[TG缓存] %d/%d 个章节从 TG 缓存下载（跳过 DeepFilter）", len(tg_cached_indices), total)
+    if cached_indices:
+        hf_count = sum(1 for idx in ordered_indexes if cache_result_map.get(idx) == "hf")
+        tg_count = sum(1 for idx in ordered_indexes if cache_result_map.get(idx) == "tg")
+        log.info(
+            "[音频缓存] %d/%d 个章节命中缓存（已降噪，跳过 DeepFilter）：HF %d / TG %d",
+            len(cached_indices), total, hf_count, tg_count,
+        )
 
-    return chapter_paths, tg_cached_indices
+    return chapter_paths, cached_indices
 
 
 # ============================================================================

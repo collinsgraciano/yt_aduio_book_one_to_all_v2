@@ -1,3 +1,5 @@
+import traceback
+
 from ._test_shared import (
     router, logger, _acquire_pipeline_lock, _build_test_config,
     _release_pipeline_lock, _capture_logs, _logs_text,

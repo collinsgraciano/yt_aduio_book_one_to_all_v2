@@ -29,6 +29,12 @@ class TgDownloadTestRequest(BaseModel):
     do_download: bool = False  # 是否实际下载文件（getFile 验证之外）
 
 
+class HfAudioTestRequest(BaseModel):
+    book_id: str = ""
+    chapter_id: str = ""
+    do_download: bool = False  # 是否实际下载文件（只验证可访问性之外）
+
+
 class BgmDownloadRequest(BaseModel):
     count: int = 1       # 下载几个章节
     book_id: str = ""    # 指定书籍 ID（留空随机）

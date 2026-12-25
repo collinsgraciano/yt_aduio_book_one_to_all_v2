@@ -191,6 +191,13 @@ DEFAULT_RUNTIME_CONFIG = {
     "ONLY_TG_CACHED_BOOKS": False,
     "TG_SERIAL_DOWNLOAD": True,
     "TG_DOWNLOAD_INTERVAL_SECONDS": 5,
+    # HF 音频缓存（三级取源第一级）：公开 dataset 镜像 TG 已降噪缓存，
+    # key 布局 audio/<book_id>/<chapter_id>.mp3，直链匿名可下、支持 Range
+    "ENABLE_HF_AUDIO_CACHE": True,
+    "HF_AUDIO_REPO": "PeterllTaylor/tg-aduio",
+    "HF_AUDIO_REVISION": "main",
+    "HF_AUDIO_TOKEN": "",
+    "HF_AUDIO_TIMEOUT_SECONDS": 300,
     # VPS 中继地址（HF Worker 外包模式专用，本机自跑留空）
     # TELEGRAM_API_BASE: HF 无法直连 api.telegram.org，经 VPS /tg-api/ 代理
     # YOUTUBE_OAUTH_BASE: HF 不持有 YouTube refresh_token，经 VPS /yt-api/<channel>/token 获取短期 access_token 后直连 YouTube 上传
@@ -398,6 +405,11 @@ ENABLE_TG_AUDIO_CACHE = True
 ONLY_TG_CACHED_BOOKS = False
 TG_SERIAL_DOWNLOAD = True
 TG_DOWNLOAD_INTERVAL_SECONDS = 5
+ENABLE_HF_AUDIO_CACHE = True
+HF_AUDIO_REPO = "PeterllTaylor/tg-aduio"
+HF_AUDIO_REVISION = "main"
+HF_AUDIO_TOKEN = ""
+HF_AUDIO_TIMEOUT_SECONDS = 300
 TELEGRAM_API_BASE = ""
 YOUTUBE_OAUTH_BASE = ""
 RELAY_API_KEY = ""

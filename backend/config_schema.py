@@ -412,6 +412,34 @@ CONFIG_SCHEMA: dict[str, dict] = {
         "global": True,
     },
 
+    # ═══ 🤗 HF 音频缓存（三级取源·第一级） ═══
+    "ENABLE_HF_AUDIO_CACHE": {
+        "type": "bool", "category": "🤗 HF 音频缓存", "label": "启用HF音频缓存",
+        "default": True,
+        "description": "三级取源第一级：优先从 Hugging Face 数据集直链下载已降噪章节音频（跳过原始下载与 DeepFilter）；未命中或失败自动回退 TG 缓存 → 掌阅直链",
+        "global": True,
+    },
+    "HF_AUDIO_REPO": {
+        "type": "str", "category": "🤗 HF 音频缓存", "label": "HF 数据集仓库",
+        "default": "PeterllTaylor/tg-aduio", "global": True,
+        "description": "音频缓存所在 Hugging Face dataset 仓库（key 布局 audio/<book_id>/<chapter_id>.mp3，与 audiobook_chapters 表一一对应）",
+    },
+    "HF_AUDIO_REVISION": {
+        "type": "str", "category": "🤗 HF 音频缓存", "label": "HF 分支/版本",
+        "default": "main", "global": True,
+        "description": "数据集 revision（分支、tag 或 commit SHA），默认 main",
+    },
+    "HF_AUDIO_TOKEN": {
+        "type": "str", "category": "🤗 HF 音频缓存", "label": "HF 只读 Token",
+        "default": "", "secret": True, "global": True,
+        "description": "可选。公开仓库匿名即可下载，留空即可；填写后以 Bearer 方式附带（更高限速或私有仓库需要）",
+    },
+    "HF_AUDIO_TIMEOUT_SECONDS": {
+        "type": "int", "category": "🤗 HF 音频缓存", "label": "下载超时(秒)",
+        "default": 300, "min": 10, "max": 1800, "global": True,
+        "description": "单次 HF 章节音频下载的读取超时（秒），超时/断流后按断点续传重试",
+    },
+
     # ── 本地化 ──
     "YOUTUBE_DEFAULT_LANGUAGE": {
         "type": "str", "category": "📺 YouTube 上传", "label": "默认语言",

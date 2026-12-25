@@ -790,6 +790,7 @@ def _pipeline_process_one_job(job: dict) -> tuple[str, dict, str]:
     config["QUIET_RUNTIME_OUTPUT"] = False
     config.setdefault("ONLY_TG_CACHED_BOOKS", True)
     config.setdefault("ENABLE_TG_AUDIO_CACHE", True)
+    config.setdefault("ENABLE_HF_AUDIO_CACHE", True)
 
     # 合并定时任务的自定义配置覆盖（来自 hf_jobs.params）
     job_params = job.get("params")
