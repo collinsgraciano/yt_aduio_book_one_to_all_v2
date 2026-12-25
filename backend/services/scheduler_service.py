@@ -215,6 +215,45 @@ def _compute_next_run_on_enable(task: dict, from_time: datetime | None = None) -
     return compute_next_run(task, from_time=from_time)
 
 
+def _day_bounds(now: datetime, tz_offset_minutes: int | None = None) -> tuple[datetime, datetime]:
+    """返回 now 所在自然日的 [今天 00:00, 明天 00:00)（UTC）。
+
+    tz_offset_minutes 为调用方（浏览器）时区偏移分钟数（东八区 = 480）；不传时用服务器本地时区。
+    """
+    if tz_offset_minutes is None:
+        tz = _local_tz()
+    else:
+        offset = max(-12 * 60, min(14 * 60, int(tz_offset_minutes)))
+        tz = timezone(timedelta(minutes=offset))
+    now_local = now.astimezone(tz)
+    today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow_start = today_start + timedelta(days=1)
+    return today_start.astimezone(timezone.utc), tomorrow_start.astimezone(timezone.utc)
+
+
+def compute_skip_today_next_run(task: dict, now: datetime | None = None,
+                                tz_offset_minutes: int | None = None) -> datetime:
+    """计算「跳过今天」后的下次执行时间（UTC）。
+
+    - daily_random：按「当前时刻 + 24 小时 ± 随机错峰」排下一次（约 24 小时后、落在明天）；
+      极端情况下（刚过当地 0 点的半小时内）若仍落在今天，则顺延到明天 00:00–01:00 之间。
+    - cron：从今天结束起算，取明天（或更晚）的第一个 Cron 触发点，跳过今天剩余触发。
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    _, tomorrow_start = _day_bounds(now, tz_offset_minutes)
+    mode = normalize_schedule_mode(task.get("schedule_mode"))
+    if mode == SCHEDULE_MODE_DAILY_RANDOM:
+        candidate = _interval_next_run(now)
+        if candidate >= tomorrow_start:
+            return candidate
+        return tomorrow_start + timedelta(minutes=_rand.randint(0, 60))
+    return _calc_next_run((task.get("cron_expr") or "").strip(),
+                          from_time=tomorrow_start - timedelta(seconds=1))
+
+
 def _normalize_schedule_inputs(schedule_mode, cron_expr, random_start, random_end) -> dict:
     """校验并规范化调度规则字段；cron 模式清空随机窗口，random 模式清空 cron_expr。"""
     mode = normalize_schedule_mode(schedule_mode)
@@ -656,6 +695,81 @@ def set_scheduled_task_enabled(schedule_id: int, enabled: bool) -> dict:
     logger.info("定时任务 %s 批量%s", schedule_id, "启用" if enabled else "禁用")
     return {"schedule_id": schedule_id, "changed": True, "task": fetch_one(
         sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"), (schedule_id,))}
+
+
+def skip_scheduled_task_today(schedule_id: int, tz_offset_minutes: int | None = None,
+                              now: datetime | None = None) -> dict:
+    """跳过该任务今天的定时执行：把下次执行顺延到明天，今天不再自动执行。
+
+    适用于「用立即执行测试过，不想今天再自动执行一次」的场景：
+    - 已禁用或下次执行本来就不在今天 → changed=False，不改库；
+    - daily_random → 当前时刻 + 24 小时 ± 随机错峰；cron → 明天第一个触发点。
+    """
+    now = now or datetime.now(timezone.utc)
+    existing = fetch_one(
+        sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"),
+        (schedule_id,),
+    )
+    if not existing:
+        raise ValueError(f"定时任务 {schedule_id} 不存在")
+    if not existing.get("is_enabled"):
+        return {
+            "schedule_id": schedule_id, "changed": False, "next_run_at": existing.get("next_run_at"),
+            "task": existing,
+            "message": "任务已禁用，无需跳过（启用后会重新安排下次执行时间）",
+        }
+    next_run = existing.get("next_run_at")
+    if next_run is not None and next_run.tzinfo is None:
+        next_run = next_run.replace(tzinfo=timezone.utc)
+    today_start, tomorrow_start = _day_bounds(now, tz_offset_minutes)
+    if next_run is None or next_run < today_start or next_run >= tomorrow_start:
+        return {
+            "schedule_id": schedule_id, "changed": False, "next_run_at": existing.get("next_run_at"),
+            "task": existing,
+            "message": "下次执行已不在今天，无需跳过",
+        }
+    new_next = compute_skip_today_next_run(existing, now=now, tz_offset_minutes=tz_offset_minutes)
+    execute(
+        sql.SQL("UPDATE public.scheduled_tasks SET next_run_at = %s, updated_at = now() WHERE schedule_id = %s"),
+        (new_next, schedule_id),
+    )
+    logger.info("定时任务 %s 跳过今天：next_run_at %s → %s", schedule_id, next_run, new_next)
+    task = fetch_one(
+        sql.SQL("SELECT * FROM public.scheduled_tasks WHERE schedule_id = %s"),
+        (schedule_id,),
+    )
+    return {
+        "schedule_id": schedule_id, "changed": True, "next_run_at": new_next,
+        "task": task, "message": "已跳过今天，下次执行已顺延到明天",
+    }
+
+
+def batch_skip_scheduled_tasks_today(schedule_ids: list[int],
+                                     tz_offset_minutes: int | None = None) -> dict:
+    """批量跳过今天的定时执行（逐条处理，已禁用/下次不在今天的计入 skipped）。"""
+    now = datetime.now(timezone.utc)
+    updated = skipped = 0
+    results = []
+    for sid in schedule_ids:
+        try:
+            r = skip_scheduled_task_today(sid, tz_offset_minutes=tz_offset_minutes, now=now)
+            changed = bool(r.get("changed"))
+            if changed:
+                updated += 1
+            else:
+                skipped += 1
+            results.append({
+                "schedule_id": sid,
+                "changed": changed,
+                "next_run_at": r.get("next_run_at"),
+                "message": r.get("message") or "",
+                "task": r.get("task"),
+            })
+        except ValueError as e:
+            skipped += 1
+            results.append({"schedule_id": sid, "changed": False, "message": str(e)})
+    logger.info("批量跳过今天定时任务: 顺延 %d, 跳过 %d / 共 %d", updated, skipped, len(schedule_ids))
+    return {"updated": updated, "skipped": skipped, "total": len(schedule_ids), "results": results}
 
 
 def batch_set_scheduled_tasks_enabled(schedule_ids: list[int], enabled: bool) -> dict:

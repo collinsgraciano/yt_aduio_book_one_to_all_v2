@@ -278,6 +278,22 @@ def run_scheduled_task_now(schedule_id: int):
         raise HTTPException(status_code=404, detail=str(e))
 
 
+class SkipTodayRequest(BaseModel):
+    # 前端浏览器时区偏移（分钟，东八区 = 480）；不传则按服务器本地时区判断「今天」
+    tz_offset_minutes: int | None = None
+
+
+@router.post("/{schedule_id}/skip-today")
+def skip_scheduled_task_today(schedule_id: int, body: SkipTodayRequest | None = None):
+    """跳过该任务今天的定时执行（下次执行顺延到明天）。"""
+    try:
+        result = scheduler_service.skip_scheduled_task_today(
+            schedule_id, tz_offset_minutes=body.tz_offset_minutes if body else None)
+        return {"ok": True, **result}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
 # ═══════════════════════════════════════════
 # 批量操作（M1）
 # ═══════════════════════════════════════════
@@ -323,6 +339,20 @@ def batch_run_scheduled_tasks_now(body: BatchScheduledIdsRequest):
     """批量立即执行定时任务（单次最多 20 个）。"""
     ids = _require_ids(body.schedule_ids)
     result = scheduler_service.batch_run_scheduled_tasks_now(ids)
+    return {"ok": True, **result}
+
+
+class BatchSkipTodayRequest(BaseModel):
+    schedule_ids: list[int]
+    tz_offset_minutes: int | None = None
+
+
+@router.post("/batch-skip-today")
+def batch_skip_scheduled_tasks_today(body: BatchSkipTodayRequest):
+    """批量跳过今天的定时执行（下次执行顺延到明天）。"""
+    ids = _require_ids(body.schedule_ids)
+    result = scheduler_service.batch_skip_scheduled_tasks_today(
+        ids, tz_offset_minutes=body.tz_offset_minutes)
     return {"ok": True, **result}
 
 

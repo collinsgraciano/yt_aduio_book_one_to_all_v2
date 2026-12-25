@@ -203,6 +203,90 @@ def test_set_enabled_uses_no_duplicate_schedule(monkeypatch):
     assert res2["changed"] is False and not captured
 
 
+def test_compute_skip_today_next_run_daily_random():
+    """跳过今天（daily_random）：下次 ≈ now + 24h ± 30min，且一定落在明天（按传入时区）。"""
+    task = {"schedule_mode": "daily_random", "random_start": "01:00", "random_end": "23:00"}
+    # 北京时间 2026-01-01 14:00（UTC 06:00）
+    now = datetime(2026, 1, 1, 6, 0, tzinfo=timezone.utc)
+    for _ in range(20):
+        nxt = ss.compute_skip_today_next_run(task, now=now, tz_offset_minutes=480)
+        delta = nxt - now
+        assert timedelta(hours=23, minutes=30) <= delta <= timedelta(hours=24, minutes=30)
+        # 明天（北京时间 2026-01-02 00:00 = UTC 2026-01-01 16:00）之后
+        assert nxt >= datetime(2026, 1, 1, 16, 0, tzinfo=timezone.utc)
+
+    # 边界：北京时间刚过 0:10（UTC 前一天 16:10），now+24h-30min 仍落在今天（北京时间 23:40）
+    now_edge = datetime(2025, 12, 31, 16, 10, tzinfo=timezone.utc)
+    tomorrow_start = datetime(2026, 1, 1, 16, 0, tzinfo=timezone.utc)  # 北京 2026-01-02 00:00
+    nxt_edge = ss.compute_skip_today_next_run(task, now=now_edge, tz_offset_minutes=480)
+    assert tomorrow_start <= nxt_edge <= tomorrow_start + timedelta(minutes=60)
+
+
+def test_compute_skip_today_next_run_cron():
+    """跳过今天（cron）：跳过今天剩余触发点，取明天（按传入时区）第一个触发点。"""
+    now = datetime(2026, 1, 1, 6, 0, tzinfo=timezone.utc)  # 北京 2026-01-01 14:00
+
+    # 每天 UTC 09:00（北京 17:00，今天还没到）→ 跳过后取明天 UTC 09:00
+    nxt = ss.compute_skip_today_next_run(
+        {"schedule_mode": "cron", "cron_expr": "0 9 * * *"}, now=now, tz_offset_minutes=480)
+    assert nxt == datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc)
+
+    # UTC 23:30（北京次日 07:30）→ 已属于明天，跳过后仍取今天 UTC 23:30（即北京明天 07:30）
+    nxt2 = ss.compute_skip_today_next_run(
+        {"schedule_mode": "cron", "cron_expr": "30 23 * * *"}, now=now, tz_offset_minutes=480)
+    assert nxt2 == datetime(2026, 1, 1, 23, 30, tzinfo=timezone.utc)
+
+    # 每天 UTC 00:00（北京 08:00）→ 跳过后取次日 UTC 00:00
+    nxt3 = ss.compute_skip_today_next_run(
+        {"schedule_mode": "cron", "cron_expr": "0 0 * * *"}, now=now, tz_offset_minutes=480)
+    assert nxt3 == datetime(2026, 1, 2, 0, 0, tzinfo=timezone.utc)
+
+
+def test_skip_scheduled_task_today(monkeypatch):
+    """skip_scheduled_task_today：仅当启用且下次执行在今天时才改排到明天。"""
+    now = datetime(2026, 1, 1, 6, 0, tzinfo=timezone.utc)  # 北京 2026-01-01 14:00
+    base_row = {
+        "schedule_id": 9, "is_enabled": True, "schedule_mode": "daily_random",
+        "random_start": "01:00", "random_end": "23:00",
+        "next_run_at": datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),  # 北京今天 20:00
+    }
+    captured = {}
+    row = dict(base_row)
+
+    def fake_fetch_one(statement, params=None):
+        return dict(row) if row else None
+
+    def fake_execute(statement, params=None):
+        captured["params"] = params
+        return 1
+
+    monkeypatch.setattr(ss, "fetch_one", fake_fetch_one)
+    monkeypatch.setattr(ss, "execute", fake_execute)
+
+    res = ss.skip_scheduled_task_today(9, tz_offset_minutes=480, now=now)
+    assert res["changed"] is True and res["schedule_id"] == 9
+    new_next, sid = captured["params"]
+    assert sid == 9
+    delta = new_next - now
+    assert timedelta(hours=23, minutes=30) <= delta <= timedelta(hours=24, minutes=30)
+
+    # 下次执行已不在今天（北京时间明天）→ 不改库
+    captured.clear()
+    row = {**base_row, "next_run_at": datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)}
+    res2 = ss.skip_scheduled_task_today(9, tz_offset_minutes=480, now=now)
+    assert res2["changed"] is False and not captured and "无需跳过" in res2["message"]
+
+    # 已禁用 → 不改库
+    row = {**base_row, "is_enabled": False}
+    res3 = ss.skip_scheduled_task_today(9, tz_offset_minutes=480, now=now)
+    assert res3["changed"] is False and not captured and "已禁用" in res3["message"]
+
+    # 任务不存在 → ValueError
+    row = None
+    with pytest.raises(ValueError):
+        ss.skip_scheduled_task_today(9, tz_offset_minutes=480, now=now)
+
+
 def test_build_auto_task_kwargs_from_template():
     template = {
         "name": "模板任务",

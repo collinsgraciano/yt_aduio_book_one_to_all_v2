@@ -167,6 +167,7 @@
                     <button class="btn btn-sm btn-outline-success" id="btn-sched-batch-enable" onclick="batchToggleScheduled(true)" title="启用选中任务（已启用的跳过，不重算下次时间）"><i class="bi bi-play-fill"></i> 启用</button>
                     <button class="btn btn-sm btn-outline-warning" id="btn-sched-batch-disable" onclick="batchToggleScheduled(false)" title="禁用选中任务（已禁用的跳过）"><i class="bi bi-pause-fill"></i> 禁用</button>
                     <button class="btn btn-sm btn-outline-primary" id="btn-sched-batch-run" onclick="batchRunScheduledNow()" title="立即投递一次（不影响各任务下次调度时间）"><i class="bi bi-lightning"></i> 立即执行</button>
+                    <button class="btn btn-sm btn-outline-dark" id="btn-sched-batch-skip-today" onclick="batchSkipScheduledToday()" title="跳过选中任务今天的自动执行（下次顺延到明天；适用于已用立即执行测试过的情况）"><i class="bi bi-skip-forward-fill"></i> 跳过今天</button>
                     <button class="btn btn-sm btn-outline-secondary" id="btn-sched-batch-clone" onclick="batchCloneScheduled()" title="复制选中任务（副本默认禁用）"><i class="bi bi-copy"></i> 克隆</button>
                     <button class="btn btn-sm btn-outline-secondary" id="btn-sched-batch-group" onclick="openBatchGroupModal()" title="批量修改分组"><i class="bi bi-tags"></i> 改分组</button>
                     <button class="btn btn-sm btn-outline-info" id="btn-sched-batch-overrides" onclick="openBatchOverridesModal()" title="批量修改运行配置覆盖"><i class="bi bi-sliders"></i> 改配置</button>
@@ -1125,6 +1126,8 @@ function renderScheduledTaskRows() {
                 lastResult = '<span class="text-muted">-</span>';
             }
             const isRandom = (t.schedule_mode || 'cron') === 'daily_random';
+            // 下次执行是否落在「今天」（浏览器本地时区，与后端 tz_offset_minutes 判断一致）
+            const canSkipToday = enabled && !!t.next_run_at && new Date(t.next_run_at).toDateString() === new Date().toDateString();
             const scheduleCell = isRandom
                 ? `<span class="badge bg-info-subtle text-info-emphasis border" title="约每 24 小时执行一次（本次执行时间 + 24 小时 ± 30 分钟随机错峰）；${escapeHtml(t.random_start)}–${escapeHtml(t.random_end)} 仅用于首次 / 长期停用恢复时随机打散"><i class="bi bi-shuffle"></i> 24h 随机错峰</span><br><small class="text-muted">错峰窗口 ${escapeHtml(t.random_start || '?')} – ${escapeHtml(t.random_end || '?')}</small>`
                 : `<code><small>${escapeHtml(t.cron_expr)}</small></code>`;
@@ -1150,6 +1153,9 @@ function renderScheduledTaskRows() {
                     </button>
                     <button class="btn btn-sm btn-outline-primary ms-1" onclick="runScheduledTaskNow(${t.schedule_id})" title="立即执行">
                         <i class="bi bi-lightning"></i>
+                    </button>
+                    <button class="btn btn-sm btn-outline-dark ms-1" onclick="skipScheduledToday(${t.schedule_id})" title="${canSkipToday ? '跳过今天（今天不再自动执行，下次执行顺延到明天）' : (enabled ? '下次执行不在今天，无需跳过' : '任务已禁用，无需跳过')}" ${canSkipToday ? '' : 'disabled'}>
+                        <i class="bi bi-skip-forward-fill"></i>
                     </button>
                     <button class="btn btn-sm btn-outline-danger ms-1" onclick="deleteScheduledTask(${t.schedule_id})" title="删除">
                         <i class="bi bi-trash"></i>
@@ -1213,6 +1219,29 @@ async function runScheduledTaskNow(id) {
         showToast('执行完成: ' + (res.result?.result?.ok ? `投递 ${res.result.result.inserted || 0} 个任务` : (res.result?.result?.error || '完成')));
         loadScheduledTasks();
     } catch (e) { showToast('执行失败: ' + e.message, 'danger'); }
+}
+
+// 浏览器时区偏移（分钟，东八区 = 480），用于后端判断「今天」的边界
+function localTzOffsetMinutes() {
+    return -new Date().getTimezoneOffset();
+}
+
+// 跳过今天：把该任务的下次执行顺延到明天，今天不再自动执行（适用于刚用立即执行测试过）
+async function skipScheduledToday(id) {
+    const t = _schedTasksData.find(x => x.schedule_id === id);
+    if (t && !t.is_enabled) { showToast('任务已禁用，无需跳过', 'warning'); return; }
+    const title = t ? `#${t.schedule_id} ${t.name || t.channel_display_name || t.channel_name || ''}`.trim() : `#${id}`;
+    const cur = t && t.next_run_at ? fmtTime(t.next_run_at) : '今天';
+    if (!confirm(`确认跳过任务 ${title} 今天的自动执行？\n当前下次执行：${cur}\n跳过后今天不会再自动执行，下次执行将顺延到明天。`)) return;
+    try {
+        const res = await api(`/api/scheduled-tasks/${id}/skip-today`, {
+            method: 'POST',
+            body: JSON.stringify({ tz_offset_minutes: localTzOffsetMinutes() }),
+        });
+        if (res.changed) showToast(`已跳过今天，下次执行：${fmtTime(res.next_run_at)}`);
+        else showToast(res.message || '下次执行已不在今天，无需跳过');
+        loadScheduledTasks();
+    } catch (e) { showToast('跳过今天失败: ' + e.message, 'danger'); }
 }
 
 async function deleteScheduledTask(id) {
@@ -1388,6 +1417,43 @@ async function batchRunScheduledNow() {
     } catch (e) {
         setSchedBatchResult('');
         showToast('批量立即执行失败: ' + e.message, 'danger');
+    }
+}
+
+async function batchSkipScheduledToday() {
+    const rows = selectedSchedRows();
+    if (rows.length === 0) return;
+    const activeCnt = rows.filter(t => t.is_enabled).length;
+    const ok = await dangerConfirm({
+        title: `跳过选中任务今天的自动执行`,
+        html: `将把选中的 <b>${rows.length}</b> 个任务（启用 ${activeCnt} 个、禁用 ${rows.length - activeCnt} 个）中「下次执行在今天」的任务顺延到明天，今天不再自动执行。<br>
+               已禁用或下次执行已不在今天的任务会自动跳过；daily_random 顺延约 24 小时（±30 分钟随机错峰），cron 取明天第一个触发点。<br>
+               <span class="text-muted">适用于刚用「立即执行」测试过、不想今天再自动跑一次的情况。</span>`,
+        confirmText: `跳过今天`,
+        tone: 'primary',
+    });
+    if (!ok) return;
+    setSchedBatchResult('<span class="spinner-border spinner-border-sm me-1"></span>正在处理…', 'secondary');
+    try {
+        const res = await api('/api/scheduled-tasks/batch-skip-today', {
+            method: 'POST',
+            body: JSON.stringify({ schedule_ids: rows.map(t => t.schedule_id), tz_offset_minutes: localTzOffsetMinutes() }),
+        });
+        const changed = (res.results || []).filter(r => r.changed);
+        let html = `<i class="bi bi-skip-forward-fill"></i> 已跳过今天：顺延 <strong>${res.updated}</strong> 个，未变更 <strong>${res.skipped}</strong> 个`;
+        if (changed.length) {
+            html += '<ul class="mb-0 mt-1">' + changed.map(r => {
+                const t = rows.find(x => x.schedule_id === r.schedule_id);
+                const label = t ? escapeHtml(t.channel_display_name || t.channel_name || '') : '';
+                return `<li><code>#${r.schedule_id}</code>${label ? ' ' + label : ''}：下次执行 ${escapeHtml(r.next_run_at ? fmtTime(r.next_run_at) : '-')}</li>`;
+            }).join('') + '</ul>';
+        }
+        setSchedBatchResult(html, changed.length ? 'success' : 'info');
+        showToast(`跳过今天：顺延 ${res.updated} 个，未变更 ${res.skipped} 个`);
+        loadScheduledTasks();
+    } catch (e) {
+        setSchedBatchResult('');
+        showToast('批量跳过今天失败: ' + e.message, 'danger');
     }
 }
 
