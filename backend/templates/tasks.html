@@ -1223,7 +1223,7 @@ async function deleteAllScheduled() {
                <br>删除后这些规则不再自动投递；已投递到 HF 队列的任务不受影响。
                <br><span class="text-danger">此操作不可恢复。</span>`,
         confirmText: '确认删除全部',
-        requireText: '删除',
+        requireText: '删除全部定时任务',
     });
     if (!ok) return;
     try {
