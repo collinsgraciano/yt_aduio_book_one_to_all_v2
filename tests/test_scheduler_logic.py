@@ -1,6 +1,6 @@
 """定时调度纯逻辑单测：cron 计算、随机窗口、参数校验。"""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -62,6 +62,76 @@ def test_daily_random_stays_inside_window():
     tomorrow = ss.compute_next_run(task, from_time=base_utc, next_day=True).astimezone(local_tz)
     assert tomorrow.date() == base_local.date().fromordinal(base_local.date().toordinal() + 1)
     assert 9 * 60 <= tomorrow.hour * 60 + tomorrow.minute <= 9 * 60 + 30
+
+
+def test_enable_daily_random_no_duplicate_same_day():
+    """重新开启时：当天已执行过的随机任务排到明天窗口，未执行的仍排今天窗口。"""
+    local_tz = ss._local_tz()
+    base_local = datetime.now(local_tz).replace(hour=8, minute=0, second=0, microsecond=0)
+    base_utc = base_local.astimezone(timezone.utc)
+    task = {"schedule_mode": "daily_random", "random_start": "09:00", "random_end": "09:30"}
+    tomorrow_date = base_local.date() + timedelta(days=1)
+
+    # 今天已执行过（last_run_at 为本地当天）→ 下次排到明天窗口
+    ran_today = {**task, "last_run_at": base_local.replace(hour=7, minute=30).astimezone(timezone.utc)}
+    nxt = ss._compute_next_run_on_enable(ran_today, from_time=base_utc).astimezone(local_tz)
+    assert nxt.date() == tomorrow_date
+    assert 9 * 60 <= nxt.hour * 60 + nxt.minute <= 9 * 60 + 30
+
+    # 昨天执行过（今天还没跑）→ 仍在今天窗口
+    ran_yesterday = {
+        **task,
+        "last_run_at": (base_local - timedelta(days=1)).replace(hour=9, minute=10).astimezone(timezone.utc),
+    }
+    nxt2 = ss._compute_next_run_on_enable(ran_yesterday, from_time=base_utc).astimezone(local_tz)
+    assert nxt2.date() == base_local.date()
+    assert 9 * 60 <= nxt2.hour * 60 + nxt2.minute <= 9 * 60 + 30
+
+    # 从未执行过 → 今天窗口
+    nxt3 = ss._compute_next_run_on_enable(task, from_time=base_utc).astimezone(local_tz)
+    assert nxt3.date() == base_local.date()
+
+    # cron 模式行为不变：从当前时刻起算下一个未来触发点，不受 last_run_at 影响
+    cron_task = {"schedule_mode": "cron", "cron_expr": "0 9 * * *", "last_run_at": base_utc}
+    assert ss._compute_next_run_on_enable(cron_task, from_time=base_utc) == \
+        ss.compute_next_run(cron_task, from_time=base_utc)
+
+
+def test_set_enabled_uses_no_duplicate_schedule(monkeypatch):
+    """set_scheduled_task_enabled 启用当天已跑过的随机任务时应写入明天窗口的时间。"""
+    local_tz = ss._local_tz()
+    now_local = datetime.now(local_tz)
+    row = {
+        "schedule_id": 7,
+        "is_enabled": False,
+        "schedule_mode": "daily_random",
+        "random_start": "00:00",
+        "random_end": "23:59",
+        "last_run_at": now_local.replace(hour=0, minute=0, second=1, microsecond=0).astimezone(timezone.utc),
+    }
+    captured = {}
+
+    def fake_fetch_one(statement, params=None):
+        return dict(row)
+
+    def fake_execute(statement, params=None):
+        captured["enabled"], captured["next_run"], captured["sid"] = params
+        return 1
+
+    monkeypatch.setattr(ss, "fetch_one", fake_fetch_one)
+    monkeypatch.setattr(ss, "execute", fake_execute)
+
+    res = ss.set_scheduled_task_enabled(7, True)
+    assert res["changed"] is True
+    assert captured["enabled"] is True and captured["sid"] == 7
+    nxt_local = captured["next_run"].astimezone(local_tz)
+    assert nxt_local.date() == now_local.date() + timedelta(days=1)
+
+    # 已处于目标状态 → 幂等跳过，不写库
+    row["is_enabled"] = True
+    captured.clear()
+    res2 = ss.set_scheduled_task_enabled(7, True)
+    assert res2["changed"] is False and not captured
 
 
 def test_build_auto_task_kwargs_from_template():

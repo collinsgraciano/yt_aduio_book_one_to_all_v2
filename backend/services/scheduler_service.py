@@ -163,6 +163,30 @@ def compute_next_run(task: dict, from_time: datetime | None = None, next_day: bo
     return _calc_next_run((task.get("cron_expr") or "").strip(), from_time)
 
 
+def _compute_next_run_on_enable(task: dict, from_time: datetime | None = None) -> datetime:
+    """启用/恢复任务时计算下次运行时间（UTC）。
+
+    daily_random 模式遵循「每天至多执行一次」：若任务在本地「今天」已经执行过
+    （last_run_at 落在本地当天），下次从「明天」的随机窗口开始，避免暂停后重新
+    开启导致当天重复执行；否则仍在今天剩余窗口（窗口已过则顺延明天）内随机。
+    cron 模式与 compute_next_run 一致：从当前时刻起算下一个未来触发点（不补跑）。
+    """
+    mode = normalize_schedule_mode(task.get("schedule_mode"))
+    if mode == SCHEDULE_MODE_DAILY_RANDOM:
+        last_run = task.get("last_run_at")
+        if last_run is not None:
+            local_tz = _local_tz()
+            try:
+                if getattr(last_run, "tzinfo", None) is None:
+                    last_run = last_run.replace(tzinfo=timezone.utc)
+                now_local = from_time.astimezone(local_tz) if from_time else datetime.now(local_tz)
+                if last_run.astimezone(local_tz).date() == now_local.date():
+                    return compute_next_run(task, from_time=from_time, next_day=True)
+            except (TypeError, ValueError, AttributeError):
+                pass
+    return compute_next_run(task, from_time=from_time)
+
+
 def _normalize_schedule_inputs(schedule_mode, cron_expr, random_start, random_end) -> dict:
     """校验并规范化调度规则字段；cron 模式清空随机窗口，random 模式清空 cron_expr。"""
     mode = normalize_schedule_mode(schedule_mode)
@@ -509,9 +533,10 @@ def update_scheduled_task(
         updates["next_run_at"] = None
     elif schedule_touched or final_mode == SCHEDULE_MODE_CRON or existing.get("next_run_at") is None:
         # cron 模式沿用原行为（任何编辑都从当前时刻重算下一次）；
-        # 随机模式仅在调度规则变更/缺少下次时间时重新随机，改名称/分组不会打乱已排好的时间点
+        # 随机模式仅在调度规则变更/缺少下次时间时重新随机，改名称/分组不会打乱已排好的时间点；
+        # 当天已执行过的随机任务仍排到明天窗口（避免改规则/改配置后当天再跑一次）
         merged = {**existing, **updates}
-        updates["next_run_at"] = compute_next_run(merged)
+        updates["next_run_at"] = _compute_next_run_on_enable(merged)
 
     updates["updated_at"] = datetime.now(timezone.utc)
 
@@ -569,7 +594,7 @@ def toggle_scheduled_task(schedule_id: int) -> dict:
         raise ValueError(f"定时任务 {schedule_id} 不存在")
 
     new_enabled = not existing["is_enabled"]
-    next_run = compute_next_run(existing) if new_enabled else None
+    next_run = _compute_next_run_on_enable(existing) if new_enabled else None
 
     execute(
         sql.SQL("UPDATE public.scheduled_tasks SET is_enabled = %s, next_run_at = %s, updated_at = now() WHERE schedule_id = %s"),
@@ -593,7 +618,7 @@ def set_scheduled_task_enabled(schedule_id: int, enabled: bool) -> dict:
     enabled = bool(enabled)
     if bool(existing["is_enabled"]) == enabled:
         return {"schedule_id": schedule_id, "changed": False, "task": existing}
-    next_run = compute_next_run(existing) if enabled else None
+    next_run = _compute_next_run_on_enable(existing) if enabled else None
     execute(
         sql.SQL("UPDATE public.scheduled_tasks SET is_enabled = %s, next_run_at = %s, updated_at = now() WHERE schedule_id = %s"),
         (enabled, next_run, schedule_id),
@@ -1051,7 +1076,7 @@ def refresh_next_run_times():
         logger.warning("恢复被中断的定时任务失败: %s", e)
 
     tasks = fetch_all(
-        sql.SQL("SELECT schedule_id, cron_expr, schedule_mode, random_start, random_end FROM public.scheduled_tasks WHERE is_enabled = true AND next_run_at IS NULL")
+        sql.SQL("SELECT schedule_id, cron_expr, schedule_mode, random_start, random_end, last_run_at FROM public.scheduled_tasks WHERE is_enabled = true AND next_run_at IS NULL")
     )
     if not tasks:
         return
@@ -1059,7 +1084,7 @@ def refresh_next_run_times():
     now = datetime.now(timezone.utc)
     for task in tasks:
         try:
-            next_run = compute_next_run(task, from_time=now)
+            next_run = _compute_next_run_on_enable(task, from_time=now)
             execute(
                 sql.SQL("UPDATE public.scheduled_tasks SET next_run_at = %s WHERE schedule_id = %s"),
                 (next_run, task["schedule_id"]),
