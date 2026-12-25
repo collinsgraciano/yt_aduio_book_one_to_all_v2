@@ -1950,6 +1950,14 @@ def finalize_book_result(result, book_dir, book_record=None):
     else:
         result.audio_ready = bool(result.merged_audio_path and os.path.exists(result.merged_audio_path))
         result.video_ready = bool(result.video_path and os.path.exists(result.video_path))
+        if result.video_ready:
+            # 单本模式的上传文件即这一个 MP4，清理中间文件前先记录字节数
+            # （本函数 monkey-patch 覆盖了 pipeline.finalize_book_result，需保持同等逻辑）
+            try:
+                from .pipeline import _safe_local_file_size_bytes
+                result.upload_total_bytes = _safe_local_file_size_bytes(result.video_path)
+            except Exception:
+                pass
         result.upload_ready = bool(result.youtube_url)
 
         required_stages = [result.audio_ready]

@@ -169,3 +169,34 @@ def test_worker_result_serializes_part_sizes_and_totals(worker_app):
     assert single_result["upload_total_bytes"] == 1048576
     assert single_result["upload_total_mb"] == 1.0
     assert single_result["part_upload_sizes"] == []
+
+
+def test_single_book_finalize_records_upload_size_via_podcast_patch(tmp_path):
+    """单本模式：运行时生效的是 podcast 覆盖版 finalize_book_result，也必须记录 MP4 字节数。
+
+    回归 job 567（铁浆 30073816）：podcast 版单本分支漏了 upload_total_bytes 赋值，
+    导致 success 任务 upload_total_mb 为 0。
+    """
+    import pipeline  # noqa: F401  触发 podcast monkey-patch 安装
+    from pipeline import pipeline as pipeline_mod
+    from pipeline.podcast import finalize_book_result as podcast_finalize
+
+    # 确认运行时确实用的是 podcast 覆盖版
+    assert pipeline_mod.finalize_book_result is podcast_finalize
+
+    video = tmp_path / "铁浆_final.mp4"
+    video.write_bytes(b"v" * 3072)
+    audio = tmp_path / "铁浆_mixed.mp3"
+    audio.write_bytes(b"a" * 16)
+
+    result = BookResult(book_id="30073816", book_name="铁浆")
+    result.merged_audio_path = str(audio)
+    result.video_path = str(video)
+    result.youtube_url = "https://youtu.be/020SmN5xdS4"
+
+    result = podcast_finalize(result, str(tmp_path))
+
+    assert result.video_ready is True
+    assert result.success is True
+    assert result.upload_total_bytes == 3072
+
