@@ -6,8 +6,10 @@
 <style>
 .drag-handle { cursor: grab; padding: 0 2px; }
 .drag-handle:active { cursor: grabbing; }
-.category-card.dragging { opacity: .45; }
-.category-card .card-header { user-select: none; }
+.sortable-card.dragging { opacity: .45; }
+.sortable-card .card-header { user-select: none; }
+#settings-sort-root.searching .drag-handle { display: none; }
+#settings-sort-root.searching .static-card { display: none; }
 </style>
 <div class="d-flex justify-content-between align-items-center mb-4">
     <h3><i class="bi bi-gear"></i> 全局设置</h3>
@@ -24,34 +26,42 @@
     </div>
 </div>
 
-<p class="text-muted mb-3">全局共享设置会被所有频道继承，频道级配置可覆盖此处设置。点击分类标题可折叠/展开；拖动分类标题左侧 <i class="bi bi-grip-vertical"></i> 手柄可调整分类顺序（自动保存）。</p>
+<p class="text-muted mb-3">全局共享设置会被所有频道继承，频道级配置可覆盖此处设置。点击任意卡片标题可折叠/展开；拖动卡片标题左侧 <i class="bi bi-grip-vertical"></i> 手柄可调整卡片顺序（自动保存）。</p>
 
+<div id="settings-sort-root">
 <!-- 磁盘空间管理 -->
-<div class="card mb-4 border-warning" id="disk-card">
-    <div class="card-header bg-light d-flex align-items-center justify-content-between">
-        <span class="fw-bold"><i class="bi bi-hdd-stack text-warning"></i> 磁盘空间管理</span>
-        <button class="btn btn-sm btn-outline-secondary" onclick="loadDiskUsage()"><i class="bi bi-arrow-clockwise"></i> 刷新</button>
+<div class="card mb-4 border-warning sortable-card static-card" id="disk-card" data-category="磁盘空间管理">
+    <div class="card-header bg-light d-flex align-items-center justify-content-between" style="cursor:pointer" onclick="toggleCategory('disk')">
+        <span class="fw-bold d-flex align-items-center gap-2">
+            <span class="drag-handle text-muted" title="拖拽调整卡片顺序" onclick="event.stopPropagation()" onmousedown="enableCardDrag(event, this)"><i class="bi bi-grip-vertical"></i></span>
+            <i class="bi bi-chevron-right toggle-icon" id="icon-disk"></i>
+            <span><i class="bi bi-hdd-stack text-warning"></i> 磁盘空间管理</span>
+        </span>
+        <button class="btn btn-sm btn-outline-secondary" onclick="event.stopPropagation();loadDiskUsage()"><i class="bi bi-arrow-clockwise"></i> 刷新</button>
     </div>
-    <div class="card-body" id="disk-body">
+    <div class="card-body" id="disk-body" style="display:none;">
         <p class="text-muted"><i class="bi bi-hourglass-split"></i> 加载中...</p>
     </div>
 </div>
 
 <!-- AI 通道与顺序 -->
-<div class="card mb-4" id="ai-channel-card">
-    <div class="card-header d-flex align-items-center justify-content-between">
-        <span class="fw-bold"><i class="bi bi-signpost-split"></i> AI 通道与顺序</span>
-        <div class="d-flex gap-2">
+<div class="card mb-4 sortable-card static-card" id="ai-channel-card" data-category="AI 通道与顺序">
+    <div class="card-header d-flex align-items-center justify-content-between" style="cursor:pointer" onclick="toggleCategory('ai')">
+        <span class="fw-bold d-flex align-items-center gap-2">
+            <span class="drag-handle text-muted" title="拖拽调整卡片顺序" onclick="event.stopPropagation()" onmousedown="enableCardDrag(event, this)"><i class="bi bi-grip-vertical"></i></span>
+            <i class="bi bi-chevron-right toggle-icon" id="icon-ai"></i>
+            <span><i class="bi bi-signpost-split"></i> AI 通道与顺序</span>
+        </span>
+        <div class="d-flex gap-2" onclick="event.stopPropagation()">
             <button class="btn btn-sm btn-outline-secondary" onclick="syncAiChannelPanel(true)"><i class="bi bi-arrow-clockwise"></i> 还原</button>
             <button class="btn btn-sm btn-primary" onclick="saveAiChannels()"><i class="bi bi-save"></i> 保存通道配置</button>
         </div>
     </div>
-    <div class="card-body" id="ai-channel-body">
+    <div class="card-body" id="ai-channel-body" style="display:none;">
         <p class="text-muted">加载中...</p>
     </div>
 </div>
-
-<div id="settings-container"></div>
+</div>
 
 <!-- 浮动保存按钮 -->
 <div id="floating-save-bar" class="position-fixed bottom-0 end-0 p-3" style="z-index: 1000;">
@@ -181,7 +191,7 @@ function renderCategoryCard(cat, filteredItems, totalCount, searchVal) {
     }
 
     return `
-    <div class="card mb-3 category-card" data-category="${escHtml(cat)}">
+    <div class="card mb-3 sortable-card category-card" data-category="${escHtml(cat)}">
         <div class="card-header d-flex align-items-center justify-content-between" style="cursor:pointer" onclick="toggleCategory('${catId}')">
             <span class="fw-bold d-flex align-items-center gap-2">
                 ${handle}
@@ -262,12 +272,15 @@ async function loadSettings() {
             if (items.length) visibleCats[cat] = items;
         }
 
-        const ordered = orderCategories(categoryOrder, savedCategoryOrder, new Set(Object.keys(visibleCats)));
-        const container = document.getElementById('settings-container');
-        let html = '';
-        renderedOrder = [];
+        const orderedCats = orderCategories(categoryOrder, savedCategoryOrder, new Set(Object.keys(visibleCats)));
+        const root = document.getElementById('settings-sort-root');
+        if (!root) return;
+        root.classList.toggle('searching', !!searchVal);
+        // 清理旧分类卡片与空状态提示（保留磁盘/AI 两张固定卡片）
+        root.querySelectorAll('.category-card, .settings-empty-msg').forEach(el => el.remove());
 
-        for (const cat of ordered) {
+        let html = '';
+        for (const cat of orderedCats) {
             const items = visibleCats[cat];
             const filteredItems = searchVal
                 ? items.filter(item => {
@@ -278,18 +291,36 @@ async function loadSettings() {
                   })
                 : items;
             if (filteredItems.length === 0) continue;
-            renderedOrder.push(cat);
             html += renderCategoryCard(cat, filteredItems, items.length, searchVal);
         }
 
-        if (!html) html = '<p class="text-muted">无匹配的配置项</p>';
-        container.innerHTML = html;
-        if (!searchVal) initDragSort();
+        if (html) {
+            root.insertAdjacentHTML('beforeend', html);
+        } else {
+            root.insertAdjacentHTML('beforeend', '<p class="text-muted settings-empty-msg">无匹配的配置项</p>');
+        }
+
+        // 统一按持久化的顺序重排所有卡片（磁盘空间管理、AI 通道与顺序 + 各设置分类）
+        const STATIC_CARD_ORDER = ['磁盘空间管理', 'AI 通道与顺序'];
+        const validNames = new Set([...STATIC_CARD_ORDER, ...Object.keys(visibleCats)]);
+        const orderedAll = orderCategories([...STATIC_CARD_ORDER, ...categoryOrder], savedCategoryOrder, validNames);
+        const cardMap = new Map();
+        root.querySelectorAll(':scope > .sortable-card').forEach(el => cardMap.set(el.dataset.category, el));
+        renderedOrder = [];
+        for (const name of orderedAll) {
+            const el = cardMap.get(name);
+            if (!el) continue;
+            root.appendChild(el);
+            renderedOrder.push(name);
+        }
+        initDragSort();
     } catch (e) { showToast('加载失败: ' + e.message, 'danger'); }
 }
 
+const STATIC_BODY_IDS = { disk: 'disk-body', ai: 'ai-channel-body' };
+
 function toggleCategory(catId) {
-    const body = document.getElementById('body-' + catId);
+    const body = document.getElementById(STATIC_BODY_IDS[catId] || ('body-' + catId));
     const icon = document.getElementById('icon-' + catId);
     if (!body) return;
     const collapsed = body.style.display === 'none';
@@ -306,9 +337,10 @@ function filterSettings() {
 
 // ==================== 分类拖拽排序 ====================
 let dragCard = null;
+let dragRootBound = false;
 
 function enableCardDrag(evt, handle) {
-    const card = handle.closest('.category-card');
+    const card = handle.closest('.sortable-card');
     if (!card) return;
     if ((document.getElementById('searchBox')?.value || '').trim()) return;
     card.draggable = true;
@@ -316,38 +348,40 @@ function enableCardDrag(evt, handle) {
 }
 
 function initDragSort() {
-    const container = document.getElementById('settings-container');
-    if (!container) return;
-    container.querySelectorAll('.category-card').forEach(card => {
-        card.addEventListener('dragstart', e => {
-            if (!card.draggable) return;
-            dragCard = card;
-            e.dataTransfer.effectAllowed = 'move';
-            try { e.dataTransfer.setData('text/plain', card.dataset.category || ''); } catch (_) {}
-            requestAnimationFrame(() => card.classList.add('dragging'));
-        });
-        card.addEventListener('dragend', () => {
-            card.classList.remove('dragging');
-            card.draggable = false;
-            dragCard = null;
-            persistCategoryOrder();
-        });
-        card.addEventListener('dragover', e => {
-            if (!dragCard || dragCard === card) return;
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
-            const rect = card.getBoundingClientRect();
-            const after = e.clientY > rect.top + rect.height / 2;
-            const parent = card.parentNode;
-            if (after) parent.insertBefore(dragCard, card.nextSibling);
-            else parent.insertBefore(dragCard, card);
-        });
-        card.addEventListener('drop', e => e.preventDefault());
+    const root = document.getElementById('settings-sort-root');
+    if (!root || dragRootBound) return;
+    dragRootBound = true;
+    root.addEventListener('dragstart', e => {
+        const card = e.target.closest ? e.target.closest('.sortable-card') : null;
+        if (!card || !card.draggable) return;
+        dragCard = card;
+        e.dataTransfer.effectAllowed = 'move';
+        try { e.dataTransfer.setData('text/plain', card.dataset.category || ''); } catch (_) {}
+        requestAnimationFrame(() => card.classList.add('dragging'));
     });
+    root.addEventListener('dragend', e => {
+        const card = e.target.closest ? e.target.closest('.sortable-card') : null;
+        if (!card) return;
+        card.classList.remove('dragging');
+        card.draggable = false;
+        dragCard = null;
+        persistCategoryOrder();
+    });
+    root.addEventListener('dragover', e => {
+        const card = e.target.closest ? e.target.closest('.sortable-card') : null;
+        if (!card || !dragCard || dragCard === card) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        const rect = card.getBoundingClientRect();
+        const after = e.clientY > rect.top + rect.height / 2;
+        if (after) card.parentNode.insertBefore(dragCard, card.nextSibling);
+        else card.parentNode.insertBefore(dragCard, card);
+    });
+    root.addEventListener('drop', e => { if (dragCard) e.preventDefault(); });
 }
 
 async function persistCategoryOrder() {
-    const cards = [...document.querySelectorAll('#settings-container .category-card')];
+    const cards = [...document.querySelectorAll('#settings-sort-root > .sortable-card')];
     const order = cards.map(c => c.dataset.category);
     if (JSON.stringify(order) === JSON.stringify(renderedOrder)) return;
     const prev = renderedOrder;
@@ -405,7 +439,7 @@ async function saveAll() {
         toSave.push({ key, value: val });
     };
 
-    const inputs = document.querySelectorAll('#settings-container [data-key], #settings-container [data-policy], #ai-channel-body [data-key]');
+    const inputs = document.querySelectorAll('#settings-sort-root .category-card [data-key], #settings-sort-root .category-card [data-policy], #ai-channel-body [data-key]');
 
     for (const input of inputs) {
         if (input.disabled || input.readOnly) continue;
