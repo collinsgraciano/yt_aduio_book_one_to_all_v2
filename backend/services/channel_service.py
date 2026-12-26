@@ -229,8 +229,9 @@ def create_channel(channel_name: str, display_name: str = "", description: str =
                    force: bool = False, reuse_from_channel: str = "") -> dict:
     """新增频道。
     force=True 表示用户已确认，允许显示名/描述/代理与其他频道重复使用。
-    reuse_from_channel 指定复用来源频道：允许与该来源频道重复，并复制其
-    OAuth client_secret 与频道运行配置（频道名相关配置自动绑定为新频道）。
+    reuse_from_channel 指定复用来源频道：允许与该来源频道重复（描述 / 代理），并复制其
+    OAuth client_secret 与频道运行配置（频道名相关配置自动绑定为新频道）；
+    显示名不复用，仍按唯一性规则校验。
     """
     proxy = (proxy or "").strip()
     reuse_source_name = (reuse_from_channel or "").strip()
@@ -253,8 +254,11 @@ def create_channel(channel_name: str, display_name: str = "", description: str =
         exclude_channel=channel_name,
     )
     if reuse_source_name:
-        # 已确认复用来源频道，来源频道本身的重复不再拦截；其他频道重复仍需确认
+        # 已确认复用来源频道：描述 / 代理沿用来源频道，来源频道本身的重复不再拦截；
+        # 显示名不复用，仍按重复规则校验（与来源频道或其他频道重复都需 force 确认）
         for key, _label in _DUP_FIELDS:
+            if key == "display_name":
+                continue
             duplicates[key] = [
                 c for c in duplicates[key] if c["channel_name"] != reuse_source_name
             ]

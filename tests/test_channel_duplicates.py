@@ -161,11 +161,11 @@ def test_create_channel_reuse_from_channel_copies_secret_and_config(monkeypatch)
                "proxy": "socks5://1.2.3.4:1080", "has_client_secret": True}
     captured = _reuse_fakes(
         monkeypatch, src_secret=src_secret, src_config=src_config,
-        dup_rows_by_field={"display_name": [src_row], "description": [src_row], "proxy": [src_row]},
+        dup_rows_by_field={"description": [src_row], "proxy": [src_row]},
     )
 
     row = channel_service.create_channel(
-        "new_ch", display_name="同名显示", description="同描述",
+        "new_ch", display_name="新频道显示名", description="同描述",
         proxy="socks5://1.2.3.4:1080", reuse_from_channel="src",
     )
 
@@ -209,9 +209,30 @@ def test_create_channel_reuse_still_blocks_other_duplicate_channels(monkeypatch)
         )
 
     dups = exc_info.value.duplicates
-    # 来源频道本身不再拦截，但其他重复频道仍需 force 确认
+    # 来源频道本身不再拦截（描述/代理），但显示名不复用仍需确认；其他重复频道同样需 force 确认
     assert [c["channel_name"] for c in dups["proxy"]] == ["other"]
-    assert dups["display_name"] == [] and dups["description"] == []
+    assert [c["channel_name"] for c in dups["display_name"]] == ["src"]
+    assert dups["description"] == []
+
+
+def test_create_channel_reuse_still_blocks_duplicate_display_name_with_source(monkeypatch):
+    """显示名不复用：即使复用来源频道，显示名与来源频道重复仍需 force 确认。"""
+    src_row = {"channel_name": "src", "has_client_secret": False}
+    _reuse_fakes(
+        monkeypatch, src_secret=None, src_config=None,
+        dup_rows_by_field={"display_name": [src_row], "description": [src_row],
+                           "proxy": [src_row]},
+    )
+
+    with pytest.raises(channel_service.DuplicateChannelError) as exc_info:
+        channel_service.create_channel(
+            "new_ch", display_name="A", description="d",
+            proxy="socks5://1.2.3.4:1080", reuse_from_channel="src",
+        )
+
+    dups = exc_info.value.duplicates
+    assert [c["channel_name"] for c in dups["display_name"]] == ["src"]
+    assert dups["description"] == [] and dups["proxy"] == []
 
 
 def test_create_channel_reuse_source_without_config_falls_back_to_defaults(monkeypatch):
