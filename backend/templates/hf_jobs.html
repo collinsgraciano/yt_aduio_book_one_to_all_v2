@@ -3,6 +3,12 @@
 {% block nav_hf_jobs %}active{% endblock %}
 
 {% block content %}
+<style>
+    #jobs-tbody tr.job-row { cursor: pointer; }
+    /* 详情行紧贴被点击的任务行展开，不参与表格 hover 高亮 */
+    #jobs-tbody tr.job-detail-row > td { background-color: #f8f9fb !important; }
+    .job-detail-panel { border-left: 3px solid #0d6efd; background: #f8f9fb; }
+</style>
 <div class="d-flex justify-content-between align-items-center mb-4">
     <h3><i class="bi bi-cloud-arrow-up"></i> HF 外包任务队列</h3>
     <div class="d-flex gap-2">
@@ -97,14 +103,7 @@
     </div>
 </div>
 
-<!-- 任务详情面板 -->
-<div class="card p-3 mb-3 d-none" id="job-detail-card">
-    <div class="d-flex justify-content-between align-items-center mb-2">
-        <h5 class="mb-0"><i class="bi bi-info-circle"></i> 任务详情 #<span id="detail-job-id"></span></h5>
-        <button class="btn btn-sm btn-outline-secondary" onclick="document.getElementById('job-detail-card').classList.add('d-none')">&times;</button>
-    </div>
-    <div id="job-detail-body"></div>
-</div>
+<!-- 任务详情面板已改为在点击的任务行下方就地展开（见 showJobDetail / job-detail-row） -->
 
 <!-- 说明 -->
 <div class="card p-3">
@@ -126,6 +125,7 @@ let totalPages = 1;
 const PAGE_SIZE = 20;
 let selectedJobIds = new Set();
 let visibleJobIds = [];
+let expandedJobId = null;   // 当前就地展开详情的任务 ID（null = 未展开）
 
 // ═══════════════════════════════════════════
 // 统计 + 中继状态
@@ -283,10 +283,7 @@ async function deleteJob(jobId, status) {
         }
         showToast(`已删除任务 #${jobId}`);
         selectedJobIds.delete(Number(jobId));
-        const detailCard = document.getElementById('job-detail-card');
-        if (document.getElementById('detail-job-id').textContent === String(jobId)) {
-            detailCard.classList.add('d-none');
-        }
+        if (expandedJobId === Number(jobId)) collapseJobDetail();
         loadStatus();
         loadJobs();
     } catch (e) {
@@ -347,9 +344,8 @@ async function batchDeleteSelected() {
         }
         showToast(`已删除 ${res.deleted || 0} 个任务`);
         selectedJobIds.clear();
-        const detailId = document.getElementById('detail-job-id').textContent;
-        if (ids.some(id => String(id) === detailId)) {
-            document.getElementById('job-detail-card').classList.add('d-none');
+        if (expandedJobId !== null && ids.some(id => Number(id) === expandedJobId)) {
+            collapseJobDetail();
         }
         loadStatus();
         loadRelayStatus(true);
@@ -376,7 +372,7 @@ async function clearAllJobs() {
         }
         showToast(`已清空 ${res.deleted || 0} 个任务`);
         selectedJobIds.clear();
-        document.getElementById('job-detail-card').classList.add('d-none');
+        collapseJobDetail();
         loadStatus();
         loadRelayStatus(true);
         loadJobs();
@@ -406,8 +402,9 @@ async function loadJobs() {
         selectedJobIds = new Set([...selectedJobIds].filter(id => visibleSet.has(id)));
         tbody.innerHTML = jobs.map(j => {
             const checked = selectedJobIds.has(Number(j.job_id)) ? 'checked' : '';
+            const active = expandedJobId === Number(j.job_id) ? ' table-active' : '';
             return `
-            <tr style="cursor:pointer" onclick="showJobDetail(${j.job_id})">
+            <tr class="job-row${active}" data-job-id="${j.job_id}" style="cursor:pointer" onclick="showJobDetail(${j.job_id})">
                 <td onclick="event.stopPropagation()"><input class="form-check-input job-check" type="checkbox" value="${j.job_id}" data-status="${escapeHtml(j.status || '')}" ${checked} onchange="onJobCheckChange(this)"></td>
                 <td><code>#${j.job_id}</code></td>
                 <td><small>${escapeHtml(j.job_type || '')}</small></td>
@@ -426,6 +423,14 @@ async function loadJobs() {
                 </td>
             </tr>`;
         }).join('') || '<tr><td colspan="11" class="text-center text-muted">暂无任务</td></tr>';
+        // 列表重绘后恢复就地展开的详情（任务已不在当前页/筛选结果中则自动收起）
+        if (expandedJobId !== null) {
+            if (visibleSet.has(expandedJobId) && tbody.querySelector(`tr.job-row[data-job-id="${expandedJobId}"]`)) {
+                loadJobDetailInto(expandedJobId);
+            } else {
+                expandedJobId = null;
+            }
+        }
         updateBatchUI();
         document.getElementById('page-info').textContent = `第 ${currentPage}/${totalPages || 1} 页，共 ${data.total} 条`;
         document.getElementById('prev-btn').disabled = currentPage <= 1;
@@ -435,39 +440,100 @@ async function loadJobs() {
     }
 }
 
-async function showJobDetail(jobId) {
+// ═══════════════════════════════════════════
+// 任务详情（就地展开：紧贴被点击的任务行下方，无需滚动到页面底部）
+// ═══════════════════════════════════════════
+
+function detailRowHtml(jobId, innerHtml) {
+    return `<tr class="job-detail-row" data-detail-for="${jobId}">
+        <td colspan="11" class="p-0">
+            <div class="job-detail-panel p-3">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <h6 class="mb-0"><i class="bi bi-info-circle"></i> 任务详情 #${jobId}</h6>
+                    <button class="btn btn-sm btn-outline-secondary py-0 px-2" onclick="event.stopPropagation(); collapseJobDetail()"><i class="bi bi-x-lg"></i> 收起</button>
+                </div>
+                <div class="job-detail-body">${innerHtml}</div>
+            </div>
+        </td>
+    </tr>`;
+}
+
+function removeDetailRows() {
+    document.querySelectorAll('#jobs-tbody tr.job-detail-row').forEach(r => r.remove());
+}
+
+function collapseJobDetail() {
+    expandedJobId = null;
+    removeDetailRows();
+    document.querySelectorAll('#jobs-tbody tr.job-row.table-active').forEach(r => r.classList.remove('table-active'));
+}
+
+function showJobDetail(jobId) {
+    jobId = Number(jobId);
+    // 再次点击同一行 → 收起
+    if (expandedJobId === jobId) {
+        collapseJobDetail();
+        return;
+    }
+    collapseJobDetail();
+    expandedJobId = jobId;
+    loadJobDetailInto(jobId);
+}
+
+async function loadJobDetailInto(jobId) {
+    const row = document.querySelector(`#jobs-tbody tr.job-row[data-job-id="${jobId}"]`);
+    if (!row) return;
+    removeDetailRows();
+    row.classList.add('table-active');
+    // 先插入占位，接口返回前就有反馈
+    row.insertAdjacentHTML('afterend', detailRowHtml(jobId,
+        '<p class="text-muted mb-0"><span class="spinner-border spinner-border-sm"></span> 加载中...</p>'));
     try {
         const data = await api(`/api/tasks-hf/jobs/${jobId}`);
+        if (expandedJobId !== jobId) return;   // 期间已切换或收起
+        const body = document.querySelector(`#jobs-tbody tr.job-detail-row[data-detail-for="${jobId}"] .job-detail-body`);
+        if (!body) return;
         if (data.ok === false) {
-            showToast('查询失败: ' + (data.error || ''), 'danger');
+            body.innerHTML = `<div class="alert alert-warning py-2 mb-0">${escapeHtml(data.error || '查询失败')}</div>`;
             return;
         }
-        const j = data.job;
-        document.getElementById('detail-job-id').textContent = jobId;
-        document.getElementById('job-detail-card').classList.remove('d-none');
-        let html = '<table class="table table-sm">';
-        html += `<tr><td class="text-muted" style="width:120px">Job ID</td><td>${j.job_id}</td></tr>`;
-        html += `<tr><td class="text-muted">类型</td><td>${escapeHtml(j.job_type || '')}</td></tr>`;
-        html += `<tr><td class="text-muted">书籍 ID</td><td><code>${escapeHtml(j.book_id || '')}</code></td></tr>`;
-        html += `<tr><td class="text-muted">频道</td><td>${escapeHtml(j.channel_name || '-')}</td></tr>`;
-        html += `<tr><td class="text-muted">状态</td><td>${hfJobStatusBadge(j.status)}</td></tr>`;
-        html += `<tr><td class="text-muted">Worker ID</td><td><code>${escapeHtml(j.worker_id || '-')}</code></td></tr>`;
-        html += `<tr><td class="text-muted">重试次数</td><td>${j.retry_count || 0}</td></tr>`;
-        html += `<tr><td class="text-muted">创建时间</td><td>${fmtTime(j.created_at)}</td></tr>`;
-        html += `<tr><td class="text-muted">认领时间</td><td>${fmtTime(j.claimed_at)}</td></tr>`;
-        html += `<tr><td class="text-muted">完成时间</td><td>${fmtTime(j.finished_at)}</td></tr>`;
-        html += `<tr><td class="text-muted">总耗时</td><td>${fmtDuration(j.created_at, j.finished_at, j.status)}</td></tr>`;
-        if (j.result) {
-            html += `<tr><td class="text-muted">结果</td><td><pre class="small bg-light p-2 rounded" style="max-height:200px;overflow:auto">${escapeHtml(JSON.stringify(j.result, null, 2))}</pre></td></tr>`;
-        }
-        if (j.error_message) {
-            html += `<tr><td class="text-muted">错误信息</td><td><pre class="small text-danger bg-light p-2 rounded">${escapeHtml(j.error_message)}</pre></td></tr>`;
-        }
-        html += '</table>';
-        document.getElementById('job-detail-body').innerHTML = html;
+        body.innerHTML = buildJobDetailHtml(data.job);
     } catch (e) {
-        showToast('查询详情失败: ' + e.message, 'danger');
+        if (expandedJobId !== jobId) return;
+        const body = document.querySelector(`#jobs-tbody tr.job-detail-row[data-detail-for="${jobId}"] .job-detail-body`);
+        if (body) body.innerHTML = `<div class="alert alert-danger py-2 mb-0">查询详情失败: ${escapeHtml(e.message)}</div>`;
+        else showToast('查询详情失败: ' + e.message, 'danger');
     }
+}
+
+function buildJobDetailHtml(j) {
+    const fields = [
+        ['Job ID', `${j.job_id}`],
+        ['类型', escapeHtml(j.job_type || '')],
+        ['书籍 ID', `<code>${escapeHtml(j.book_id || '')}</code>`],
+        ['频道', escapeHtml(j.channel_name || '-')],
+        ['状态', hfJobStatusBadge(j.status)],
+        ['Worker ID', `<code>${escapeHtml(j.worker_id || '-')}</code>`],
+        ['重试次数', j.retry_count || 0],
+        ['创建时间', fmtTime(j.created_at)],
+        ['认领时间', fmtTime(j.claimed_at)],
+        ['完成时间', fmtTime(j.finished_at)],
+        ['总耗时', fmtDuration(j.created_at, j.finished_at, j.status)],
+    ];
+    const left = '<table class="table table-sm mb-0">' + fields.map(([k, v]) =>
+        `<tr><td class="text-muted" style="width:110px;white-space:nowrap">${k}</td><td>${v}</td></tr>`).join('') + '</table>';
+    let right = '';
+    if (j.result) {
+        right += `<div class="mb-2"><div class="text-muted small fw-semibold mb-1">结果</div><pre class="small bg-light p-2 rounded mb-0" style="max-height:240px;overflow:auto">${escapeHtml(JSON.stringify(j.result, null, 2))}</pre></div>`;
+    }
+    if (j.error_message) {
+        right += `<div class="mb-2"><div class="text-muted small fw-semibold mb-1">错误信息</div><pre class="small text-danger bg-light p-2 rounded mb-0" style="max-height:240px;overflow:auto">${escapeHtml(j.error_message)}</pre></div>`;
+    }
+    const colCls = right ? 'col-lg-6' : 'col-12';
+    return `<div class="row g-3">
+        <div class="${colCls}">${left}</div>
+        ${right ? `<div class="${colCls}">${right}</div>` : ''}
+    </div>`;
 }
 
 function changePage(delta) {
