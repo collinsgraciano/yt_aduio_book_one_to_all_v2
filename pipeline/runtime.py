@@ -169,6 +169,37 @@ def normalize_text_items(value):
     return normalized
 
 
+# 分类过滤串分隔符：中英文逗号、顿号、中英文分号、竖线
+_CATEGORY_FILTER_SPLIT_RE = re.compile(r"[,，、;；|]+")
+
+
+def parse_category_filter(value):
+    """把 TARGET_CATEGORY 解析为分类名列表（支持多分类随机选书）。
+
+    兼容：None/空串 → []；普通字符串按 [,，、;；|] 拆分；list/tuple/set 原样清洗。
+    去空、去重并保持输入顺序。
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        raw_items = [str(item) for item in value]
+    else:
+        text = str(value).strip()
+        if not text:
+            return []
+        raw_items = _CATEGORY_FILTER_SPLIT_RE.split(text)
+
+    categories = []
+    seen = set()
+    for item in raw_items:
+        name = str(item).strip()
+        if not name or name in seen:
+            continue
+        categories.append(name)
+        seen.add(name)
+    return categories
+
+
 def make_json_compatible(value):
     """Recursively convert runtime objects into JSON-safe values."""
     if isinstance(value, dict):

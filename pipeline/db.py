@@ -26,7 +26,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from . import config as cfg
-from .runtime import log, make_json_compatible, runtime_console_print
+from .runtime import log, make_json_compatible, parse_category_filter, runtime_console_print
 
 
 # ============================================================================
@@ -471,11 +471,12 @@ def _fetch_books_page_from_database(offset, page_size, target_category=""):
         """
     ).format(table_sql)
     params = []
-    cat = str(target_category or "").strip()
-    if cat:
+    categories = parse_category_filter(target_category)
+    if categories:
         # 直接查 category 顶层列（迁移后的数据已有真实顶层列）
-        statement += sql.SQL(" WHERE category = %s")
-        params.append(cat)
+        # TARGET_CATEGORY 支持多分类（逗号/顿号/分号分隔），为空则不过滤
+        statement += sql.SQL(" WHERE category = ANY(%s)")
+        params.append(categories)
     statement += sql.SQL(" ORDER BY book_id LIMIT %s OFFSET %s")
     params.extend([page_size, offset])
     return execute_postgres_fetchall(statement, tuple(params))

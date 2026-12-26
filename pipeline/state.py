@@ -26,6 +26,7 @@ from .runtime import (
     write_json_file,
     read_json_file,
     normalize_text_items,
+    parse_category_filter,
     build_supabase_text_update,
     sanitize_filename,
     extract_youtube_video_id as _extract_youtube_video_id,
@@ -726,7 +727,9 @@ def cleanup_completed_split_states(project_flag=None, category=None):
     table_name = get_book_state_table_name()
     table_sql = get_public_table_identifier(table_name)
     flag = str(getattr(cfg, "PROJECT_FLAG", "")) if project_flag is None else str(project_flag).strip()
-    category_name = str(getattr(cfg, "TARGET_CATEGORY", "")) if category is None else str(category).strip()
+    category_names = parse_category_filter(
+        getattr(cfg, "TARGET_CATEGORY", "") if category is None else category
+    )
     total_deleted = 0
 
     while True:
@@ -742,9 +745,9 @@ def cleanup_completed_split_states(project_flag=None, category=None):
             if flag:
                 statement += sql.SQL(" AND project_flag = %s")
                 params.append(flag)
-            if category_name:
-                statement += sql.SQL(" AND category = %s")
-                params.append(category_name)
+            if category_names:
+                statement += sql.SQL(" AND category = ANY(%s)")
+                params.append(category_names)
             statement += sql.SQL(" ORDER BY updated_at ASC LIMIT %s")
             params.append(100)
             rows = execute_postgres_fetchall(statement, tuple(params))
@@ -923,10 +926,10 @@ def list_interrupted_book_states(book_rows_by_id=None):
                 """
             ).format(table_sql)
             params = [project_flag]
-            target_cat = str(getattr(cfg, "TARGET_CATEGORY", "") or "").strip()
-            if target_cat:
-                statement += sql.SQL(" AND category = %s")
-                params.append(target_cat)
+            target_cats = parse_category_filter(getattr(cfg, "TARGET_CATEGORY", "") or "")
+            if target_cats:
+                statement += sql.SQL(" AND category = ANY(%s)")
+                params.append(target_cats)
 
             statement += sql.SQL(" ORDER BY updated_at DESC LIMIT %s OFFSET %s")
             params.extend([page_size, offset])

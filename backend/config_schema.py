@@ -124,7 +124,8 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "TARGET_CATEGORY": {
         "type": "str", "category": "⚙️ 流程控制", "label": "图书分类过滤",
-        "default": "文学小说", "description": "只处理该分类的书籍（空=全部）",
+        "default": "文学小说",
+        "description": "只处理这些分类的书籍，多个分类用逗号分隔（如：文学小说,悬疑），候选书在所选分类中随机打乱；留空=全部分类",
     },
     "SKIP_EXISTING": {
         "type": "bool", "category": "⚙️ 流程控制", "label": "跳过已存在文件",

@@ -92,7 +92,7 @@ logging.getLogger("werkzeug").setLevel(logging.WARNING)
 # 共享工具
 import sys as _sys
 _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shared import upsert_worker_stats as _shared_upsert_worker_stats, normalize_text_items as _shared_normalize_text_items
+from shared import upsert_worker_stats as _shared_upsert_worker_stats, normalize_text_items as _shared_normalize_text_items, parse_category_filter as _shared_parse_category_filter
 
 # 共享配置类型注册表（与后端 config_schema / pipeline 同一份定义；镜像内位于 /app/config_registry.py）
 try:
@@ -2151,6 +2151,8 @@ def api_seed_jobs():
     if config_overrides and isinstance(config_overrides, dict):
         override_category = str(config_overrides.get("TARGET_CATEGORY", "") or "").strip()
     category = req_category or override_category or ch_config.get("TARGET_CATEGORY", "") or ""
+    categories = _shared_parse_category_filter(category)
+    category_label = ",".join(categories)
 
     # PROJECT_FLAG：config_overrides 优先，频道配置次之，空时回退为频道名
     if config_overrides and isinstance(config_overrides, dict) and config_overrides.get("PROJECT_FLAG"):
@@ -2189,7 +2191,7 @@ def api_seed_jobs():
 
     logger.info(
         "[投递] 频道=%s category=%s project_flag=%s max_process_count=%s force_reprocess=%s",
-        channel, category or "(全部)", project_flag, max_process_count, force_reprocess,
+        channel, category_label or "(全部)", project_flag, max_process_count, force_reprocess,
     )
 
     # 构建查询（与本机 pipeline 的筛选逻辑一致）
@@ -2200,10 +2202,10 @@ def api_seed_jobs():
     """
     params = []
 
-    # category 过滤
-    if category:
-        query += " AND b.category = %s"
-        params.append(category)
+    # category 过滤（支持多分类：TARGET_CATEGORY 用逗号/顿号/分号分隔，命中任一分类即可）
+    if categories:
+        query += " AND b.category = ANY(%s)"
+        params.append(categories)
 
     # 排除 tags 含 "bad" 的书（与本机 pipeline 一致）
     query += " AND NOT (COALESCE(b.tags, ARRAY[]::text[]) @> ARRAY['bad'])"
@@ -2300,7 +2302,7 @@ def api_seed_jobs():
 
     logger.info(
         "[投递] 频道=%s category=%s 筛选 %d 本 TG缓存完整书，写入 %d 个任务 (force_reprocess=%s, overrides=%s)",
-        channel, category or "(全部)", len(books), inserted, force_reprocess, bool(config_overrides),
+        channel, category_label or "(全部)", len(books), inserted, force_reprocess, bool(config_overrides),
     )
     return jsonify({"ok": True, "inserted": inserted, "total_candidates": len(books)})
 

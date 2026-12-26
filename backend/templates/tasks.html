@@ -67,7 +67,7 @@
                 </div>
                 <div class="col-md-2">
                     <label class="form-label small text-muted">分类（可选）</label>
-                    <input type="text" class="form-control form-control-sm" id="sched-category" list="category-list" placeholder="留空=全部">
+                    <input type="text" class="form-control form-control-sm" id="sched-category" list="category-list" placeholder="留空=全部；多个分类用逗号分隔">
                     <datalist id="category-list"></datalist>
                 </div>
                 <div class="col-md-1 d-grid">
@@ -286,7 +286,7 @@
                     </div>
                     <div class="col-md-4">
                         <label class="form-label small text-muted">分类</label>
-                        <input type="text" class="form-control form-control-sm" id="edit-category" list="category-list">
+                        <input type="text" class="form-control form-control-sm" id="edit-category" list="category-list" placeholder="留空=全部；多个分类用逗号分隔">
                     </div>
                     <div class="col-12">
                         <div id="edit-cron-group">
@@ -819,25 +819,37 @@ async function toggleOverridesCategoryList(btn) {
             _categoriesLoaded = true;
         } catch (e) { showToast('加载分类失败: ' + e.message, 'danger'); return; }
     }
-    const current = (inputEl.value || '').trim();
-    let html = '<div class="d-flex flex-wrap gap-1">';
-    html += `<button class="btn btn-sm btn-outline-secondary" onclick="pickOverridesCategory(this,'')">全部（留空）</button>`;
+    const selected = splitCategoryValue(inputEl.value);
+    let html = '<div class="d-flex flex-wrap gap-1 align-items-center">';
+    html += '<span class="small text-muted me-1">可多选（再点一次取消）：</span>';
+    html += `<button class="btn btn-sm btn-outline-secondary" type="button" onclick="pickOverridesCategory(this,'')">全部（留空）</button>`;
     for (const cat of _categoriesCache) {
-        const active = cat === current ? ' active' : '';
-        html += `<button class="btn btn-sm btn-outline-primary${active}" onclick="pickOverridesCategory(this,'${cat.replace(/'/g, "\\'")}')">${cat}</button>`;
+        const active = selected.includes(cat) ? ' active' : '';
+        html += `<button class="btn btn-sm btn-outline-primary${active}" type="button" onclick="pickOverridesCategory(this,'${cat.replace(/'/g, "\\'")}')">${cat}</button>`;
     }
     html += '</div>';
     listEl.innerHTML = html;
     listEl.style.display = 'block';
 }
 
+function splitCategoryValue(value) {
+    return String(value || '').split(/[,，、;；|]+/).map(s => s.trim()).filter(Boolean);
+}
+
 function pickOverridesCategory(btn, category) {
     const wrapper = btn.closest('.col-md-6');
     const inputEl = wrapper.querySelector('[data-override-key="TARGET_CATEGORY"]');
-    inputEl.value = category;
-    wrapper.querySelectorAll('.category-list .btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    wrapper.querySelector('.category-list').style.display = 'none';
+    if (!category) {
+        inputEl.value = '';
+        wrapper.querySelectorAll('.category-list .btn.active').forEach(b => b.classList.remove('active'));
+        return;
+    }
+    const selected = splitCategoryValue(inputEl.value);
+    const idx = selected.indexOf(category);
+    if (idx >= 0) selected.splice(idx, 1);
+    else selected.push(category);
+    inputEl.value = selected.join(',');
+    btn.classList.toggle('active', selected.includes(category));
 }
 
 // ── 创建定时任务 ──
@@ -1807,12 +1819,13 @@ async function toggleEditCategoryList(btn) {
             _categoriesLoaded = true;
         } catch (e) { showToast('加载分类失败: ' + e.message, 'danger'); return; }
     }
-    const current = (inputEl.value || '').trim();
-    let html = '<div class="d-flex flex-wrap gap-1">';
-    html += `<button class="btn btn-sm btn-outline-secondary" onclick="pickEditCategory(this,'')">全部（留空）</button>`;
+    const selected = splitCategoryValue(inputEl.value);
+    let html = '<div class="d-flex flex-wrap gap-1 align-items-center">';
+    html += '<span class="small text-muted me-1">可多选（再点一次取消）：</span>';
+    html += `<button class="btn btn-sm btn-outline-secondary" type="button" onclick="pickEditCategory(this,'')">全部（留空）</button>`;
     for (const cat of _categoriesCache) {
-        const active = cat === current ? ' active' : '';
-        html += `<button class="btn btn-sm btn-outline-primary${active}" onclick="pickEditCategory(this,'${cat.replace(/'/g, "\\'")}')">${cat}</button>`;
+        const active = selected.includes(cat) ? ' active' : '';
+        html += `<button class="btn btn-sm btn-outline-primary${active}" type="button" onclick="pickEditCategory(this,'${cat.replace(/'/g, "\\'")}')">${cat}</button>`;
     }
     html += '</div>';
     listEl.innerHTML = html;
@@ -1822,10 +1835,17 @@ async function toggleEditCategoryList(btn) {
 function pickEditCategory(btn, category) {
     const wrapper = btn.closest('.col-md-6');
     const inputEl = wrapper.querySelector('[data-edit-key="TARGET_CATEGORY"]');
-    inputEl.value = category;
-    wrapper.querySelectorAll('.category-list .btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    wrapper.querySelector('.category-list').style.display = 'none';
+    if (!category) {
+        inputEl.value = '';
+        wrapper.querySelectorAll('.category-list .btn.active').forEach(b => b.classList.remove('active'));
+        return;
+    }
+    const selected = splitCategoryValue(inputEl.value);
+    const idx = selected.indexOf(category);
+    if (idx >= 0) selected.splice(idx, 1);
+    else selected.push(category);
+    inputEl.value = selected.join(',');
+    btn.classList.toggle('active', selected.includes(category));
 }
 
 function collectEditConfigOverrides() {

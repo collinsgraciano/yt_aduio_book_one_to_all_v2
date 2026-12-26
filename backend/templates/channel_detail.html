@@ -290,25 +290,37 @@ async function toggleCategoryList(btn) {
             _categoriesLoaded = true;
         } catch (e) { showToast('加载分类失败: ' + e.message, 'danger'); return; }
     }
-    const current = (inputEl.value || '').trim();
-    let html = '<div class="d-flex flex-wrap gap-1">';
-    html += `<button class="btn btn-sm btn-outline-secondary" onclick="pickCategory(this,'')">全部（留空）</button>`;
+    const selected = splitCategoryValue(inputEl.value);
+    let html = '<div class="d-flex flex-wrap gap-1 align-items-center">';
+    html += '<span class="small text-muted me-1">可多选（再点一次取消），候选书在所选分类中随机：</span>';
+    html += `<button class="btn btn-sm btn-outline-secondary" type="button" onclick="pickCategory(this,'')">全部（留空）</button>`;
     for (const cat of _categoriesCache) {
-        const active = cat === current ? ' active' : '';
-        html += `<button class="btn btn-sm btn-outline-primary${active}" onclick="pickCategory(this,'${cat.replace(/'/g, "\\'")}')">${cat}</button>`;
+        const active = selected.includes(cat) ? ' active' : '';
+        html += `<button class="btn btn-sm btn-outline-primary${active}" type="button" onclick="pickCategory(this,'${cat.replace(/'/g, "\\'")}')">${cat}</button>`;
     }
     html += '</div>';
     listEl.innerHTML = html;
     listEl.style.display = 'block';
 }
 
+function splitCategoryValue(value) {
+    return String(value || '').split(/[,，、;；|]+/).map(s => s.trim()).filter(Boolean);
+}
+
 function pickCategory(btn, category) {
     const wrapper = btn.closest('.col-md-6');
     const inputEl = wrapper.querySelector('[data-key="TARGET_CATEGORY"]');
-    inputEl.value = category;
-    wrapper.querySelectorAll('.category-list .btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    wrapper.querySelector('.category-list').style.display = 'none';
+    if (!category) {
+        inputEl.value = '';
+        wrapper.querySelectorAll('.category-list .btn.active').forEach(b => b.classList.remove('active'));
+        return;
+    }
+    const selected = splitCategoryValue(inputEl.value);
+    const idx = selected.indexOf(category);
+    if (idx >= 0) selected.splice(idx, 1);
+    else selected.push(category);
+    inputEl.value = selected.join(',');
+    btn.classList.toggle('active', selected.includes(category));
 }
 
 let _currentAuthUrl = '';
