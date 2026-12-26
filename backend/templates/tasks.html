@@ -27,9 +27,17 @@
 <div class="tab-content">
     <!-- ═══ Tab 1: 定时任务（默认展示） ═══ -->
     <div class="tab-pane fade show active" id="tab-scheduled" role="tabpanel">
-        <!-- 创建定时任务 -->
+        <!-- 创建定时任务（默认折叠，点击标题栏或「展开」按钮才显示表单） -->
         <div class="card p-3 mb-3" id="sched-create-card">
-            <h5 class="mb-3"><i class="bi bi-plus-circle"></i> 新建定时任务</h5>
+            <div class="d-flex justify-content-between align-items-center" style="cursor:pointer" onclick="toggleSchedCreate()">
+                <h5 class="mb-0">
+                    <i class="bi bi-chevron-right" id="sched-create-toggle-icon" style="display:inline-block;transition:transform .15s"></i>
+                    <i class="bi bi-plus-circle"></i> 新建定时任务
+                    <small class="text-muted ms-2 fw-normal" id="sched-create-collapsed-hint">（已折叠，点击展开）</small>
+                </h5>
+                <button class="btn btn-outline-primary btn-sm" id="sched-create-toggle-btn" onclick="event.stopPropagation(); toggleSchedCreate()">展开</button>
+            </div>
+            <div id="sched-create-body" class="d-none mt-3">
             <div class="row g-3 align-items-end">
                 <div class="col-md-3">
                     <label class="form-label small text-muted">频道（可多选）</label>
@@ -127,6 +135,7 @@
                 <strong>固定 Cron</strong>：格式 <code>分 时 日 月 周</code>（如 <code>0 3 * * *</code> = 每天 3:00，时区为服务器本地时区）。
                 <strong>约 24 小时一次（随机错峰）</strong>：每个任务执行完毕后，按「本次执行时间 + 24 小时 ± 随机错峰（±30 分钟）」排下一次，保证同一个频道约隔 24 小时才执行一次、不会相隔几小时就执行两次；首次执行或长期停用后恢复时，会在下方时间段内随机选一个时间点（分钟粒度），每个任务独立随机，用来把同一批频道的投递错开、避免集中扎堆。
                 可多选频道，为每个频道创建相同的定时任务；到期时自动投递 HF 外包任务，VPS 中继调度器会自动派发给 Worker。
+            </div>
             </div>
         </div>
 
@@ -1003,7 +1012,24 @@ function updateSchedCountInfo(visibleCount, totalCount, kw) {
     el.textContent = kw ? `共 ${totalCount} 个任务，匹配 ${visibleCount} 个` : `共 ${totalCount} 个任务`;
 }
 
+// 新建定时任务卡片：默认折叠，点击标题栏 / 展开按钮切换
+let schedCreateExpanded = false;
+
+function toggleSchedCreate(force) {
+    schedCreateExpanded = (typeof force === 'boolean') ? force : !schedCreateExpanded;
+    const body = document.getElementById('sched-create-body');
+    if (!body) return;
+    const icon = document.getElementById('sched-create-toggle-icon');
+    const hint = document.getElementById('sched-create-collapsed-hint');
+    const btn = document.getElementById('sched-create-toggle-btn');
+    body.classList.toggle('d-none', !schedCreateExpanded);
+    if (icon) icon.style.transform = schedCreateExpanded ? 'rotate(90deg)' : 'none';
+    if (hint) hint.classList.toggle('d-none', schedCreateExpanded);
+    if (btn) btn.textContent = schedCreateExpanded ? '收起' : '展开';
+}
+
 function focusSchedCreate() {
+    toggleSchedCreate(true);
     const card = document.getElementById('sched-create-card');
     if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
     const btn = document.getElementById('sched-channel-btn');
