@@ -3,9 +3,18 @@
 {% block nav_settings %}active{% endblock %}
 
 {% block content %}
+<style>
+.drag-handle { cursor: grab; padding: 0 2px; }
+.drag-handle:active { cursor: grabbing; }
+.category-card.dragging { opacity: .45; }
+.category-card .card-header { user-select: none; }
+</style>
 <div class="d-flex justify-content-between align-items-center mb-4">
     <h3><i class="bi bi-gear"></i> 全局设置</h3>
     <div class="d-flex align-items-center gap-2">
+        <button class="btn btn-sm btn-outline-secondary" type="button" onclick="resetCategoryOrder()" title="清除自定义分类排序，恢复默认顺序">
+            <i class="bi bi-arrow-counterclockwise"></i> 默认排序
+        </button>
         <div class="input-group input-group-sm" style="width: 220px;">
             <input type="text" class="form-control" id="searchBox" placeholder="搜索配置项..." oninput="filterSettings()">
             <button class="btn btn-outline-secondary" type="button" onclick="document.getElementById('searchBox').value='';filterSettings()">
@@ -15,7 +24,7 @@
     </div>
 </div>
 
-<p class="text-muted mb-3">全局共享设置会被所有频道继承，频道级配置可覆盖此处设置。点击分类标题可折叠/展开。</p>
+<p class="text-muted mb-3">全局共享设置会被所有频道继承，频道级配置可覆盖此处设置。点击分类标题可折叠/展开；拖动分类标题左侧 <i class="bi bi-grip-vertical"></i> 手柄可调整分类顺序（自动保存）。</p>
 
 <!-- 磁盘空间管理 -->
 <div class="card mb-4 border-warning" id="disk-card">
@@ -55,9 +64,149 @@
 {% block scripts %}
 <script>
 let globalKeys = [];
-let keySchema = {};       // key → { type, label, default, options, ... }
-let categoryOrder = [];   // 保持分类顺序
-let allSettingsRaw = [];  // 原始数据，供搜索过滤
+let keySchema = {};          // key → { type, label, default, options, ... }
+let categoryOrder = [];      // schema 中的分类顺序
+let allSettingsRaw = [];     // 原始数据
+let rawByKey = {};           // key → 原始字符串值
+let originalValues = {};     // key → 表单初始可比较值（用于只提交改动项）
+let savedCategoryOrder = []; // 从 global_settings 读取的自定义分类顺序
+let renderedOrder = [];      // 当前页面实际渲染的分类顺序
+
+const CATEGORY_ORDER_KEY = 'SETTINGS_CATEGORY_ORDER';
+
+function escHtml(s) {
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function rawTruthy(v) {
+    return v === true || ['true', '1', 'yes', 'on'].includes(String(v ?? '').trim().toLowerCase());
+}
+function toBoolStr(v) {
+    return rawTruthy(v) ? 'true' : 'false';
+}
+
+// 「已存在文件处理方式」策略对应的原始两个键
+function existingPolicyValue() {
+    const skip = rawTruthy(rawByKey['SKIP_EXISTING'] ?? 'true');
+    const force = rawTruthy(rawByKey['FORCE_REPROCESS'] ?? 'false');
+    if (!skip) return 'reprocess';
+    return force ? 'reupload' : 'skip';
+}
+
+function existingPolicyFieldHtml() {
+    const cur = existingPolicyValue();
+    const opts = [
+        ['skip', '跳过已存在（复用已生成的音频、视频与上传回执）'],
+        ['reupload', '复用本地成品，仅强制重新上传 YouTube'],
+        ['reprocess', '全部重新处理（重新下载、降噪、生成并重新上传）'],
+    ];
+    return `<label class="form-label small fw-bold">已存在文件处理方式</label>
+        <select class="form-select form-select-sm" data-policy="existing" data-type="existing-policy" data-initial="${cur}">
+            ${opts.map(([v, t]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${t}</option>`).join('')}
+        </select>
+        <small class="text-muted d-block mt-1">已合并原「跳过已存在文件」「强制重新处理」两个开关。</small>`;
+}
+
+function renderSettingField(item, rawVal) {
+    const schema = keySchema[item.key] || item;
+    const key = item.key;
+    const label = schema.label || key;
+    const desc = schema.description || '';
+    const readonly = schema.readonly;
+    let input;
+
+    if (schema.type === 'bool') {
+        const checked = rawTruthy(rawVal);
+        input = `<div class="form-check form-switch mt-2">
+            <input class="form-check-input" type="checkbox" data-key="${escHtml(key)}" data-type="bool" ${checked ? 'checked' : ''} ${readonly ? 'disabled' : ''}>
+            <label class="form-check-label small">${escHtml(label)}</label>
+        </div>`;
+    } else if (schema.type === 'enum') {
+        const options = (schema.options || []).map(o =>
+            `<option value="${escHtml(o)}" ${String(rawVal) === String(o) ? 'selected' : ''}>${escHtml(o)}</option>`
+        ).join('');
+        input = `<label class="form-label small fw-bold">${escHtml(label)}</label>
+            <select class="form-select form-select-sm" data-key="${escHtml(key)}" data-type="enum" ${readonly ? 'disabled' : ''}>${options}</select>`;
+    } else if (schema.type === 'int' || schema.type === 'float') {
+        const step = schema.type === 'float' ? (schema.step || '0.1') : (schema.step || '1');
+        input = `<label class="form-label small fw-bold">${escHtml(label)}</label>
+            <input type="number" class="form-control form-control-sm" data-key="${escHtml(key)}" data-type="${schema.type}" value="${escHtml(rawVal)}" ${schema.min !== undefined ? `min="${schema.min}"` : ''} ${schema.max !== undefined ? `max="${schema.max}"` : ''} step="${step}" ${readonly ? 'readonly' : ''}>`;
+    } else {
+        // 所有文本字段（含密钥）统一显示真实值，单人使用无需隐藏
+        input = `<label class="form-label small fw-bold">${escHtml(label)}${readonly ? ' <span class="badge bg-light text-secondary">只读</span>' : ''}</label>
+            <input type="text" class="form-control form-control-sm" data-key="${escHtml(key)}" data-type="str" value="${escHtml(rawVal)}" placeholder="输入值..." ${readonly ? 'readonly' : ''}>`;
+    }
+    return `${input}${desc ? `<small class="text-muted d-block mt-1">${escHtml(desc)}</small>` : ''}`;
+}
+
+function renderCategoryCard(cat, filteredItems, totalCount, searchVal) {
+    const catId = cat.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '');
+    const shownCount = filteredItems.length;
+    const isExpanded = !!searchVal;
+    const handle = isExpanded
+        ? ''
+        : `<span class="drag-handle text-muted" title="拖拽调整分类顺序" onclick="event.stopPropagation()" onmousedown="enableCardDrag(event, this)"><i class="bi bi-grip-vertical"></i></span>`;
+
+    const mainItems = filteredItems.filter(it => !it.advanced);
+    const advItems = filteredItems.filter(it => it.advanced);
+
+    let mainHtml = '';
+    let lastSub = null;
+    let policyRendered = false;
+    for (const item of mainItems) {
+        if (item.key === 'FORCE_REPROCESS' || item.key === 'SKIP_EXISTING') {
+            if (!policyRendered) {
+                mainHtml += `<div class="col-md-6 mb-3">${existingPolicyFieldHtml()}</div>`;
+                policyRendered = true;
+            }
+            continue;
+        }
+        if (item.subsection && item.subsection !== lastSub) {
+            mainHtml += `<div class="col-12"><h6 class="text-secondary border-bottom pb-1 mt-2 mb-2">${escHtml(item.subsection)}</h6></div>`;
+        }
+        lastSub = item.subsection || null;
+        const rawVal = rawByKey[item.key] ?? '';
+        mainHtml += `<div class="col-md-6 mb-3">${renderSettingField(item, rawVal)}</div>`;
+    }
+
+    let advHtml = '';
+    if (advItems.length) {
+        advHtml = `<details class="mt-1">
+            <summary class="text-muted small" style="cursor:pointer">高级参数（${advItems.length} 项）</summary>
+            <div class="row pt-3">`;
+        for (const item of advItems) {
+            const rawVal = rawByKey[item.key] ?? '';
+            advHtml += `<div class="col-md-6 mb-3">${renderSettingField(item, rawVal)}</div>`;
+        }
+        advHtml += `</div></details>`;
+    }
+
+    return `
+    <div class="card mb-3 category-card" data-category="${escHtml(cat)}">
+        <div class="card-header d-flex align-items-center justify-content-between" style="cursor:pointer" onclick="toggleCategory('${catId}')">
+            <span class="fw-bold d-flex align-items-center gap-2">
+                ${handle}
+                <i class="bi bi-chevron-${isExpanded ? 'down' : 'right'} toggle-icon" id="icon-${catId}"></i> ${escHtml(cat)}
+            </span>
+            <span class="badge bg-secondary">${shownCount === totalCount ? shownCount : shownCount + '/' + totalCount} 项</span>
+        </div>
+        <div class="card-body" id="body-${catId}" style="${isExpanded ? '' : 'display:none;'}">
+            <div class="row">${mainHtml}</div>
+            ${advHtml}
+        </div>
+    </div>`;
+}
+
+function orderCategories(catList, saved, validSet) {
+    const res = [];
+    const seen = new Set();
+    (saved || []).forEach(c => {
+        if (validSet.has(c) && !seen.has(c)) { res.push(c); seen.add(c); }
+    });
+    catList.forEach(c => {
+        if (validSet.has(c) && !seen.has(c)) { res.push(c); seen.add(c); }
+    });
+    return res;
+}
 
 async function loadSettings() {
     try {
@@ -79,16 +228,47 @@ async function loadSettings() {
         }
 
         allSettingsRaw = settingsData.settings || [];
+        rawByKey = {};
+        for (const s of allSettingsRaw) {
+            rawByKey[s.setting_key] = s.setting_value == null ? '' : String(s.setting_value);
+        }
+
+        // 读取已保存的分类顺序
+        try {
+            const orderRaw = rawByKey[CATEGORY_ORDER_KEY] || '';
+            const parsed = orderRaw ? JSON.parse(orderRaw) : [];
+            savedCategoryOrder = Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string') : [];
+        } catch (e) {
+            savedCategoryOrder = [];
+        }
+
+        // 记录各字段初始值（用于保存时只提交变更项）
+        originalValues = {};
+        for (const [key, schema] of Object.entries(keySchema)) {
+            if (schema.type === 'bool') originalValues[key] = toBoolStr(rawByKey[key] ?? '');
+            else originalValues[key] = String(rawByKey[key] ?? '').trim();
+        }
+
         syncAiChannelPanel();
 
+        const searchVal = (document.getElementById('searchBox')?.value || '').toLowerCase().trim();
+        const visibleCats = {};
+        for (const cat of categoryOrder) {
+            const items = (categories[cat] || []).filter(item =>
+                globalSet.has(item.key)
+                && !AI_CHANNEL_HIDDEN_KEYS.includes(item.key)
+                && !item.ui_hidden
+            );
+            if (items.length) visibleCats[cat] = items;
+        }
+
+        const ordered = orderCategories(categoryOrder, savedCategoryOrder, new Set(Object.keys(visibleCats)));
         const container = document.getElementById('settings-container');
         let html = '';
+        renderedOrder = [];
 
-        for (const cat of categoryOrder) {
-            const items = (categories[cat] || []).filter(item => globalSet.has(item.key) && !AI_CHANNEL_HIDDEN_KEYS.includes(item.key));
-            if (items.length === 0) continue;
-
-            const searchVal = (document.getElementById('searchBox')?.value || '').toLowerCase().trim();
+        for (const cat of ordered) {
+            const items = visibleCats[cat];
             const filteredItems = searchVal
                 ? items.filter(item => {
                     const s = keySchema[item.key] || {};
@@ -97,76 +277,26 @@ async function loadSettings() {
                     return label.includes(searchVal) || item.key.toLowerCase().includes(searchVal) || desc.includes(searchVal);
                   })
                 : items;
-
             if (filteredItems.length === 0) continue;
-
-            const catId = cat.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '');
-            const shownCount = filteredItems.length;
-            const totalCount = items.length;
-
-            html += `
-            <div class="card mb-3 category-card" data-category="${cat}">
-                <div class="card-header d-flex align-items-center justify-content-between" style="cursor:pointer" onclick="toggleCategory('${catId}')">
-                    <span class="fw-bold"><i class="bi bi-chevron-down toggle-icon" id="icon-${catId}"></i> ${cat}</span>
-                    <span class="badge bg-secondary">${shownCount === totalCount ? shownCount : shownCount + '/' + totalCount} 项</span>
-                </div>
-                <div class="card-body" id="body-${catId}">
-                    <div class="row">`;
-
-            for (const item of filteredItems) {
-                const key = item.key;
-                const schema = keySchema[key] || {};
-                const setting = allSettingsRaw.find(s => s.setting_key === key);
-                const rawVal = setting?.setting_value ?? '';
-                const label = schema.label || key;
-                const desc = schema.description || setting?.description || '';
-                const readonly = schema.readonly;
-
-                let input;
-                if (schema.type === 'bool') {
-                    const checked = rawVal === true || rawVal === 'true' || rawVal === 'True' || rawVal === '1';
-                    input = `<div class="form-check form-switch mt-2">
-                        <input class="form-check-input" type="checkbox" data-key="${key}" data-type="bool" ${checked ? 'checked' : ''} ${readonly ? 'disabled' : ''}>
-                        <label class="form-check-label small">${label}</label>
-                    </div>`;
-                } else if (schema.type === 'enum') {
-                    const options = (schema.options || []).map(o =>
-                        `<option value="${o}" ${String(rawVal) === String(o) ? 'selected' : ''}>${o}</option>`
-                    ).join('');
-                    input = `<label class="form-label small fw-bold">${label}</label>
-                        <select class="form-select form-select-sm" data-key="${key}" data-type="enum" ${readonly ? 'disabled' : ''}>${options}</select>`;
-                } else if (schema.type === 'int' || schema.type === 'float') {
-                    const step = schema.type === 'float' ? (schema.step || '0.1') : (schema.step || '1');
-                    input = `<label class="form-label small fw-bold">${label}</label>
-                        <input type="number" class="form-control form-control-sm" data-key="${key}" data-type="${schema.type}" value="${rawVal}" ${schema.min !== undefined ? `min="${schema.min}"` : ''} ${schema.max !== undefined ? `max="${schema.max}"` : ''} step="${step}" ${readonly ? 'readonly' : ''}>`;
-                } else {
-                    // 所有文本字段（含密钥）统一显示真实值，单人使用无需隐藏
-                    input = `<label class="form-label small fw-bold">${label}${readonly ? ' <span class="badge bg-light text-secondary">只读</span>' : ''}</label>
-                        <input type="text" class="form-control form-control-sm" data-key="${key}" data-type="str" value="${rawVal}" placeholder="输入值..." ${readonly ? 'readonly' : ''}>`;
-                }
-
-                html += `<div class="col-md-6 mb-3">${input}${desc ? `<small class="text-muted d-block mt-1">${desc}</small>` : ''}</div>`;
-            }
-
-            html += `    </div>
-                </div>
-            </div>`;
+            renderedOrder.push(cat);
+            html += renderCategoryCard(cat, filteredItems, items.length, searchVal);
         }
 
         if (!html) html = '<p class="text-muted">无匹配的配置项</p>';
         container.innerHTML = html;
+        if (!searchVal) initDragSort();
     } catch (e) { showToast('加载失败: ' + e.message, 'danger'); }
 }
 
 function toggleCategory(catId) {
     const body = document.getElementById('body-' + catId);
     const icon = document.getElementById('icon-' + catId);
-    if (body.style.display === 'none') {
-        body.style.display = '';
-        icon.classList.replace('bi-chevron-right', 'bi-chevron-down');
-    } else {
-        body.style.display = 'none';
-        icon.classList.replace('bi-chevron-down', 'bi-chevron-right');
+    if (!body) return;
+    const collapsed = body.style.display === 'none';
+    body.style.display = collapsed ? '' : 'none';
+    if (icon) {
+        icon.classList.toggle('bi-chevron-down', collapsed);
+        icon.classList.toggle('bi-chevron-right', !collapsed);
     }
 }
 
@@ -174,30 +304,132 @@ function filterSettings() {
     loadSettings();
 }
 
+// ==================== 分类拖拽排序 ====================
+let dragCard = null;
+
+function enableCardDrag(evt, handle) {
+    const card = handle.closest('.category-card');
+    if (!card) return;
+    if ((document.getElementById('searchBox')?.value || '').trim()) return;
+    card.draggable = true;
+    dragCard = card;
+}
+
+function initDragSort() {
+    const container = document.getElementById('settings-container');
+    if (!container) return;
+    container.querySelectorAll('.category-card').forEach(card => {
+        card.addEventListener('dragstart', e => {
+            if (!card.draggable) return;
+            dragCard = card;
+            e.dataTransfer.effectAllowed = 'move';
+            try { e.dataTransfer.setData('text/plain', card.dataset.category || ''); } catch (_) {}
+            requestAnimationFrame(() => card.classList.add('dragging'));
+        });
+        card.addEventListener('dragend', () => {
+            card.classList.remove('dragging');
+            card.draggable = false;
+            dragCard = null;
+            persistCategoryOrder();
+        });
+        card.addEventListener('dragover', e => {
+            if (!dragCard || dragCard === card) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            const rect = card.getBoundingClientRect();
+            const after = e.clientY > rect.top + rect.height / 2;
+            const parent = card.parentNode;
+            if (after) parent.insertBefore(dragCard, card.nextSibling);
+            else parent.insertBefore(dragCard, card);
+        });
+        card.addEventListener('drop', e => e.preventDefault());
+    });
+}
+
+async function persistCategoryOrder() {
+    const cards = [...document.querySelectorAll('#settings-container .category-card')];
+    const order = cards.map(c => c.dataset.category);
+    if (JSON.stringify(order) === JSON.stringify(renderedOrder)) return;
+    const prev = renderedOrder;
+    renderedOrder = order;
+    try {
+        const result = await api('/api/config/global-settings/batch', {
+            method: 'POST',
+            body: JSON.stringify({ settings: [{ key: CATEGORY_ORDER_KEY, value: JSON.stringify(order) }] }),
+        });
+        if (result.errors && result.errors.length) {
+            throw new Error(result.errors.map(e => e.error || e.key).join('; '));
+        }
+        savedCategoryOrder = order;
+        showToast('分类顺序已保存');
+    } catch (e) {
+        renderedOrder = prev;
+        showToast('分类顺序保存失败: ' + e.message, 'danger');
+        loadSettings();
+    }
+}
+
+async function resetCategoryOrder() {
+    try {
+        const result = await api('/api/config/global-settings/batch', {
+            method: 'POST',
+            body: JSON.stringify({ settings: [{ key: CATEGORY_ORDER_KEY, value: '' }] }),
+        });
+        if (result.errors && result.errors.length) {
+            throw new Error(result.errors.map(e => e.error || e.key).join('; '));
+        }
+        savedCategoryOrder = [];
+        showToast('已恢复默认分类顺序');
+        loadSettings();
+    } catch (e) {
+        showToast('恢复默认排序失败: ' + e.message, 'danger');
+    }
+}
+
+// ==================== 保存全部（仅提交有改动的项） ====================
+function collectInputValue(el) {
+    const type = el.dataset.type || 'str';
+    if (type === 'bool') return el.checked ? 'true' : 'false';
+    if (el.tagName === 'SELECT') return el.value;
+    return el.value.trim();
+}
+
 async function saveAll() {
-    const inputs = document.querySelectorAll('[data-key]');
     const toSave = [];
+    const seen = new Set();
+    const pushChange = (key, val) => {
+        if (seen.has(key)) return;
+        const orig = originalValues[key];
+        if (orig !== undefined && orig === val) return;
+        seen.add(key);
+        toSave.push({ key, value: val });
+    };
+
+    const inputs = document.querySelectorAll('#settings-container [data-key], #settings-container [data-policy], #ai-channel-body [data-key]');
 
     for (const input of inputs) {
         if (input.disabled || input.readOnly) continue;
 
-        const key = input.dataset.key;
-        const type = input.dataset.type || 'str';
-
-        let val;
-        if (type === 'bool') {
-            val = input.checked ? 'true' : 'false';
-        } else if (input.tagName === 'SELECT') {
-            val = input.value;
-        } else {
-            val = input.value.trim();
+        if (input.dataset.policy === 'existing') {
+            const initial = input.dataset.initial || existingPolicyValue();
+            if (input.value === initial) continue;
+            const map = { skip: ['true', 'false'], reupload: ['true', 'true'], reprocess: ['false', 'true'] };
+            const pair = map[input.value] || map.skip;
+            pushChange('SKIP_EXISTING', pair[0]);
+            pushChange('FORCE_REPROCESS', pair[1]);
+            continue;
         }
 
-        // 统一处理：跳过空值和脱敏占位符（兼容旧逻辑）
-        if (!val) continue;
-        if (val.includes('****')) continue;
+        const key = input.dataset.key;
+        const type = input.dataset.type || 'str';
+        const val = collectInputValue(input);
 
-        toSave.push({ key, value: val });
+        // 数值型不允许清空；文本型允许清空为空字符串
+        if ((type === 'int' || type === 'float') && val === '') {
+            showToast(`配置项「${keySchema[key]?.label || key}」不能为空`, 'danger');
+            return;
+        }
+        pushChange(key, val);
     }
 
     if (toSave.length === 0) {
@@ -223,14 +455,17 @@ async function saveAll() {
 }
 
 // ==================== AI 通道与顺序 ====================
-const AI_CHANNEL_HIDDEN_KEYS = ['AI_PROVIDERS', 'AI_TEXT_CHAIN', 'AI_IMAGE_CHAIN'];
+const AI_CHANNEL_HIDDEN_KEYS = [
+    'AI_PROVIDERS', 'AI_TEXT_CHAIN', 'AI_IMAGE_CHAIN',
+    'AI_CONNECT_TIMEOUT', 'AI_TEXT_TIMEOUT', 'AI_IMAGE_TIMEOUT', 'AI_MAX_RETRIES',
+];
 let aiProviders = {};
 let aiChains = { text: [], image: [] };
 let aiChannelDirty = false;
 let aiChannelRawInvalid = false;
 
 function aiEsc(s) {
-    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    return escHtml(s);
 }
 
 // 用于拼进 onclick="..." 的 JS 字符串字面量（单引号包裹）
@@ -414,13 +649,27 @@ function renderAiChainSection(kind, title, hint) {
     return html;
 }
 
+function renderAiAdvancedTimeoutSection() {
+    const keys = ['AI_CONNECT_TIMEOUT', 'AI_TEXT_TIMEOUT', 'AI_IMAGE_TIMEOUT', 'AI_MAX_RETRIES'];
+    const rows = keys.map(k => {
+        const item = keySchema[k];
+        if (!item) return '';
+        return `<div class="col-md-6 mb-2">${renderSettingField(item, rawByKey[k] ?? '')}</div>`;
+    }).join('');
+    if (!rows) return '';
+    return `<details class="border rounded p-3 mb-0">
+        <summary class="fw-bold small" style="cursor:pointer">高级：AI 超时与重试</summary>
+        <div class="row pt-2">${rows}</div>
+    </details>`;
+}
+
 function renderAiChannelPanel() {
     const body = document.getElementById('ai-channel-body');
     if (!body) return;
     let html = '';
     html += `<div class="alert alert-light border small mb-3">
         <div><strong>规则：</strong>文本链与生图链<strong>相互独立</strong>，各自从上到下依次尝试；当前入口按原配置重试耗尽后才切下一个；内容审核拒绝与 401/403 等不可重试错误会立即切换。只加生图模型时只需在「生图模型顺序」中加一行，反之亦然。</div>
-        <div class="mt-1">调用链留空时沿用旧字段 <code>AI_API_BASE_URL / AI_API_KEY / AI_TEXT_MODEL / AI_TEXT_MODEL_FALLBACK / AI_IMAGE_MODEL</code>（单通道）。「检测」使用<strong>已保存</strong>的配置，修改后请先保存。</div>
+        <div class="mt-1">调用链留空时沿用旧字段（旧字段已在下方设置分类中隐藏，仅兼容保留）。「检测」使用<strong>已保存</strong>的配置，修改后请先保存。</div>
     </div>`;
     if (aiChannelRawInvalid) {
         html += `<div class="alert alert-warning small">AI_PROVIDERS 当前不是合法 JSON，已按空供应商显示；保存会覆盖原值，请先核对。</div>`;
@@ -465,6 +714,7 @@ function renderAiChannelPanel() {
     </div>`;
     html += renderAiChainSection('text', '<i class="bi bi-chat-text"></i> 文本模型顺序', '封面提示词 / SEO / Podcast 文案');
     html += renderAiChainSection('image', '<i class="bi bi-image"></i> 生图模型顺序', '书封面 / Podcast 封面');
+    html += renderAiAdvancedTimeoutSection();
     body.innerHTML = html;
 }
 
@@ -512,6 +762,19 @@ async function saveAiChannels() {
         { key: 'AI_TEXT_CHAIN', value: aiChains.text.map(it => it.provider + ':' + it.model).join(', ') },
         { key: 'AI_IMAGE_CHAIN', value: aiChains.image.map(it => it.provider + ':' + it.model).join(', ') },
     ];
+    // 高级超时/重试配置（位于本卡片内）
+    const extraInputs = document.querySelectorAll('#ai-channel-body [data-key]');
+    for (const el of extraInputs) {
+        if (el.disabled || el.readOnly) continue;
+        const key = el.dataset.key;
+        const type = el.dataset.type || 'str';
+        const val = collectInputValue(el);
+        if ((type === 'int' || type === 'float') && val === '') {
+            showToast(`配置项「${keySchema[key]?.label || key}」不能为空`, 'danger');
+            return;
+        }
+        settings.push({ key, value: val });
+    }
     try {
         const result = await api('/api/config/global-settings/batch', {
             method: 'POST',

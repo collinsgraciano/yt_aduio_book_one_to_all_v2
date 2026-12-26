@@ -144,19 +144,25 @@ def seed_global_settings() -> dict:
     """
     seeded = 0
     skipped = 0
-    for key, default_value in DEFAULT_CONFIG.items():
-        existing = get_global_setting(key)
-        if existing:
+    # 只种子化全局共享键：频道专属键存 channel_configs，不应写入 global_settings
+    existing_rows = fetch_all(
+        sql.SQL("SELECT setting_key FROM public.global_settings")
+    )
+    existing_keys = {r["setting_key"] for r in existing_rows}
+    for key in GLOBAL_CONFIG_KEYS:
+        if key not in DEFAULT_CONFIG:
+            continue
+        if key in existing_keys:
             skipped += 1
             continue
         try:
-            save_global_setting(key, str(default_value))
+            save_global_setting(key, str(DEFAULT_CONFIG[key]))
             seeded += 1
         except Exception as e:
             logger.warning(f"种子配置写入失败 {key}: {e}")
 
     logger.info(f"global_settings 种子初始化完成: 新增 {seeded}, 已有 {skipped}")
-    return {"seeded": seeded, "skipped": skipped, "total": len(DEFAULT_CONFIG)}
+    return {"seeded": seeded, "skipped": skipped, "total": len(GLOBAL_CONFIG_KEYS)}
 
 
 def build_runtime_config(channel_name: str, overrides: dict = None) -> dict:

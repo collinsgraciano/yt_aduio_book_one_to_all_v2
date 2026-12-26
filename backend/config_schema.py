@@ -11,6 +11,9 @@
   - secret: 是否敏感信息（界面脱敏）
   - global: 是否全局共享（存 global_settings 表）
   - readonly: 是否只读
+  - ui_hidden: 是否在全局设置页隐藏（仅后台/兼容保留，不在界面展示）
+  - advanced: 是否归入该分类的「高级参数」折叠区
+  - subsection: 分类内的小节标题（相邻同值项归到同一小节）
 """
 
 from __future__ import annotations
@@ -20,32 +23,34 @@ CONFIG_SCHEMA: dict[str, dict] = {
     # ═══ 🔑 密钥与认证 ═══
     "POSTGRES_DSN": {
         "type": "str", "category": "🔑 密钥与认证", "label": "PostgreSQL 连接串",
-        "default": "", "description": "PostgreSQL 数据库连接串", "secret": True, "global": True,
+        "default": "", "description": "PostgreSQL 数据库连接串（运行时由 DATABASE_URL 环境变量注入，此处值不生效）",
+        "secret": True, "global": True, "ui_hidden": True,
     },
     "AI_API_BASE_URL": {
         "type": "str", "category": "🔑 密钥与认证", "label": "统一 AI 服务地址",
         "default": "http://45.13.214.22:3000/v1",
-        "description": "OpenAI 兼容 Base URL（文本与图片生成统一走该服务）",
-        "global": True,
+        "description": "旧版单通道字段：仅当 AI_TEXT_CHAIN / AI_IMAGE_CHAIN 均为空时回落使用",
+        "global": True, "ui_hidden": True,
     },
     "AI_API_KEY": {
         "type": "str", "category": "🔑 密钥与认证", "label": "统一 AI 服务密钥",
         "default": "",
-        "description": "Bearer 认证密钥（仅存 global_settings，不写入仓库）", "secret": True, "global": True,
+        "description": "旧版单通道字段：仅当 AI 调用链为空时回落使用（仅存 global_settings，不写入仓库）",
+        "secret": True, "global": True, "ui_hidden": True,
     },
 
     # ═══ 🗄️ 数据库与表 ═══
     "BOOK_STATE_TABLE": {
         "type": "str", "category": "🗄️ 数据库与表", "label": "状态表名",
-        "default": "book_processing_states", "readonly": True,
+        "default": "book_processing_states", "readonly": True, "ui_hidden": True,
     },
     "CLOUD_RUNTIME_SETTINGS_TABLE": {
         "type": "str", "category": "🗄️ 数据库与表", "label": "云端设置表",
-        "default": "channel_runtime_settings", "readonly": True,
+        "default": "channel_runtime_settings", "readonly": True, "ui_hidden": True,
     },
     "YOUTUBE_PODCAST_SHOW_PLAYLIST_SETTING_KEY": {
         "type": "str", "category": "🗄️ 数据库与表", "label": "Show Playlist键名",
-        "default": "podcast_longform_show_playlist_id", "readonly": True,
+        "default": "podcast_longform_show_playlist_id", "readonly": True, "ui_hidden": True,
     },
     "REMOTE_DATABASE_URL": {
         "type": "str", "category": "🗄️ 数据库与表", "label": "远程数据库DSN",
@@ -59,17 +64,14 @@ CONFIG_SCHEMA: dict[str, dict] = {
         "type": "str", "category": "📁 存储路径", "label": "输出根目录",
         "default": "/data/output", "description": "输出根目录",
     },
-    "LOCAL_MUSIC_DIR": {
-        "type": "str", "category": "📁 存储路径", "label": "本地音乐目录",
-        "default": "/data/music",
-    },
     "MUSIC_DIR": {
-        "type": "str", "category": "📁 存储路径", "label": "BGM源目录",
+        "type": "str", "category": "📁 存储路径", "label": "BGM音乐目录",
         "default": "/data/music",
+        "description": "BGM 混音使用的本地音乐源目录（原 LOCAL_MUSIC_DIR 已合并到此项）",
     },
     "YOUTUBE_PODCAST_FONT_CACHE_DIRNAME": {
         "type": "str", "category": "📁 存储路径", "label": "字体缓存目录名",
-        "default": "_podcast_font_cache", "readonly": True,
+        "default": "_podcast_font_cache", "readonly": True, "ui_hidden": True,
     },
 
     # ═══ 📥 下载与网络 ═══
@@ -141,23 +143,23 @@ CONFIG_SCHEMA: dict[str, dict] = {
         "type": "bool", "category": "⚙️ 流程控制", "label": "静默模式",
         "default": True,
     },
+    "PRIORITIZE_INTERRUPTED_BOOKS": {
+        "type": "bool", "category": "⚙️ 流程控制", "label": "优先恢复中断书籍",
+        "default": True,
+    },
     "CLEANUP_COMPLETED_SPLIT_STATES": {
         "type": "bool", "category": "⚙️ 流程控制", "label": "清理已完成状态",
-        "default": True,
+        "default": True, "subsection": "清理与磁盘",
     },
     "CLEANUP_INTERMEDIATE_FILES_AFTER_SUCCESS": {
         "type": "bool", "category": "⚙️ 流程控制", "label": "结束后清理中间文件",
-        "default": True, "global": True,
+        "default": True, "global": True, "subsection": "清理与磁盘",
         "description": "任务结束后（无论成功/失败/中断/跳过）自动删除 book_dir 中的中间文件（章节音频、降噪音频、MP4、封面等），仅保留结果报告和上传回执。断点续跑信息已在数据库中，开启可防止磁盘被残留文件占满",
     },
     "STATE_CLEANUP_TTL_HOURS": {
         "type": "int", "category": "⚙️ 流程控制", "label": "残留状态保留小时数",
-        "default": 24, "min": 0, "max": 720, "global": True,
+        "default": 24, "min": 0, "max": 720, "global": True, "subsection": "清理与磁盘",
         "description": "book_processing_states 中超过该小时数未更新的断点状态会被每小时一次的定时清理删除（默认 24 小时；0 = 关闭定时清理）。书已处理成功（books.status 含该频道）但残留的状态行会被立即清理，不受此值影响",
-    },
-    "PRIORITIZE_INTERRUPTED_BOOKS": {
-        "type": "bool", "category": "⚙️ 流程控制", "label": "优先恢复中断书籍",
-        "default": True,
     },
 
     # ═══ 🔊 音频处理 ═══
@@ -217,27 +219,27 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "BGM_DUCK_THRESHOLD_DB": {
         "type": "int", "category": "🔊 音频处理", "label": "侧链阈值(dB)",
-        "default": -30, "min": -60, "max": 0,
+        "default": -30, "min": -60, "max": 0, "advanced": True,
         "description": "sidechain模式：旁白RMS超过此固定阈值时触发BGM压缩",
     },
     "BGM_DUCK_THRESHOLD_OFFSET_DB": {
         "type": "int", "category": "🔊 音频处理", "label": "自适应阈值偏移(dB)",
-        "default": -5, "min": -30, "max": 0,
+        "default": -5, "min": -30, "max": 0, "advanced": True,
         "description": "sidechain_adaptive模式：侧链阈值=旁白RMS+此偏移，使不同章节BGM/旁白比例恒定",
     },
     "BGM_DUCK_RATIO": {
         "type": "int", "category": "🔊 音频处理", "label": "侧链压缩比",
-        "default": 8, "min": 1, "max": 20,
+        "default": 8, "min": 1, "max": 20, "advanced": True,
         "description": "BGM被压缩的比率，越高则说话时BGM越安静",
     },
     "BGM_DUCK_ATTACK_MS": {
         "type": "int", "category": "🔊 音频处理", "label": "侧链启动(ms)",
-        "default": 5, "min": 1, "max": 100,
+        "default": 5, "min": 1, "max": 100, "advanced": True,
         "description": "旁白开始时BGM被压低的速度",
     },
     "BGM_DUCK_RELEASE_MS": {
         "type": "int", "category": "🔊 音频处理", "label": "侧链释放(ms)",
-        "default": 400, "min": 50, "max": 3000,
+        "default": 400, "min": 50, "max": 3000, "advanced": True,
         "description": "旁白结束后BGM恢复的速度",
     },
     "BGM_INTRO_OUTRO_SECONDS": {
@@ -283,34 +285,34 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "AI_TEXT_MODEL": {
         "type": "str", "category": "🎨 AI 生成", "label": "AI 文本模型",
-        "default": "gpt-6-mini",
+        "default": "gpt-6-mini", "ui_hidden": True,
         "description": "旧版单通道文本模型（仅当 AI_TEXT_CHAIN 留空时生效；封面提示词 / SEO / Podcast 文案）",
     },
     "AI_TEXT_MODEL_FALLBACK": {
         "type": "str", "category": "🎨 AI 生成", "label": "AI 文本备选模型",
-        "default": "gpt-6",
-        "description": "主文本模型失败时自动切换到该模型；留空则不启用备选",
+        "default": "gpt-6", "ui_hidden": True,
+        "description": "旧版单通道备选文本模型（仅当 AI_TEXT_CHAIN 留空时生效）",
     },
     "AI_IMAGE_MODEL": {
         "type": "str", "category": "🎨 AI 生成", "label": "AI 生图模型",
-        "default": "gpt-image-2.6",
-        "description": "统一 AI 服务生图模型（book 封面与 Podcast 封面共用）",
+        "default": "gpt-image-2.6", "ui_hidden": True,
+        "description": "旧版单通道生图模型（仅当 AI_IMAGE_CHAIN 留空时生效）",
     },
     "AI_CONNECT_TIMEOUT": {
         "type": "int", "category": "🎨 AI 生成", "label": "AI 连接超时(秒)",
-        "default": 30, "min": 5, "max": 120,
+        "default": 30, "min": 5, "max": 120, "ui_hidden": True,
     },
     "AI_TEXT_TIMEOUT": {
         "type": "int", "category": "🎨 AI 生成", "label": "AI 文本读取超时(秒)",
-        "default": 120, "min": 10, "max": 600,
+        "default": 120, "min": 10, "max": 600, "ui_hidden": True,
     },
     "AI_IMAGE_TIMEOUT": {
         "type": "int", "category": "🎨 AI 生成", "label": "AI 生图读取超时(秒)",
-        "default": 300, "min": 30, "max": 900,
+        "default": 300, "min": 30, "max": 900, "ui_hidden": True,
     },
     "AI_MAX_RETRIES": {
         "type": "int", "category": "🎨 AI 生成", "label": "AI 最大重试次数",
-        "default": 3, "min": 1, "max": 10,
+        "default": 3, "min": 1, "max": 10, "ui_hidden": True,
     },
 
     # ═══ 📺 YouTube 上传 ═══
@@ -376,68 +378,63 @@ CONFIG_SCHEMA: dict[str, dict] = {
         "description": "静态封面视频的关键帧间隔（1fps 下即帧数）。设大值可显著降低视频流码率",
     },
 
-    # ═══ 📦 Telegram 音频缓存 ═══
-    "ENABLE_TG_AUDIO_CACHE": {
-        "type": "bool", "category": "📦 Telegram 音频缓存", "label": "启用TG音频缓存",
-        "default": True,
-        "description": "启用后，已上传到 Telegram 的章节将直接从 TG 下载已降噪音频，跳过原始下载和 DeepFilter",
-        "global": True,
-    },
-    "TG_BOT_TOKEN": {
-        "type": "str", "category": "📦 Telegram 音频缓存", "label": "TG Bot Token",
-        "default": "", "secret": True, "global": True,
-        "description": "Telegram Bot Token，支持逗号分隔的多个 Token 实现多 Bot 轮换下载（如：token1,token2,token3）。每个文件用上传时记录的 bot_user_id 匹配对应的 Token 下载，避免单 Bot 触发 TG API 限流",
-    },
-    "TG_CHAT_ID": {
-        "type": "str", "category": "📦 Telegram 音频缓存", "label": "TG Chat ID",
-        "default": "", "global": True,
-        "description": "音频缓存所在的 Telegram 聊天/频道 ID",
-    },
-    "ONLY_TG_CACHED_BOOKS": {
-        "type": "bool", "category": "📦 Telegram 音频缓存", "label": "仅TG缓存完整书",
-        "default": False,
-        "description": "启用后，只处理所有章节音频均已DF降噪并上传到TG的书籍（通常由「仅TG缓存完整书」任务按钮自动设置，无需手动开启）",
-        "global": True,
-    },
-    "TG_SERIAL_DOWNLOAD": {
-        "type": "bool", "category": "📦 Telegram 音频缓存", "label": "串行下载",
-        "default": True,
-        "description": "启用后，TG 音频逐个串行下载（一次只下载一个章节），避免并发请求触发 Telegram API 限流或 DNS 解析失败",
-        "global": True,
-    },
-    "TG_DOWNLOAD_INTERVAL_SECONDS": {
-        "type": "int", "category": "📦 Telegram 音频缓存", "label": "下载间隔(秒)",
-        "default": 5, "min": 0, "max": 60,
-        "description": "每完成一个 TG 章节下载后，等待多少秒再下载下一个（防止请求过快被 Telegram 限流）",
-        "global": True,
-    },
-
-    # ═══ 🤗 HF 音频缓存（三级取源·第一级） ═══
+    # ═══ 📦 音频缓存（三级取源：HF → TG → 掌阅直链） ═══
+    # ── 🤗 HF 音频缓存（第一级，优先尝试） ──
     "ENABLE_HF_AUDIO_CACHE": {
-        "type": "bool", "category": "🤗 HF 音频缓存", "label": "启用HF音频缓存",
+        "type": "bool", "category": "📦 音频缓存（HF → TG）", "label": "启用HF音频缓存",
         "default": True,
         "description": "三级取源第一级：优先从 Hugging Face 数据集直链下载已降噪章节音频（跳过原始下载与 DeepFilter）；未命中或失败自动回退 TG 缓存 → 掌阅直链",
         "global": True,
     },
     "HF_AUDIO_REPO": {
-        "type": "str", "category": "🤗 HF 音频缓存", "label": "HF 数据集仓库",
+        "type": "str", "category": "📦 音频缓存（HF → TG）", "label": "HF 数据集仓库",
         "default": "PeterllTaylor/tg-aduio", "global": True,
         "description": "音频缓存所在 Hugging Face dataset 仓库（key 布局 audio/<book_id>/<chapter_id>.mp3，与 audiobook_chapters 表一一对应）",
     },
     "HF_AUDIO_REVISION": {
-        "type": "str", "category": "🤗 HF 音频缓存", "label": "HF 分支/版本",
+        "type": "str", "category": "📦 音频缓存（HF → TG）", "label": "HF 分支/版本",
         "default": "main", "global": True,
         "description": "数据集 revision（分支、tag 或 commit SHA），默认 main",
     },
     "HF_AUDIO_TOKEN": {
-        "type": "str", "category": "🤗 HF 音频缓存", "label": "HF 只读 Token",
+        "type": "str", "category": "📦 音频缓存（HF → TG）", "label": "HF 只读 Token",
         "default": "", "secret": True, "global": True,
         "description": "可选。公开仓库匿名即可下载，留空即可；填写后以 Bearer 方式附带（更高限速或私有仓库需要）",
     },
     "HF_AUDIO_TIMEOUT_SECONDS": {
-        "type": "int", "category": "🤗 HF 音频缓存", "label": "下载超时(秒)",
+        "type": "int", "category": "📦 音频缓存（HF → TG）", "label": "HF 下载超时(秒)",
         "default": 300, "min": 10, "max": 1800, "global": True,
         "description": "单次 HF 章节音频下载的读取超时（秒），超时/断流后按断点续传重试",
+    },
+    # ── 📦 Telegram 音频缓存（第二级，HF 未命中时回退） ──
+    "ENABLE_TG_AUDIO_CACHE": {
+        "type": "bool", "category": "📦 音频缓存（HF → TG）", "label": "启用TG音频缓存",
+        "default": True,
+        "description": "启用后，已上传到 Telegram 的章节将直接从 TG 下载已降噪音频，跳过原始下载和 DeepFilter",
+        "global": True,
+    },
+    "TG_BOT_TOKEN": {
+        "type": "str", "category": "📦 音频缓存（HF → TG）", "label": "TG Bot Token",
+        "default": "", "secret": True, "global": True,
+        "description": "Telegram Bot Token，支持逗号分隔的多个 Token 实现多 Bot 轮换下载（如：token1,token2,token3）。每个文件用上传时记录的 bot_user_id 匹配对应的 Token 下载，避免单 Bot 触发 TG API 限流",
+    },
+    "ONLY_TG_CACHED_BOOKS": {
+        "type": "bool", "category": "📦 音频缓存（HF → TG）", "label": "仅TG缓存完整书",
+        "default": False,
+        "description": "启用后，只处理所有章节音频均已DF降噪并上传到TG的书籍（通常由「仅TG缓存完整书」任务按钮自动设置，无需手动开启）",
+        "global": True,
+    },
+    "TG_SERIAL_DOWNLOAD": {
+        "type": "bool", "category": "📦 音频缓存（HF → TG）", "label": "串行下载",
+        "default": True,
+        "description": "启用后，TG 音频逐个串行下载（一次只下载一个章节），避免并发请求触发 Telegram API 限流或 DNS 解析失败",
+        "global": True,
+    },
+    "TG_DOWNLOAD_INTERVAL_SECONDS": {
+        "type": "int", "category": "📦 音频缓存（HF → TG）", "label": "下载间隔(秒)",
+        "default": 5, "min": 0, "max": 60,
+        "description": "每完成一个 TG 章节下载后，等待多少秒再下载下一个（防止请求过快被 Telegram 限流）",
+        "global": True,
     },
 
     # ── 本地化 ──
@@ -451,7 +448,7 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "YOUTUBE_LOCALIZATION_LOCALES": {
         "type": "str", "category": "📺 YouTube 上传", "label": "本地化地区",
-        "default": "zh-TW,zh-HK,zh-SG,zh-Hant",
+        "default": "zh-TW,zh-HK,zh-SG,zh-Hant", "advanced": True,
     },
     "YOUTUBE_TRADITIONAL_LOCALE": {
         "type": "str", "category": "📺 YouTube 上传", "label": "主要繁体地区",
@@ -459,11 +456,11 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "YOUTUBE_TRADITIONAL_OPENCC_CONFIG": {
         "type": "str", "category": "📺 YouTube 上传", "label": "OpenCC配置",
-        "default": "s2t",
+        "default": "s2t", "advanced": True,
     },
     "ENABLE_AUTO_INSTALL_OPENCC": {
         "type": "bool", "category": "📺 YouTube 上传", "label": "自动安装OpenCC",
-        "default": True,
+        "default": True, "advanced": True,
     },
 
     # ── 标签 ──
@@ -499,7 +496,7 @@ CONFIG_SCHEMA: dict[str, dict] = {
     },
     "YOUTUBE_PODCAST_IMAGE_MAX_BYTES": {
         "type": "int", "category": "📺 YouTube 上传", "label": "封面大小上限(字节)",
-        "default": 2097152, "readonly": True,
+        "default": 2097152, "readonly": True, "ui_hidden": True,
     },
     "YOUTUBE_PODCAST_AI_RETRY_BASE_SECONDS": {
         "type": "float", "category": "📺 YouTube 上传", "label": "AI重试间隔(秒)",
