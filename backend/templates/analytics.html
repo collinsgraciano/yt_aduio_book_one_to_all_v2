@@ -7,6 +7,53 @@
     th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
     th.sortable:hover { color: #0d6efd; }
     tr.summary-row td { border-bottom-width: 2px; }
+
+    /* 每日播放：汇总指标 */
+    .daily-stat { flex: 0 1 auto; min-width: 136px; background: #f8f9fb; border: 1px solid #e9edf3; border-radius: 10px; padding: 8px 14px; }
+    .daily-stat .ds-label { font-size: .74rem; color: #6c757d; margin-bottom: 2px; }
+    .daily-stat .ds-value { font-size: 1.12rem; font-weight: 700; color: #212529; font-variant-numeric: tabular-nums; line-height: 1.25; }
+    .daily-stat .ds-sub { font-size: .72rem; color: #8a94a6; margin-top: 2px; }
+    .daily-loading { padding: 48px 0; text-align: center; color: #6c757d; }
+
+    /* 日历视图 */
+    .cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+    .cal-weekday { text-align: center; font-size: .8rem; font-weight: 600; color: #6c757d; padding: 2px 0 4px; }
+    .cal-cell { min-height: 96px; border: 1px solid #e3e8ef; border-radius: 10px; background: #fff; padding: 7px 9px; display: flex; flex-direction: column; gap: 2px; overflow: hidden; transition: box-shadow .15s ease; }
+    .cal-cell:hover { box-shadow: 0 3px 12px rgba(13,110,253,.16); z-index: 1; }
+    .cal-empty { background: transparent; border-color: transparent; pointer-events: none; }
+    .cal-head { display: flex; justify-content: space-between; align-items: center; line-height: 1.2; }
+    .cal-day { font-size: .86rem; font-weight: 600; color: #495057; font-variant-numeric: tabular-nums; }
+    .cal-today-tag { font-size: .68rem; color: #0d6efd; font-weight: 600; }
+    .cal-value-row { margin-top: auto; display: flex; align-items: baseline; gap: 4px; min-width: 0; flex-wrap: nowrap; }
+    .cal-value { font-size: clamp(.82rem, 1.05vw, 1.12rem); font-weight: 700; color: #0b5ed7; font-variant-numeric: tabular-nums; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cal-value-empty { color: #ced4da; font-weight: 500; }
+    .cal-regressed { flex-shrink: 0; font-size: .64rem; padding: 1px 4px; border-radius: 4px; background: #fff3cd; color: #997404; border: 1px solid #ffe69c; font-weight: 600; white-space: nowrap; }
+    .cal-sub { font-size: .72rem; color: #8a94a6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1em; }
+    .cal-level-0 { background: #fff; }
+    .cal-level-1 { background: #f0f6ff; border-color: #d6e4ff; }
+    .cal-level-2 { background: #e0ecff; border-color: #c3d8ff; }
+    .cal-level-3 { background: #c7ddff; border-color: #a8c8ff; }
+    .cal-level-4 { background: #a9c9ff; border-color: #86b3ff; }
+    .cal-level-3 .cal-value, .cal-level-4 .cal-value { color: #0a3d91; }
+    .cal-nodata, .cal-future { background: #f8f9fb; border-color: #edf0f4; }
+    .cal-nodata .cal-day, .cal-future .cal-day { color: #adb5bd; font-weight: 500; }
+    .cal-future { border-style: dashed; }
+    .cal-today { outline: 2px solid #0d6efd; outline-offset: -2px; }
+    @media (max-width: 768px) {
+        .cal-grid { gap: 4px; }
+        .cal-cell { min-height: 72px; padding: 4px 5px; border-radius: 6px; }
+        .cal-sub { display: none; }
+        .cal-today-tag { display: none; }
+    }
+
+    /* 折线图 */
+    .line-wrap { position: relative; width: 100%; }
+    .line-wrap svg { display: block; width: 100%; height: auto; }
+    .line-tooltip { position: absolute; pointer-events: none; background: rgba(33,37,41,.94); color: #fff; font-size: .78rem; line-height: 1.5; padding: 7px 10px; border-radius: 8px; white-space: nowrap; transform: translate(-50%, calc(-100% - 10px)); z-index: 5; box-shadow: 0 4px 14px rgba(0,0,0,.22); }
+    .line-tooltip.below { transform: translate(-50%, 14px); }
+    .line-tooltip .tt-date { font-weight: 600; margin-bottom: 2px; }
+    .line-tooltip .tt-val { color: #9ec5fe; font-weight: 700; }
+    .line-tooltip .tt-note { color: #ffd98a; }
 </style>
 
 <div class="d-flex justify-content-between align-items-center mb-4">
@@ -16,6 +63,43 @@
         <button class="btn btn-primary" id="btn-sync" onclick="syncNow()">
             <i class="bi bi-arrow-clockwise"></i> 刷新数据
         </button>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header bg-white py-3">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                <strong class="me-1"><i class="bi bi-calendar3"></i> 每日播放</strong>
+                <div class="btn-group btn-group-sm" role="group" aria-label="月份切换">
+                    <button type="button" class="btn btn-outline-secondary" id="btn-prev-month" onclick="shiftMonth(-1)" title="上一月" aria-label="上一月">
+                        <i class="bi bi-chevron-left"></i>
+                    </button>
+                    <button type="button" class="btn btn-outline-secondary" id="btn-next-month" onclick="shiftMonth(1)" title="下一月" aria-label="下一月">
+                        <i class="bi bi-chevron-right"></i>
+                    </button>
+                </div>
+                <input type="month" class="form-control form-control-sm" id="month-picker" style="width: 150px;" onchange="onMonthPick()" aria-label="选择月份">
+                <span class="text-muted small" id="month-hint"></span>
+            </div>
+            <div class="btn-group btn-group-sm" role="group" aria-label="视图切换">
+                <button type="button" class="btn btn-outline-primary active" id="btn-view-calendar" onclick="setView('calendar')">
+                    <i class="bi bi-calendar3"></i> 日历视图
+                </button>
+                <button type="button" class="btn btn-outline-primary" id="btn-view-line" onclick="setView('line')">
+                    <i class="bi bi-graph-up"></i> 折线图
+                </button>
+            </div>
+        </div>
+    </div>
+    <div class="card-body">
+        <div class="d-flex flex-wrap gap-2 mb-3" id="daily-summary"></div>
+        <div id="daily-view-calendar"></div>
+        <div id="daily-view-line" class="d-none"></div>
+        <div class="text-muted small mt-3">
+            日历与折线图共用同一份按日统计数据：日播放量 = 当日各频道（累计播放 − 上一次快照累计播放）之和，与下方频道概览口径一致；
+            累计回退按 0 展示并标注「回退」，悬停可查看原始负值；无快照的日期显示为「—」并在折线图中留空。
+        </div>
     </div>
 </div>
 
@@ -51,6 +135,413 @@
 
 {% block scripts %}
 <script>
+// ═══════════════════════════════════════════════════════════
+// 每日播放：日历视图 / 折线图（共用同一份月度数据）
+// ═══════════════════════════════════════════════════════════
+const DAILY_WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const DAILY_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+let dailyState = { data: null, month: null, view: 'calendar', seq: 0, loading: false };
+
+function fmtCompact(v) {
+    if (v === null || v === undefined) return '-';
+    const n = Number(v);
+    const abs = Math.abs(n);
+    if (abs >= 1e8) return parseFloat((n / 1e8).toFixed(2)) + '亿';
+    if (abs >= 1e5) return parseFloat((n / 1e4).toFixed(1)) + '万';
+    return fmtNum(n);
+}
+
+function niceCeil(v) {
+    if (!(v > 0)) return 1;
+    const exp = Math.floor(Math.log10(v));
+    const base = Math.pow(10, exp);
+    const frac = v / base;
+    let nice;
+    if (frac <= 1) nice = 1;
+    else if (frac <= 2) nice = 2;
+    else if (frac <= 5) nice = 5;
+    else nice = 10;
+    return nice * base;
+}
+
+function buildCalendarHtml(data) {
+    const maxVal = data.days.reduce((m, d) => Math.max(m, d.daily_views || 0), 0);
+    let html = '<div class="cal-grid">';
+    for (const w of DAILY_WEEKDAYS) html += `<div class="cal-weekday">${w}</div>`;
+    for (let i = 0; i < data.first_weekday - 1; i++) html += '<div class="cal-cell cal-empty" aria-hidden="true"></div>';
+
+    for (const d of data.days) {
+        const val = d.daily_views;
+        let cls = 'cal-cell';
+        let title = d.date;
+        let valueHtml = '<span class="cal-value cal-value-empty">—</span>';
+        let sub = '';
+
+        if (val === null || val === undefined) {
+            if (d.is_future) {
+                cls += ' cal-future';
+                sub = '未到日期';
+                title += ' · 未来日期';
+            } else {
+                cls += ' cal-nodata';
+                sub = '无快照';
+                title += ' · 无快照数据';
+            }
+        } else {
+            let level = 0;
+            if (val > 0 && maxVal > 0) level = Math.min(4, Math.max(1, Math.ceil(val / maxVal * 4)));
+            cls += ` cal-level-${level}`;
+            valueHtml = `<span class="cal-value">${fmtCompact(val)}</span>`;
+            if (d.regressed) {
+                valueHtml += '<span class="cal-regressed">回退</span>';
+                title += ` · 日播放原始差值 ${fmtNum(d.raw_daily_views)}（累计回退，按 0 展示）`;
+            } else {
+                title += ` · 日播放 ${fmtNum(val)}`;
+            }
+            if (d.channels) {
+                title += ` · ${d.channels} 个频道`;
+                sub = `${d.channels} 个频道`;
+            }
+        }
+        if (d.is_today) cls += ' cal-today';
+
+        html += `<div class="${cls}" title="${_escHtml(title)}">
+            <div class="cal-head"><span class="cal-day">${d.day}</span>${d.is_today ? '<span class="cal-today-tag">今天</span>' : ''}</div>
+            <div class="cal-value-row">${valueHtml}</div>
+            <div class="cal-sub">${sub}</div>
+        </div>`;
+    }
+    html += '</div>';
+    return html;
+}
+
+const LINE_GEOM = { W: 960, H: 340, padL: 62, padR: 20, padT: 18, padB: 40 };
+
+function buildLineChartHtml(data) {
+    const { W, H, padL, padR, padT, padB } = LINE_GEOM;
+    const days = data.days;
+    const n = days.length;
+    const vals = days.map(d => (d.daily_views === null || d.daily_views === undefined) ? null : Number(d.daily_views));
+    const present = vals.filter(v => v !== null);
+    if (!present.length) {
+        return `<div class="daily-loading"><i class="bi bi-graph-down d-block fs-3 mb-2"></i>${_escHtml(data.month_label)} 暂无播放快照数据，无法绘制折线图</div>`;
+    }
+
+    const innerW = W - padL - padR;
+    const innerH = H - padT - padB;
+    const baseY = padT + innerH;
+    const maxVal = Math.max(...present, 0);
+    const yMax = niceCeil(maxVal);
+    const xAt = i => padL + (n <= 1 ? innerW / 2 : (i / (n - 1)) * innerW);
+    const yAt = v => padT + innerH - (v / yMax) * innerH;
+
+    // 水平网格与 Y 轴刻度
+    const TICKS = 4;
+    let grid = '';
+    for (let t = 0; t <= TICKS; t++) {
+        const v = (yMax / TICKS) * t;
+        const yy = yAt(v).toFixed(1);
+        grid += `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="${t === 0 ? '#ced4da' : '#e9ecef'}" stroke-width="1"${t === 0 ? '' : ' stroke-dasharray="3 4"'}/>`;
+        grid += `<text x="${padL - 10}" y="${(yAt(v) + 4).toFixed(1)}" text-anchor="end" font-size="12" fill="#6c757d">${fmtCompact(Math.round(v))}</text>`;
+    }
+
+    // X 轴日期刻度（避免最后一天与前一刻度重叠）
+    let xTicks = [1, 5, 10, 15, 20, 25].filter(d => d <= n);
+    if (!xTicks.includes(n)) {
+        if (n - xTicks[xTicks.length - 1] < 3) xTicks[xTicks.length - 1] = n;
+        else xTicks.push(n);
+    }
+    let xLabels = '';
+    for (const dayNum of xTicks) {
+        const xx = xAt(dayNum - 1).toFixed(1);
+        xLabels += `<line x1="${xx}" y1="${baseY}" x2="${xx}" y2="${baseY + 4}" stroke="#ced4da"/>`;
+        xLabels += `<text x="${xx}" y="${H - 12}" text-anchor="middle" font-size="12" fill="#6c757d">${dayNum}日</text>`;
+    }
+
+    // 按连续有数据的区间拆分折线，无快照日期留空
+    const segments = [];
+    let cur = [];
+    vals.forEach((v, i) => {
+        if (v === null) {
+            if (cur.length) { segments.push(cur); cur = []; }
+        } else {
+            cur.push({ i, v });
+        }
+    });
+    if (cur.length) segments.push(cur);
+
+    let areaPaths = '';
+    let linePaths = '';
+    for (const seg of segments) {
+        const pts = seg.map(p => `${xAt(p.i).toFixed(1)},${yAt(p.v).toFixed(1)}`);
+        if (seg.length > 1) {
+            linePaths += `<path d="M${pts.join(' L')}" fill="none" stroke="#0d6efd" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>`;
+            const first = seg[0];
+            const last = seg[seg.length - 1];
+            areaPaths += `<path d="M${xAt(first.i).toFixed(1)},${baseY} L${pts.join(' L')} L${xAt(last.i).toFixed(1)},${baseY} Z" fill="url(#dailyAreaGrad)"/>`;
+        }
+    }
+
+    let points = '';
+    days.forEach((d, i) => {
+        const v = vals[i];
+        if (v === null) return;
+        const reg = d.regressed;
+        points += `<circle cx="${xAt(i).toFixed(1)}" cy="${yAt(v).toFixed(1)}" r="${reg ? 4.5 : 3.5}" fill="${reg ? '#dc3545' : '#0d6efd'}" stroke="#fff" stroke-width="1.5"/>`;
+    });
+
+    return `<div class="line-wrap" id="line-wrap">
+        <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${_escHtml(data.month_label)} 日播放量折线图">
+            <defs>
+                <linearGradient id="dailyAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#0d6efd" stop-opacity="0.22"/>
+                    <stop offset="100%" stop-color="#0d6efd" stop-opacity="0.02"/>
+                </linearGradient>
+            </defs>
+            ${grid}
+            ${xLabels}
+            ${areaPaths}
+            ${linePaths}
+            ${points}
+            <rect id="line-overlay" x="${padL}" y="${padT}" width="${innerW}" height="${innerH}" fill="transparent" style="cursor: crosshair;"/>
+            <line id="line-guide" x1="0" y1="${padT}" x2="0" y2="${baseY}" stroke="#0d6efd" stroke-width="1" stroke-dasharray="4 3" opacity="0" style="pointer-events: none;"/>
+            <circle id="line-hover-dot" r="5.5" fill="#0d6efd" stroke="#fff" stroke-width="2" opacity="0" style="pointer-events: none;"/>
+        </svg>
+        <div class="line-tooltip d-none" id="line-tooltip"></div>
+    </div>`;
+}
+
+function bindLineChartEvents(data) {
+    const wrap = document.getElementById('line-wrap');
+    if (!wrap) return;
+    const svg = wrap.querySelector('svg');
+    const overlay = document.getElementById('line-overlay');
+    const guide = document.getElementById('line-guide');
+    const dot = document.getElementById('line-hover-dot');
+    const tip = document.getElementById('line-tooltip');
+    const { W, H, padL, padR, padT, padB } = LINE_GEOM;
+    const innerW = W - padL - padR;
+    const innerH = H - padT - padB;
+    const baseY = padT + innerH;
+    const days = data.days;
+    const n = days.length;
+    const vals = days.map(d => (d.daily_views === null || d.daily_views === undefined) ? null : Number(d.daily_views));
+    const maxVal = Math.max(...vals.filter(v => v !== null), 0);
+    const yMax = niceCeil(maxVal);
+    const xAt = i => padL + (n <= 1 ? innerW / 2 : (i / (n - 1)) * innerW);
+    const yAt = v => padT + innerH - (v / yMax) * innerH;
+
+    function showAt(i) {
+        i = Math.max(0, Math.min(n - 1, i));
+        const d = days[i];
+        const v = vals[i];
+        const cx = xAt(i);
+        const cy = v === null ? baseY : yAt(v);
+        guide.setAttribute('x1', cx);
+        guide.setAttribute('x2', cx);
+        guide.setAttribute('opacity', '1');
+        dot.setAttribute('cx', cx);
+        dot.setAttribute('cy', cy);
+
+        if (v === null) {
+            dot.setAttribute('opacity', '0');
+            tip.innerHTML = `<div class="tt-date">${d.date}</div><div class="tt-note">${d.is_future ? '未来日期' : '无快照数据'}</div>`;
+        } else {
+            dot.setAttribute('opacity', '1');
+            dot.setAttribute('fill', d.regressed ? '#dc3545' : '#0d6efd');
+            let body = `<div class="tt-date">${d.date}</div><div>日播放量：<span class="tt-val">${fmtNum(v)}</span></div>`;
+            if (d.regressed) body += `<div class="tt-note">原始差值 ${fmtNum(d.raw_daily_views)}（累计回退，按 0 展示）</div>`;
+            if (d.channels) body += `<div style="color:#adb5bd">${d.channels} 个频道</div>`;
+            tip.innerHTML = body;
+        }
+        tip.classList.remove('d-none');
+        tip.style.left = Math.max(9, Math.min(91, cx / W * 100)) + '%';
+        const topPct = cy / H * 100;
+        tip.style.top = topPct + '%';
+        tip.classList.toggle('below', topPct < 30);
+    }
+
+    function hide() {
+        guide.setAttribute('opacity', '0');
+        dot.setAttribute('opacity', '0');
+        tip.classList.add('d-none');
+    }
+
+    function onPointer(clientX) {
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width) return;
+        const mx = (clientX - rect.left) / rect.width * W;
+        const i = n <= 1 ? 0 : Math.round((mx - padL) / innerW * (n - 1));
+        showAt(i);
+    }
+
+    overlay.addEventListener('mousemove', e => onPointer(e.clientX));
+    overlay.addEventListener('mouseleave', hide);
+    overlay.addEventListener('touchstart', e => { if (e.touches[0]) onPointer(e.touches[0].clientX); }, { passive: true });
+    overlay.addEventListener('touchmove', e => { if (e.touches[0]) onPointer(e.touches[0].clientX); }, { passive: true });
+    overlay.addEventListener('touchend', hide);
+}
+
+function renderDailySummary(data) {
+    const el = document.getElementById('daily-summary');
+    const s = data.summary || {};
+    if (!s.active_days) {
+        el.innerHTML = `<div class="text-muted small py-1"><i class="bi bi-info-circle"></i> ${_escHtml(data.month_label)} 暂无播放快照数据，可切换月份查看其他日期。</div>`;
+        return;
+    }
+    const best = s.best_day;
+    const bestSub = best ? `${Number(best.date.slice(5, 7))}月${best.day}日` : '';
+    el.innerHTML = `
+        <div class="daily-stat">
+            <div class="ds-label">月总播放量</div>
+            <div class="ds-value">${fmtNum(s.total_views)}</div>
+            <div class="ds-sub">按日播放量累加</div>
+        </div>
+        <div class="daily-stat">
+            <div class="ds-label">日均播放量</div>
+            <div class="ds-value">${fmtNum(s.avg_daily)}</div>
+            <div class="ds-sub">${s.active_days} 天有数据</div>
+        </div>
+        <div class="daily-stat">
+            <div class="ds-label">最高单日</div>
+            <div class="ds-value">${fmtNum(best.daily_views)}</div>
+            <div class="ds-sub">${_escHtml(bestSub)}</div>
+        </div>
+        <div class="daily-stat">
+            <div class="ds-label">有数据天数</div>
+            <div class="ds-value">${s.active_days} <span class="fs-6 fw-normal text-muted">/ ${data.days_in_month} 天</span></div>
+            <div class="ds-sub">${s.regressed_days ? `<span class="text-warning-emphasis">含 ${s.regressed_days} 天累计回退</span>` : '无累计回退'}</div>
+        </div>`;
+}
+
+function setMonthButtons(data) {
+    const prevBtn = document.getElementById('btn-prev-month');
+    const nextBtn = document.getElementById('btn-next-month');
+    const picker = document.getElementById('month-picker');
+    const hint = document.getElementById('month-hint');
+    if (!data) {
+        prevBtn.disabled = true;
+        nextBtn.disabled = true;
+        return;
+    }
+    prevBtn.disabled = !!(data.min_month && data.prev_month < data.min_month);
+    nextBtn.disabled = !!(data.max_month && data.next_month > data.max_month);
+    picker.min = data.min_month || '';
+    picker.max = data.max_month || '';
+    picker.value = data.month;
+    hint.textContent = (data.min_month && data.max_month) ? `可选 ${data.min_month} ~ ${data.max_month}` : '';
+}
+
+function renderDailyView() {
+    const data = dailyState.data;
+    const calEl = document.getElementById('daily-view-calendar');
+    const lineEl = document.getElementById('daily-view-line');
+    const isCal = dailyState.view === 'calendar';
+    calEl.classList.toggle('d-none', !isCal);
+    lineEl.classList.toggle('d-none', isCal);
+    if (!data) return;
+    if (isCal) {
+        calEl.innerHTML = buildCalendarHtml(data);
+    } else {
+        lineEl.innerHTML = buildLineChartHtml(data);
+        bindLineChartEvents(data);
+    }
+}
+
+function renderDaily() {
+    const data = dailyState.data;
+    if (!data) return;
+    setMonthButtons(data);
+    renderDailySummary(data);
+    renderDailyView();
+}
+
+function renderDailyLoading() {
+    document.getElementById('daily-summary').innerHTML = '';
+    const spinner = '<div class="daily-loading"><span class="spinner-border spinner-border-sm me-2"></span>加载每日播放数据...</div>';
+    document.getElementById('daily-view-calendar').innerHTML = spinner;
+    document.getElementById('daily-view-line').innerHTML = spinner;
+    const calEl = document.getElementById('daily-view-calendar');
+    const lineEl = document.getElementById('daily-view-line');
+    calEl.classList.toggle('d-none', dailyState.view !== 'calendar');
+    lineEl.classList.toggle('d-none', dailyState.view !== 'line');
+    setMonthButtons(null);
+}
+
+function renderDailyError(msg) {
+    document.getElementById('daily-summary').innerHTML = '';
+    const html = `<div class="daily-loading text-danger">
+        <i class="bi bi-exclamation-triangle d-block fs-3 mb-2"></i>加载每日播放失败：${_escHtml(msg)}
+        <div class="mt-2"><button type="button" class="btn btn-sm btn-outline-secondary" onclick="loadDaily(dailyState.month)">重试</button></div>
+    </div>`;
+    document.getElementById('daily-view-calendar').innerHTML = html;
+    document.getElementById('daily-view-line').innerHTML = html;
+}
+
+async function loadDaily(month) {
+    const seq = ++dailyState.seq;
+    dailyState.loading = true;
+    if (month) document.getElementById('month-picker').value = month;
+    renderDailyLoading();
+    try {
+        const qs = month ? `?month=${encodeURIComponent(month)}` : '';
+        const data = await api('/api/analytics/daily' + qs);
+        if (seq !== dailyState.seq) return;
+        dailyState.data = data;
+        dailyState.month = data.month;
+        dailyState.loading = false;
+        renderDaily();
+    } catch (e) {
+        if (seq !== dailyState.seq) return;
+        dailyState.loading = false;
+        dailyState.data = null;
+        if (month) dailyState.month = month;
+        renderDailyError(e.message);
+        showToast('加载每日播放失败: ' + e.message, 'danger');
+    }
+}
+
+function setView(view) {
+    if (view !== 'calendar' && view !== 'line') return;
+    dailyState.view = view;
+    document.getElementById('btn-view-calendar').classList.toggle('active', view === 'calendar');
+    document.getElementById('btn-view-line').classList.toggle('active', view === 'line');
+    renderDailyView();
+}
+
+function shiftMonth(delta) {
+    const data = dailyState.data;
+    if (!data || dailyState.loading) return;
+    const target = delta < 0 ? data.prev_month : data.next_month;
+    if (delta < 0 && data.min_month && target < data.min_month) return;
+    if (delta > 0 && data.max_month && target > data.max_month) return;
+    loadDaily(target);
+}
+
+function onMonthPick() {
+    const picker = document.getElementById('month-picker');
+    const data = dailyState.data;
+    const val = picker.value;
+    if (!DAILY_MONTH_RE.test(val)) {
+        if (data) picker.value = data.month;
+        return;
+    }
+    if (data && data.min_month && val < data.min_month) {
+        showToast(`可选月份范围为 ${data.min_month} ~ ${data.max_month}`, 'warning');
+        picker.value = data.month;
+        return;
+    }
+    if (data && data.max_month && val > data.max_month) {
+        showToast(`可选月份范围为 ${data.min_month} ~ ${data.max_month}`, 'warning');
+        picker.value = data.month;
+        return;
+    }
+    loadDaily(val);
+}
+
+// ═══════════════════════════════════════════════════════════
+// 频道概览表格
+// ═══════════════════════════════════════════════════════════
 let allRows = [];
 let sortKey = 'daily_views';
 let sortDir = 'desc';   // 默认按日播放从多到少
@@ -202,7 +693,7 @@ async function syncNow() {
                 showToast(`已刷新 ${res.synced} 个频道`);
             }
         }
-        await loadOverview();
+        await Promise.all([loadOverview(), loadDaily(dailyState.month)]);
     } catch (e) {
         showToast('刷新失败: ' + e.message, 'danger');
     } finally {
@@ -211,6 +702,7 @@ async function syncNow() {
     }
 }
 
+loadDaily(null);
 loadOverview();
 </script>
 {% endblock %}

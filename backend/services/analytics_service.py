@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
-from datetime import datetime, timedelta
+from calendar import monthrange
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
@@ -313,6 +315,195 @@ def get_overview() -> list[dict]:
             "weekly_span_days": (r["snapshot_date"] - r["week_date"]).days if (r.get("snapshot_date") and r.get("week_date")) else None,
         })
     return result
+
+
+# ═══════════════════════════════════════════════════════════
+# 按日播放统计（日历视图 / 折线图共用同一份月度数据）
+# ═══════════════════════════════════════════════════════════
+
+_MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+
+
+def month_bounds(year: int, month: int) -> tuple[date, date, int]:
+    """返回 (月初, 月末, 当月天数)。"""
+    days = monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, days), days
+
+
+def shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
+    """月份加减 delta 个月，返回 (年, 月)。"""
+    idx = year * 12 + (month - 1) + delta
+    return idx // 12, idx % 12 + 1
+
+
+def _fmt_month(year: int, month: int) -> str:
+    return f"{year:04d}-{month:02d}"
+
+
+def parse_month(month: str | None, today: date | None = None) -> tuple[int, int]:
+    """解析 YYYY-MM；缺省取当前月（北京时间）。格式非法抛 ValueError。"""
+    if month is None or str(month).strip() == "":
+        t = today or _today()
+        return t.year, t.month
+    m = _MONTH_RE.match(str(month).strip())
+    if not m:
+        raise ValueError("月份格式应为 YYYY-MM（例如 2026-12）")
+    year, mon = int(m.group(1)), int(m.group(2))
+    if not (2000 <= year <= 2100):
+        raise ValueError("年份超出支持范围（2000-2100）")
+    return year, mon
+
+
+def build_daily_series(
+    year: int,
+    month: int,
+    rows: list[dict] | None,
+    today: date,
+    min_month: str | None = None,
+    max_month: str | None = None,
+) -> dict:
+    """把按日聚合查询结果整理成整月逐日数据（日历与折线图共用）。
+
+    rows 每项：stat_date、raw_daily_views（当日各频道「累计 − 上次快照」之和）、
+    channel_count、regressed_channels。缺失的日期补 null（无快照），
+    累计回退的日期按 0 展示并标记 regressed，原始负值保留在 raw_daily_views。
+    """
+    start, end, days_in_month = month_bounds(year, month)
+    first_weekday = start.isoweekday()  # 周一=1 … 周日=7
+
+    by_date: dict[date, dict] = {}
+    for r in rows or []:
+        d = r.get("stat_date")
+        if isinstance(d, str):
+            d = date.fromisoformat(d)
+        if isinstance(d, datetime):
+            d = d.date()
+        if d is not None:
+            by_date[d] = r
+
+    days: list[dict] = []
+    active_days = 0
+    regressed_days = 0
+    total_views = 0
+    raw_total_views = 0
+    best_day: dict | None = None
+
+    for day in range(1, days_in_month + 1):
+        d = date(year, month, day)
+        r = by_date.get(d)
+        raw_val = r.get("raw_daily_views") if r else None
+        item = {
+            "date": d.isoformat(),
+            "day": day,
+            "daily_views": None,
+            "raw_daily_views": None,
+            "has_data": False,
+            "regressed": False,
+            "channels": 0,
+            "is_today": d == today,
+            "is_future": d > today,
+        }
+        if r is not None and raw_val is not None:
+            raw = int(raw_val)
+            channels = int(r.get("channel_count") or 0)
+            display = max(raw, 0)
+            regressed = raw < 0
+            item.update({
+                "daily_views": display,
+                "raw_daily_views": raw,
+                "has_data": True,
+                "regressed": regressed,
+                "channels": channels,
+            })
+            active_days += 1
+            total_views += display
+            raw_total_views += raw
+            if regressed:
+                regressed_days += 1
+            if best_day is None or display > best_day["daily_views"]:
+                best_day = {"date": d.isoformat(), "day": day, "daily_views": display}
+        days.append(item)
+
+    prev_y, prev_m = shift_month(year, month, -1)
+    next_y, next_m = shift_month(year, month, 1)
+    prev_month = _fmt_month(prev_y, prev_m)
+    next_month = _fmt_month(next_y, next_m)
+    cur_month = _fmt_month(year, month)
+    if not min_month or min_month > cur_month:
+        min_month = min_month or cur_month
+    if not max_month:
+        max_month = cur_month
+
+    return {
+        "month": cur_month,
+        "month_label": f"{year}年{month}月",
+        "year": year,
+        "month_num": month,
+        "days_in_month": days_in_month,
+        "first_weekday": first_weekday,
+        "today": today.isoformat(),
+        "prev_month": prev_month,
+        "next_month": next_month,
+        "min_month": min_month,
+        "max_month": max_month,
+        "days": days,
+        "summary": {
+            "total_views": total_views if active_days else None,
+            "raw_total_views": raw_total_views if active_days else None,
+            "active_days": active_days,
+            "avg_daily": round(total_views / active_days) if active_days else None,
+            "regressed_days": regressed_days,
+            "best_day": best_day,
+        },
+    }
+
+
+def get_daily_stats(month: str | None = None) -> dict:
+    """查询指定月份的逐日播放量。
+
+    日播放口径与频道概览完全一致：每个频道当日「累计播放 − 上一次快照累计播放」，
+    再对所有频道求和；某频道首次快照没有上一次快照，不计入该日。
+    """
+    year, mon = parse_month(month)
+    start, end, _ = month_bounds(year, mon)
+    today = _today()
+
+    rows = fetch_all(
+        sql.SQL("""
+            WITH snap AS (
+                SELECT
+                    channel_name,
+                    stat_date,
+                    total_views,
+                    LAG(total_views) OVER (
+                        PARTITION BY channel_name ORDER BY stat_date
+                    ) AS prev_views
+                FROM public.channel_view_snapshots
+                WHERE stat_date <= %s
+            )
+            SELECT
+                stat_date,
+                SUM(total_views - prev_views) AS raw_daily_views,
+                COUNT(*) AS channel_count,
+                COUNT(*) FILTER (WHERE total_views < prev_views) AS regressed_channels
+            FROM snap
+            WHERE stat_date >= %s AND prev_views IS NOT NULL
+            GROUP BY stat_date
+            ORDER BY stat_date
+        """),
+        (end, start),
+    )
+
+    bounds = fetch_one(sql.SQL("""
+        SELECT MIN(stat_date) AS min_date, MAX(stat_date) AS max_date
+        FROM public.channel_view_snapshots
+    """))
+    min_month = None
+    if bounds and bounds.get("min_date"):
+        min_month = _fmt_month(bounds["min_date"].year, bounds["min_date"].month)
+    max_month = _fmt_month(today.year, today.month)
+
+    return build_daily_series(year, mon, rows, today=today, min_month=min_month, max_month=max_month)
 
 
 # ═══════════════════════════════════════════════════════════
