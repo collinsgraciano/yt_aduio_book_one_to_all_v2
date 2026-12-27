@@ -8,6 +8,10 @@
     th.sortable:hover { color: #0d6efd; }
     tr.summary-row td { border-bottom-width: 2px; }
 
+    /* 每日播放：折叠头部 */
+    .daily-collapse-header { cursor: pointer; user-select: none; }
+    .daily-collapse-header:hover strong { color: #0d6efd; }
+
     /* 每日播放：汇总指标 */
     .daily-stat { flex: 0 1 auto; min-width: 136px; background: #f8f9fb; border: 1px solid #e9edf3; border-radius: 10px; padding: 8px 14px; }
     .daily-stat .ds-label { font-size: .74rem; color: #6c757d; margin-bottom: 2px; }
@@ -67,10 +71,22 @@
 </div>
 
 <div class="card mb-4">
-    <div class="card-header bg-white py-3">
-        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <div class="card-header bg-white py-3 d-flex flex-wrap justify-content-between align-items-center gap-2 daily-collapse-header"
+         id="daily-header" role="button" tabindex="0" aria-expanded="false" aria-controls="daily-body"
+         onclick="toggleDailySection()" onkeydown="onDailyHeaderKey(event)">
+        <div class="d-flex align-items-center gap-2">
+            <strong><i class="bi bi-calendar3"></i> 每日播放</strong>
+            <span class="text-muted small" id="daily-collapsed-hint">点击展开日历视图 / 折线图</span>
+        </div>
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="btn-toggle-daily"
+                onclick="event.stopPropagation(); toggleDailySection()">
+            <span id="daily-toggle-text">展开</span>
+            <i class="bi bi-chevron-down ms-1" id="daily-toggle-icon"></i>
+        </button>
+    </div>
+    <div class="card-body d-none" id="daily-body">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
             <div class="d-flex flex-wrap align-items-center gap-2">
-                <strong class="me-1"><i class="bi bi-calendar3"></i> 每日播放</strong>
                 <div class="btn-group btn-group-sm" role="group" aria-label="月份切换">
                     <button type="button" class="btn btn-outline-secondary" id="btn-prev-month" onclick="shiftMonth(-1)" title="上一月" aria-label="上一月">
                         <i class="bi bi-chevron-left"></i>
@@ -91,14 +107,13 @@
                 </button>
             </div>
         </div>
-    </div>
-    <div class="card-body">
         <div class="d-flex flex-wrap gap-2 mb-3" id="daily-summary"></div>
         <div id="daily-view-calendar"></div>
         <div id="daily-view-line" class="d-none"></div>
         <div class="text-muted small mt-3">
-            日历与折线图共用同一份按日统计数据：日播放量 = 当日各频道（累计播放 − 上一次快照累计播放）之和，与下方频道概览口径一致；
-            累计回退按 0 展示并标注「回退」，悬停可查看原始负值；无快照的日期显示为「—」并在折线图中留空。
+            日历与折线图共用同一份按日统计数据：日播放量 = 当日未回退频道（累计播放 − 上一次快照累计播放）之和；
+            某个频道累计回退时，其负值不计入当日日播放量与总日播放，仅在该日标注「含回退」并在悬停提示中展示；
+            无快照的日期显示为「—」并在折线图中留空。
         </div>
     </div>
 </div>
@@ -106,7 +121,8 @@
 <div class="alert alert-light border small mb-3">
     每天 06:00 自动抓取一次频道累计播放量（不随页面刷新抓取）；日播放 = 今日累计 − 上一次快照，近 7 天 = 今日累计 − 7 天前快照。
     YouTube 累计数据通常滞后约 1 天，数据源为频道公开统计，抓取走频道自身代理。
-    若累计播放量比上次快照低（视频被删除 / 下架 / 播放量被清零等），该格显示 0 并标注「累计回退」，原负值在悬停提示中可见。
+    若累计播放量比上次快照低（视频被删除 / 下架 / 播放量被清零等），该格显示 0 并标注「累计回退」，原负值在悬停提示中可见；
+    累计回退的频道不计入「总日播放」合计（合计行会注明剔除了几个回退频道）。
     点击「日播放 / 近 7 天 / 订阅数 / 视频数」表头可按对应字段排序（默认按日播放从多到少）。
 </div>
 
@@ -140,7 +156,7 @@
 // ═══════════════════════════════════════════════════════════
 const DAILY_WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const DAILY_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
-let dailyState = { data: null, month: null, view: 'calendar', seq: 0, loading: false };
+let dailyState = { data: null, month: null, view: 'calendar', expanded: false, seq: 0, loading: false };
 
 function fmtCompact(v) {
     if (v === null || v === undefined) return '-';
@@ -193,8 +209,11 @@ function buildCalendarHtml(data) {
             cls += ` cal-level-${level}`;
             valueHtml = `<span class="cal-value">${fmtCompact(val)}</span>`;
             if (d.regressed) {
-                valueHtml += '<span class="cal-regressed">回退</span>';
-                title += ` · 日播放原始差值 ${fmtNum(d.raw_daily_views)}（累计回退，按 0 展示）`;
+                // 回退频道的负值已从日播放中剔除，仅提示该日含回退频道
+                const regN = d.regressed_channels || 0;
+                const ex = d.excluded_views || 0;
+                valueHtml += '<span class="cal-regressed">含回退</span>';
+                title += ` · 日播放 ${fmtNum(val)}（已剔除 ${regN} 个回退频道，负值 ${fmtNum(ex)} 未计入）`;
             } else {
                 title += ` · 日播放 ${fmtNum(val)}`;
             }
@@ -350,7 +369,11 @@ function bindLineChartEvents(data) {
             dot.setAttribute('opacity', '1');
             dot.setAttribute('fill', d.regressed ? '#dc3545' : '#0d6efd');
             let body = `<div class="tt-date">${d.date}</div><div>日播放量：<span class="tt-val">${fmtNum(v)}</span></div>`;
-            if (d.regressed) body += `<div class="tt-note">原始差值 ${fmtNum(d.raw_daily_views)}（累计回退，按 0 展示）</div>`;
+            if (d.regressed) {
+                const regN = d.regressed_channels || 0;
+                const ex = d.excluded_views || 0;
+                body += `<div class="tt-note">含 ${regN} 个回退频道，负值 ${fmtNum(ex)} 未计入总日播放</div>`;
+            }
             if (d.channels) body += `<div style="color:#adb5bd">${d.channels} 个频道</div>`;
             tip.innerHTML = body;
         }
@@ -395,7 +418,7 @@ function renderDailySummary(data) {
         <div class="daily-stat">
             <div class="ds-label">月总播放量</div>
             <div class="ds-value">${fmtNum(s.total_views)}</div>
-            <div class="ds-sub">按日播放量累加</div>
+            <div class="ds-sub">${s.regressed_days ? `已剔除 ${s.regressed_days} 天回退频道` : '按日播放量累加'}</div>
         </div>
         <div class="daily-stat">
             <div class="ds-label">日均播放量</div>
@@ -410,7 +433,7 @@ function renderDailySummary(data) {
         <div class="daily-stat">
             <div class="ds-label">有数据天数</div>
             <div class="ds-value">${s.active_days} <span class="fs-6 fw-normal text-muted">/ ${data.days_in_month} 天</span></div>
-            <div class="ds-sub">${s.regressed_days ? `<span class="text-warning-emphasis">含 ${s.regressed_days} 天累计回退</span>` : '无累计回退'}</div>
+            <div class="ds-sub">${s.regressed_days ? `<span class="text-warning-emphasis">含 ${s.regressed_days} 天频道回退</span>` : '无频道回退'}</div>
         </div>`;
 }
 
@@ -501,6 +524,36 @@ async function loadDaily(month) {
     }
 }
 
+// ─── 折叠 / 展开（默认折叠，首次展开时才请求数据）───
+function setDailyExpanded(expanded) {
+    dailyState.expanded = !!expanded;
+    const body = document.getElementById('daily-body');
+    const header = document.getElementById('daily-header');
+    const hint = document.getElementById('daily-collapsed-hint');
+    const text = document.getElementById('daily-toggle-text');
+    const icon = document.getElementById('daily-toggle-icon');
+    body.classList.toggle('d-none', !expanded);
+    header.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    hint.textContent = expanded ? '' : '点击展开日历视图 / 折线图';
+    text.textContent = expanded ? '收起' : '展开';
+    icon.className = `bi ${expanded ? 'bi-chevron-up' : 'bi-chevron-down'} ms-1`;
+}
+
+function toggleDailySection() {
+    const expanded = !dailyState.expanded;
+    setDailyExpanded(expanded);
+    if (expanded && !dailyState.data && !dailyState.loading) {
+        loadDaily(dailyState.month);
+    }
+}
+
+function onDailyHeaderKey(e) {
+    if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleDailySection();
+    }
+}
+
 function setView(view) {
     if (view !== 'calendar' && view !== 'line') return;
     dailyState.view = view;
@@ -575,6 +628,24 @@ function sumField(rows, key) {
     return has ? sum : null;
 }
 
+// 总日播放：累计回退（daily_views < 0）的频道不计入合计，仅统计非负增量
+function sumDailyForTotal(rows) {
+    let has = false;
+    let sum = 0;
+    let excluded = 0;
+    for (const r of rows) {
+        const v = r.daily_views;
+        if (v === null || v === undefined || isNaN(Number(v))) continue;
+        has = true;
+        if (Number(v) < 0) {
+            excluded += 1;
+            continue;
+        }
+        sum += Number(v);
+    }
+    return { has, sum, excluded };
+}
+
 function setSort(key) {
     if (sortKey === key) {
         sortDir = sortDir === 'desc' ? 'asc' : 'desc';
@@ -625,16 +696,19 @@ function renderTable() {
     }
 
     const sumTotal = sumField(rows, 'total_views');
-    const sumDaily = sumField(rows, 'daily_views');
+    const dailySum = sumDailyForTotal(rows);
     const sumWeekly = sumField(rows, 'weekly_views');
     const sumSubs = sumField(rows, 'total_subs');
     const sumVideos = sumField(rows, 'total_videos');
 
-    // 汇总行（位于数据行上方）：总日播放 / 总近 7 天
+    // 汇总行（位于数据行上方）：总日播放（不含回退频道） / 总近 7 天
+    const dailyTotalHtml = !dailySum.has
+        ? '<span class="text-muted">-</span>'
+        : `${fmtDelta(dailySum.sum)}${dailySum.excluded ? `<div class="small fw-normal text-warning-emphasis">不含 ${dailySum.excluded} 个回退频道</div>` : ''}`;
     let html = `<tr class="table-light fw-bold summary-row">
         <td>合计 <span class="text-muted fw-normal small">(${rows.length} 个频道)</span></td>
         <td class="text-end">${fmtNum(sumTotal)}</td>
-        <td class="text-end"><div class="small text-muted fw-normal">总日播放</div><div>${sumDaily === null ? '<span class="text-muted">-</span>' : fmtDelta(sumDaily)}</div></td>
+        <td class="text-end"><div class="small text-muted fw-normal">总日播放</div><div>${dailyTotalHtml}</div></td>
         <td class="text-end"><div class="small text-muted fw-normal">总近 7 天</div><div>${sumWeekly === null ? '<span class="text-muted">-</span>' : fmtDelta(sumWeekly)}</div></td>
         <td class="text-end">${fmtNum(sumSubs)}</td>
         <td class="text-end">${fmtNum(sumVideos)}</td>
@@ -693,6 +767,7 @@ async function syncNow() {
                 showToast(`已刷新 ${res.synced} 个频道`);
             }
         }
+        // 手动刷新后无论折叠与否都同步刷新每日播放数据，保证展开时看到的是最新快照
         await Promise.all([loadOverview(), loadDaily(dailyState.month)]);
     } catch (e) {
         showToast('刷新失败: ' + e.message, 'danger');
@@ -702,7 +777,7 @@ async function syncNow() {
     }
 }
 
-loadDaily(null);
+setDailyExpanded(false);
 loadOverview();
 </script>
 {% endblock %}

@@ -364,9 +364,10 @@ def build_daily_series(
 ) -> dict:
     """把按日聚合查询结果整理成整月逐日数据（日历与折线图共用）。
 
-    rows 每项：stat_date、raw_daily_views（当日各频道「累计 − 上次快照」之和）、
-    channel_count、regressed_channels。缺失的日期补 null（无快照），
-    累计回退的日期按 0 展示并标记 regressed，原始负值保留在 raw_daily_views。
+    rows 每项：stat_date、raw_daily_views（当日未回退频道的「累计 − 上次快照」之和）、
+    excluded_views（当日回退频道的负值合计，<=0）、channel_count、regressed_channels。
+    口径：某个频道当日累计回退时，其负值不计入当日总日播放（excluded_views 仅用于提示）。
+    缺失的日期补 null（无快照）。
     """
     start, end, days_in_month = month_bounds(year, month)
     first_weekday = start.isoweekday()  # 周一=1 … 周日=7
@@ -385,7 +386,7 @@ def build_daily_series(
     active_days = 0
     regressed_days = 0
     total_views = 0
-    raw_total_views = 0
+    excluded_total = 0
     best_day: dict | None = None
 
     for day in range(1, days_in_month + 1):
@@ -396,32 +397,35 @@ def build_daily_series(
             "date": d.isoformat(),
             "day": day,
             "daily_views": None,
-            "raw_daily_views": None,
+            "excluded_views": 0,
             "has_data": False,
             "regressed": False,
+            "regressed_channels": 0,
             "channels": 0,
             "is_today": d == today,
             "is_future": d > today,
         }
         if r is not None and raw_val is not None:
-            raw = int(raw_val)
+            included = max(int(raw_val), 0)
+            excluded = min(int(r.get("excluded_views") or 0), 0)
             channels = int(r.get("channel_count") or 0)
-            display = max(raw, 0)
-            regressed = raw < 0
+            reg_channels = int(r.get("regressed_channels") or 0)
+            regressed = reg_channels > 0
             item.update({
-                "daily_views": display,
-                "raw_daily_views": raw,
+                "daily_views": included,
+                "excluded_views": excluded,
                 "has_data": True,
                 "regressed": regressed,
+                "regressed_channels": reg_channels,
                 "channels": channels,
             })
             active_days += 1
-            total_views += display
-            raw_total_views += raw
+            total_views += included
+            excluded_total += excluded
             if regressed:
                 regressed_days += 1
-            if best_day is None or display > best_day["daily_views"]:
-                best_day = {"date": d.isoformat(), "day": day, "daily_views": display}
+            if best_day is None or included > best_day["daily_views"]:
+                best_day = {"date": d.isoformat(), "day": day, "daily_views": included}
         days.append(item)
 
     prev_y, prev_m = shift_month(year, month, -1)
@@ -449,7 +453,7 @@ def build_daily_series(
         "days": days,
         "summary": {
             "total_views": total_views if active_days else None,
-            "raw_total_views": raw_total_views if active_days else None,
+            "excluded_views": excluded_total if active_days else None,
             "active_days": active_days,
             "avg_daily": round(total_views / active_days) if active_days else None,
             "regressed_days": regressed_days,
@@ -461,8 +465,9 @@ def build_daily_series(
 def get_daily_stats(month: str | None = None) -> dict:
     """查询指定月份的逐日播放量。
 
-    日播放口径与频道概览完全一致：每个频道当日「累计播放 − 上一次快照累计播放」，
-    再对所有频道求和；某频道首次快照没有上一次快照，不计入该日。
+    日播放口径与频道概览完全一致：每个频道当日「累计播放 − 上一次快照累计播放」；
+    但累计回退的频道（差值为负）不计入总日播放，只统计未回退频道的正增量之和。
+    某频道首次快照没有上一次快照，不计入该日。
     """
     year, mon = parse_month(month)
     start, end, _ = month_bounds(year, mon)
@@ -483,7 +488,8 @@ def get_daily_stats(month: str | None = None) -> dict:
             )
             SELECT
                 stat_date,
-                SUM(total_views - prev_views) AS raw_daily_views,
+                SUM(GREATEST(total_views - prev_views, 0)) AS raw_daily_views,
+                SUM(LEAST(total_views - prev_views, 0))    AS excluded_views,
                 COUNT(*) AS channel_count,
                 COUNT(*) FILTER (WHERE total_views < prev_views) AS regressed_channels
             FROM snap
