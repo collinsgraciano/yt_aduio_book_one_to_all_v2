@@ -196,6 +196,9 @@ else
 fi
 
 echo "  重启服务..."
+# 先 down 再 up：直接 up -d 在容器需要重建时可能因同名冲突失败，把 web/relay/postgres
+# 留在 Created/Exited 状态导致服务中断（2026-12-28 实测）。down 不带 -v，命名卷数据不受影响。
+$DC down --remove-orphans
 $DC up -d
 echo ""
 
