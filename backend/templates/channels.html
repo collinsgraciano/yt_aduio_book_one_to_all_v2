@@ -56,7 +56,11 @@
             <div class="modal-header"><h5 class="modal-title">新增频道</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
             <div class="modal-body">
                 <div id="reuse-source-banner" class="alert alert-success py-2 small d-none mb-3"></div>
-                <div class="mb-3"><label class="form-label">频道名（唯一标识）</label><input class="form-control" id="ch-name" placeholder="如: my_channel"></div>
+                <div class="mb-3">
+                    <label class="form-label">频道名（唯一标识）</label>
+                    <input class="form-control" id="ch-name" placeholder="如: my_channel" autocomplete="off" oninput="onChannelNameInput(false)" onblur="onChannelNameInput(true)">
+                    <div class="form-text" id="ch-name-feedback">频道名不能与已有频道重复（不区分大小写），也不能包含空格或斜杠。</div>
+                </div>
                 <div class="mb-3"><label class="form-label">显示名</label><input class="form-control" id="ch-display" placeholder="可选（复用配置时不沿用来源显示名，留空则默认同频道名）" onchange="onAddConfigChange()"></div>
                 <div class="mb-3"><label class="form-label">分组</label><input class="form-control" id="ch-group" placeholder="可选，如: A组" list="group-list"><datalist id="group-list"></datalist></div>
                 <div class="mb-3"><label class="form-label">描述</label><textarea class="form-control" id="ch-desc" rows="2" onchange="onAddConfigChange()"></textarea></div>
@@ -471,9 +475,56 @@ async function batchDeleteChannels() {
     } catch (e) { showToast('批量删除失败: ' + e.message, 'danger'); }
 }
 
+function _normChannelName(name) {
+    return String(name == null ? '' : name).trim().toLowerCase();
+}
+
+// 在已加载的频道列表中查找同名频道（不区分大小写、忽略首尾空格）
+function findExistingChannelByName(name) {
+    const key = _normChannelName(name);
+    if (!key) return null;
+    return _allChannels.find(ch => _normChannelName(ch.channel_name) === key) || null;
+}
+
+// 校验新增频道的频道名：返回错误提示，返回空串表示可用
+function validateNewChannelName(name) {
+    const trimmed = String(name == null ? '' : name).trim();
+    if (!trimmed) return '请输入频道名';
+    if (/\s/.test(trimmed) || trimmed.includes('/')) return '频道名不能包含空格或斜杠';
+    const existing = findExistingChannelByName(trimmed);
+    if (existing) return `频道名「${existing.channel_name}」已存在，请换一个频道名`;
+    return '';
+}
+
+// 显示 / 清除频道名输入框的错误提示（msg 为空时恢复默认说明）
+function setChannelNameError(msg) {
+    const input = document.getElementById('ch-name');
+    const fb = document.getElementById('ch-name-feedback');
+    if (!input || !fb) return;
+    input.classList.toggle('is-invalid', !!msg);
+    fb.textContent = msg || '频道名不能与已有频道重复（不区分大小写），也不能包含空格或斜杠。';
+    fb.classList.toggle('text-danger', !!msg);
+}
+
+function onChannelNameInput(showEmpty) {
+    const input = document.getElementById('ch-name');
+    if (!input) return;
+    const value = input.value.trim();
+    if (!value) { setChannelNameError(showEmpty ? '请输入频道名' : ''); return; }
+    setChannelNameError(validateNewChannelName(input.value));
+}
+
 function _readNewChannelForm() {
     const name = document.getElementById('ch-name').value.trim();
-    if (!name) { showToast('请输入频道名', 'warning'); return null; }
+    const nameErr = validateNewChannelName(name);
+    if (nameErr) {
+        setChannelNameError(nameErr);
+        showToast(nameErr, 'warning');
+        const input = document.getElementById('ch-name');
+        if (input) input.focus();
+        return null;
+    }
+    setChannelNameError('');
     return {
         channel_name: name,
         display_name: document.getElementById('ch-display').value.trim(),
@@ -797,6 +848,14 @@ async function submitCreateChannel(force) {
                 return;
             }
         }
+        // 后端兜底校验：频道名已存在（含其他会话新建、本页列表过期的情况）→ 输入框标红提示换一个
+        if (e && (e.status === 409 || e.status === 400) && /频道名/.test(e.message || '') && /已存在|不能/.test(e.message || '')) {
+            setChannelNameError(e.message);
+            const input = document.getElementById('ch-name');
+            if (input) input.focus();
+            showToast(e.message, 'warning');
+            return;
+        }
         showToast('创建失败: ' + e.message, 'danger');
     }
 }
@@ -997,6 +1056,15 @@ try {
     if (savedMode === 'manual' || savedMode === 'proxy' || savedMode === 'description') _groupMode = savedMode;
 } catch (e) {}
 document.getElementById('group-mode').value = _groupMode;
+
+// 新增频道弹窗：打开时刷新频道列表（保证同名检测基于最新数据），关闭时清除频道名错误提示
+document.getElementById('addModal').addEventListener('show.bs.modal', () => {
+    setChannelNameError('');
+    loadChannels();
+});
+document.getElementById('addModal').addEventListener('hidden.bs.modal', () => {
+    setChannelNameError('');
+});
 
 loadChannels().then(() => {
     // 从频道详情页「新建频道」跳转 /channels?new=1：自动打开新增频道弹窗

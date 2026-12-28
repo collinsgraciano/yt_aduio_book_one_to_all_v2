@@ -117,13 +117,17 @@ def get_channel(channel_name: str):
 
 @router.post("")
 def create_channel(body: ChannelCreate):
-    """新增频道。"""
-    existing = channel_service.get_channel(body.channel_name)
-    if existing:
-        raise HTTPException(status_code=409, detail="频道名已存在")
+    """新增频道（频道名唯一：不区分大小写、忽略首尾空格；已存在时返回 409 提示换一个）。"""
+    try:
+        channel_name = channel_service.validate_channel_name(body.channel_name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    conflict = channel_service.find_channel_name_conflict(channel_name)
+    if conflict:
+        raise HTTPException(status_code=409, detail=channel_service.channel_name_taken_message(conflict))
     try:
         channel = channel_service.create_channel(
-            body.channel_name, body.display_name or "",
+            channel_name, body.display_name or "",
             body.description or "", body.oauth_client_secret, body.proxy or "",
             body.group_name or "", force=body.force,
             reuse_from_channel=body.reuse_from_channel or "",
@@ -133,13 +137,14 @@ def create_channel(body: ChannelCreate):
             "message": str(e), "duplicates": e.duplicates,
         })
     except ValueError as e:
+        # 含并发创建同名频道时服务层/数据库唯一索引兜底抛出的重复提示
         raise HTTPException(status_code=409, detail=str(e))
     # 新增频道后自动创建定时任务（模板 #18，每天 01:00–23:00 随机时间点）；失败不影响频道创建
     auto_task = None
     try:
-        auto_task = scheduler_service.create_auto_task_for_channel(body.channel_name)
+        auto_task = scheduler_service.create_auto_task_for_channel(channel_name)
     except Exception as e:
-        logger.warning("频道 %s 创建后自动创建定时任务失败: %s", body.channel_name, e)
+        logger.warning("频道 %s 创建后自动创建定时任务失败: %s", channel_name, e)
     return {"message": "频道创建成功", "channel": channel, "auto_scheduled_task": auto_task}
 
 
@@ -148,13 +153,14 @@ def update_channel(channel_name: str, body: ChannelUpdate):
     """更新频道信息（支持修改频道名 / 显示名 / 描述 / 代理 / 分组 / 启停）。"""
     new_name = None
     if body.channel_name is not None:
-        new_name = body.channel_name.strip()
-        if not new_name:
-            raise HTTPException(status_code=400, detail="频道名不能为空")
-        if any(ch.isspace() for ch in new_name) or "/" in new_name:
-            raise HTTPException(status_code=400, detail="频道名不能包含空格或斜杠")
-        if new_name != channel_name and channel_service.get_channel(new_name):
-            raise HTTPException(status_code=409, detail="频道名已存在")
+        try:
+            new_name = channel_service.validate_channel_name(body.channel_name)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if new_name != channel_name:
+            conflict = channel_service.find_channel_name_conflict(new_name, exclude_channel=channel_name)
+            if conflict:
+                raise HTTPException(status_code=409, detail=channel_service.channel_name_taken_message(conflict))
     try:
         count = channel_service.update_channel(
             channel_name, body.display_name, body.description, body.is_active, body.proxy,

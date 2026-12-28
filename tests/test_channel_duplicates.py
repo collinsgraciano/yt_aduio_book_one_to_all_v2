@@ -29,8 +29,16 @@ def test_create_channel_reports_proxy_and_description_duplicates(monkeypatch):
         return []
 
     monkeypatch.setattr(channel_service, "fetch_all", fake_fetch_all)
+
     inserted = []
-    monkeypatch.setattr(channel_service, "fetch_one", lambda *a, **k: inserted.append(a))
+
+    def fake_fetch_one(query, params=()):
+        if "lower(btrim(channel_name))" in str(query):
+            return None  # 频道名唯一性检查：无同名频道
+        inserted.append((query, params))
+        return None
+
+    monkeypatch.setattr(channel_service, "fetch_one", fake_fetch_one)
 
     with pytest.raises(channel_service.DuplicateChannelError) as exc_info:
         channel_service.create_channel(
@@ -49,7 +57,10 @@ def test_create_channel_description_only_duplicate(monkeypatch):
         channel_service, "fetch_all",
         lambda query, params=(): [] if "COALESCE(proxy" in str(query) else [{"channel_name": "old_desc"}],
     )
-    monkeypatch.setattr(channel_service, "fetch_one", lambda *a, **k: pytest.fail("不应插入"))
+    monkeypatch.setattr(
+        channel_service, "fetch_one",
+        lambda query, params=(): None if "lower(btrim(channel_name))" in str(query) else pytest.fail("不应插入"),
+    )
 
     with pytest.raises(channel_service.DuplicateChannelError) as exc_info:
         channel_service.create_channel("new_ch", description="same desc", proxy="")
@@ -60,7 +71,10 @@ def test_create_channel_description_only_duplicate(monkeypatch):
 
 def test_create_channel_force_bypasses_duplicate_error(monkeypatch):
     monkeypatch.setattr(channel_service, "fetch_all", lambda *a, **k: [{"channel_name": "old"}])
-    monkeypatch.setattr(channel_service, "fetch_one", lambda *a, **k: {"channel_name": "new_ch"})
+    monkeypatch.setattr(
+        channel_service, "fetch_one",
+        lambda query, params=(): None if "lower(btrim(channel_name))" in str(query) else {"channel_name": "new_ch"},
+    )
     monkeypatch.setattr(channel_service, "execute", lambda *a, **k: 1)
     monkeypatch.setattr(channel_service, "get_new_channel_defaults", lambda: {})
 
@@ -99,7 +113,10 @@ def test_create_channel_display_name_duplicate_raises(monkeypatch):
         return []
 
     monkeypatch.setattr(channel_service, "fetch_all", fake_fetch_all)
-    monkeypatch.setattr(channel_service, "fetch_one", lambda *a, **k: pytest.fail("重复时不应插入"))
+    monkeypatch.setattr(
+        channel_service, "fetch_one",
+        lambda query, params=(): None if "lower(btrim(channel_name))" in str(query) else pytest.fail("重复时不应插入"),
+    )
 
     with pytest.raises(channel_service.DuplicateChannelError) as exc_info:
         channel_service.create_channel("new_ch", display_name="同名显示")
@@ -127,6 +144,8 @@ def _reuse_fakes(monkeypatch, *, src_secret, src_config, dup_rows_by_field=None)
 
     def fake_fetch_one(query, params=()):
         text = str(query)
+        if "lower(btrim(channel_name))" in text:
+            return None  # 频道名唯一性检查：无同名频道
         if "SELECT channel_name, oauth_client_secret" in text:
             return {"channel_name": params[0], "oauth_client_secret": src_secret}
         if "INSERT INTO public.channels" in text:
@@ -264,3 +283,56 @@ def test_create_channel_reuse_self_rejected():
     with pytest.raises(ValueError) as exc_info:
         channel_service.create_channel("same", reuse_from_channel="same")
     assert "自身" in str(exc_info.value)
+
+
+# ── 频道名唯一性（不区分大小写、忽略首尾空格；force / 复用配置也不能绕过）──
+
+def test_create_channel_rejects_existing_name_even_with_force(monkeypatch):
+    monkeypatch.setattr(
+        channel_service, "fetch_one",
+        lambda query, params=(): {"channel_name": "Old_Ch"} if "lower(btrim(channel_name))" in str(query) else None,
+    )
+    monkeypatch.setattr(channel_service, "fetch_all", lambda *a, **k: pytest.fail("同名时不应继续检查重复配置"))
+
+    with pytest.raises(ValueError) as exc_info:
+        channel_service.create_channel("old_ch", force=True)
+
+    assert not isinstance(exc_info.value, channel_service.DuplicateChannelError)
+    assert "Old_Ch" in str(exc_info.value)
+    assert "已存在" in str(exc_info.value) and "请换一个" in str(exc_info.value)
+
+
+def test_create_channel_rejects_invalid_channel_name():
+    with pytest.raises(ValueError):
+        channel_service.create_channel("   ")
+    with pytest.raises(ValueError):
+        channel_service.create_channel("bad name")
+    with pytest.raises(ValueError):
+        channel_service.create_channel("bad/name")
+
+
+def test_update_channel_rename_rejects_duplicate_name(monkeypatch):
+    monkeypatch.setattr(
+        channel_service, "fetch_one",
+        lambda query, params=(): {"channel_name": "Other"} if "lower(btrim(channel_name))" in str(query) else None,
+    )
+    with pytest.raises(ValueError) as exc_info:
+        channel_service.update_channel("cur", new_channel_name="other")
+    assert "已存在" in str(exc_info.value) and "Other" in str(exc_info.value)
+
+
+def test_api_create_channel_returns_409_with_swap_hint(monkeypatch):
+    from fastapi import HTTPException
+    from backend.api import channels as channels_api
+    from backend.models.channel import ChannelCreate
+
+    monkeypatch.setattr(
+        channel_service, "find_channel_name_conflict",
+        lambda name, exclude_channel=None: "my_ch",
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        channels_api.create_channel(ChannelCreate(channel_name="  MY_CH  "))
+
+    assert exc_info.value.status_code == 409
+    assert "my_ch" in exc_info.value.detail
+    assert "已存在" in exc_info.value.detail and "请换一个" in exc_info.value.detail

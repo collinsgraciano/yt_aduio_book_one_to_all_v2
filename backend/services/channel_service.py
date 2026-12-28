@@ -145,6 +145,48 @@ def get_channel(channel_name: str) -> Optional[dict]:
     )
 
 
+def validate_channel_name(channel_name: str) -> str:
+    """校验并规范化频道名：非空、不含空白字符或斜杠。返回去除首尾空格后的名称。"""
+    name = (channel_name or "").strip()
+    if not name:
+        raise ValueError("频道名不能为空")
+    if any(ch.isspace() for ch in name) or "/" in name:
+        raise ValueError("频道名不能包含空格或斜杠")
+    return name
+
+
+def channel_name_taken_message(name: str) -> str:
+    """频道名重复时的统一提示文案。"""
+    return f"频道名「{name}」已存在，请换一个频道名"
+
+
+def find_channel_name_conflict(channel_name: str, exclude_channel: str | None = None) -> Optional[str]:
+    """查找同名频道（不区分大小写、忽略首尾空格），返回已存在的频道名；无冲突返回 None。"""
+    name = (channel_name or "").strip()
+    if not name:
+        return None
+    parts = ["SELECT channel_name FROM public.channels WHERE lower(btrim(channel_name)) = lower(%s)"]
+    params: list = [name]
+    if exclude_channel:
+        parts.append("AND channel_name != %s")
+        params.append(exclude_channel)
+    parts.append("ORDER BY created_at LIMIT 1")
+    row = fetch_one(sql.SQL(" ".join(parts)), tuple(params))
+    return row["channel_name"] if row else None
+
+
+def channel_name_exists(channel_name: str, exclude_channel: str | None = None) -> bool:
+    """频道名是否已被占用（不区分大小写、忽略首尾空格）。"""
+    return find_channel_name_conflict(channel_name, exclude_channel) is not None
+
+
+def assert_channel_name_available(channel_name: str, exclude_channel: str | None = None) -> None:
+    """频道名已被其他频道占用时抛出 ValueError（提示已存在、请换一个）。"""
+    conflict = find_channel_name_conflict(channel_name, exclude_channel)
+    if conflict:
+        raise ValueError(channel_name_taken_message(conflict))
+
+
 class DuplicateChannelError(ValueError):
     """显示名 / 描述 / 代理与其他频道重复；duplicates 携带重复频道明细供前端复用配置。"""
 
@@ -233,6 +275,9 @@ def create_channel(channel_name: str, display_name: str = "", description: str =
     OAuth client_secret 与频道运行配置（频道名相关配置自动绑定为新频道）；
     显示名不复用，仍按唯一性规则校验。
     """
+    # 频道名必须唯一：无论是否 force / 复用配置，都不允许与已有频道同名（不区分大小写、忽略首尾空格）
+    channel_name = validate_channel_name(channel_name)
+
     proxy = (proxy or "").strip()
     reuse_source_name = (reuse_from_channel or "").strip()
     reuse_source = None
@@ -248,6 +293,8 @@ def create_channel(channel_name: str, display_name: str = "", description: str =
         )
         if not reuse_source:
             raise ValueError(f"要复用的来源频道「{reuse_source_name}」不存在")
+
+    assert_channel_name_available(channel_name)
 
     duplicates = _find_duplicate_channels(
         display_name=display_name, description=description, proxy=proxy,
@@ -269,16 +316,22 @@ def create_channel(channel_name: str, display_name: str = "", description: str =
     if oauth_client_secret is None and reuse_source:
         oauth_client_secret = reuse_source.get("oauth_client_secret")
 
-    row = fetch_one(
-        sql.SQL("""
-            INSERT INTO public.channels (channel_name, display_name, description, oauth_client_secret, proxy, group_name)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            RETURNING *
-        """),
-        (channel_name, display_name or channel_name, description,
-         Jsonb(oauth_client_secret) if oauth_client_secret else None,
-         proxy or None, group_name or ""),
-    )
+    try:
+        row = fetch_one(
+            sql.SQL("""
+                INSERT INTO public.channels (channel_name, display_name, description, oauth_client_secret, proxy, group_name)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING *
+            """),
+            (channel_name, display_name or channel_name, description,
+             Jsonb(oauth_client_secret) if oauth_client_secret else None,
+             proxy or None, group_name or ""),
+        )
+    except Exception as exc:
+        # 并发创建同名频道时由唯一索引兜底（23505 unique_violation）
+        if str(getattr(exc, "sqlstate", "")) == "23505" or exc.__class__.__name__ == "UniqueViolation":
+            raise ValueError(channel_name_taken_message(channel_name)) from exc
+        raise
 
     # 创建配置（只保留频道级 Key，剔除全局 Key 防止覆盖全局设置）
     from ..config_schema import GLOBAL_CONFIG_KEYS, CHANNEL_SPECIFIC_KEYS
@@ -483,11 +536,11 @@ def update_channel(channel_name: str, display_name: str = None, description: str
 
     target_name = None
     if new_channel_name is not None:
-        target_name = (new_channel_name or "").strip()
-        if not target_name:
-            raise ValueError("频道名不能为空")
+        target_name = validate_channel_name(new_channel_name)
         if target_name == channel_name:
             target_name = None
+        else:
+            assert_channel_name_available(target_name, exclude_channel=channel_name)
 
     if not updates and target_name is None:
         return 0
