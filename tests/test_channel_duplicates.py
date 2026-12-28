@@ -285,6 +285,22 @@ def test_create_channel_reuse_self_rejected():
     assert "自身" in str(exc_info.value)
 
 
+def test_create_channel_reuse_with_force_creates_directly(monkeypatch):
+    """复用频道配置时前端自动带 force=true：即使显示名/代理与来源重复也直接创建，不再二次确认。"""
+    src_row = {"channel_name": "src", "has_client_secret": False}
+    _reuse_fakes(
+        monkeypatch, src_secret=None, src_config={"MAX_PROCESS_COUNT": 3},
+        dup_rows_by_field={"display_name": [src_row], "proxy": [src_row]},
+    )
+    monkeypatch.setattr(channel_service, "get_new_channel_defaults", lambda: {})
+
+    row = channel_service.create_channel(
+        "new_ch", display_name="同名显示", proxy="socks5://1.2.3.4:1080",
+        reuse_from_channel="src", force=True,
+    )
+    assert row["channel_name"] == "new_ch"
+
+
 # ── 频道名唯一性（不区分大小写、忽略首尾空格；force / 复用配置也不能绕过）──
 
 def test_create_channel_rejects_existing_name_even_with_force(monkeypatch):

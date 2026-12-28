@@ -68,7 +68,7 @@
                 <div class="mb-3"><label class="form-label">OAuth client_secret.json</label><input class="form-control" type="file" id="ch-secret" accept=".json" onchange="onSecretFileChange()"><div class="form-text" id="secret-reuse-hint">若复用已有频道配置且此处不选择文件，将自动沿用来源频道的 OAuth client_secret。</div></div>
                 <div class="form-text">填写已存在的显示名 / 描述 / 代理时，会自动弹出对应频道的其余配置供一键复用（频道名、显示名除外）。</div>
             </div>
-            <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary" onclick="createChannel()">创建</button></div>
+            <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary" id="btn-create-channel" onclick="createChannel()">创建</button></div>
         </div>
     </div>
 </div>
@@ -496,7 +496,7 @@ function validateNewChannelName(name) {
     return '';
 }
 
-// 显示 / 清除频道名输入框的错误提示（msg 为空时恢复默认说明）
+// 显示 / 清除频道名输入框的错误提示（msg 为空时恢复默认说明）；有错误时禁用「创建」按钮
 function setChannelNameError(msg) {
     const input = document.getElementById('ch-name');
     const fb = document.getElementById('ch-name-feedback');
@@ -504,6 +504,11 @@ function setChannelNameError(msg) {
     input.classList.toggle('is-invalid', !!msg);
     fb.textContent = msg || '频道名不能与已有频道重复（不区分大小写），也不能包含空格或斜杠。';
     fb.classList.toggle('text-danger', !!msg);
+    const btn = document.getElementById('btn-create-channel');
+    if (btn) {
+        btn.disabled = !!msg;
+        btn.title = msg || '';
+    }
 }
 
 function onChannelNameInput(showEmpty) {
@@ -798,6 +803,8 @@ function onAddConfigChange() {
 }
 
 async function createChannel() {
+    const btn = document.getElementById('btn-create-channel');
+    if (btn && btn.disabled) return;   // 频道名已存在等错误时按钮禁用，不可提交
     await submitCreateChannel(false);
 }
 
@@ -836,10 +843,12 @@ async function submitCreateChannel(force) {
         }
     }
     const reuseFrom = _reuseSource || '';
+    // 已选择复用频道配置：复用操作即视为用户已确认，直接创建，不再弹出「仍然创建」二次确认
+    const effectiveForce = !!force || !!reuseFrom;
     try {
-        await doCreateChannel(form, force, secret, reuseFrom);
+        await doCreateChannel(form, effectiveForce, secret, reuseFrom);
     } catch (e) {
-        if (!force) {
+        if (!effectiveForce) {
             const dups = extractDuplicateDetail(e);
             const hasDup = dups && _REUSE_FIELD_META.some(f => (dups[f.key] || []).length);
             if (hasDup) {
