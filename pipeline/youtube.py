@@ -1068,6 +1068,7 @@ def _build_video_upload_request_body(title, description, tags, privacy_status="u
         "title": title[:100],
         "description": description[:5000],
         "defaultLanguage": default_language,
+        "defaultAudioLanguage": default_language,
     }
 
     if tags_list:
