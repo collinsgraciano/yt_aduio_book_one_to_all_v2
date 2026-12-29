@@ -25,6 +25,11 @@
         <option value="proxy">按代理自动分组</option>
         <option value="description">按描述自动分组</option>
     </select>
+    <select class="form-select form-select-sm" id="channel-sort" style="width:auto;" onchange="onChannelSortChange()" title="频道列表排序方式">
+        <option value="default">默认排序</option>
+        <option value="created_desc">创建时间：新 → 旧</option>
+        <option value="created_asc">创建时间：旧 → 新</option>
+    </select>
     <div class="form-check mb-0">
         <input class="form-check-input" type="checkbox" id="channel-select-all" onchange="toggleSelectAllChannels(this)">
         <label class="form-check-label small text-muted" for="channel-select-all">全选当前结果</label>
@@ -164,6 +169,36 @@ let _selectedChannels = new Set();   // 已勾选的频道名（跨筛选保留�
 let _searchKeyword = '';             // 当前搜索关键词（小写）
 let _visibleChannels = [];           // 当前筛选后可见的频道（按分组顺序扁平化）
 let _groupMode = 'manual';           // 分组模式：manual 手动分组 / proxy 按代理自动分组 / description 按描述自动分组
+let _channelSort = 'default';        // 排序方式：default 默认排序 / created_desc 创建时间新→旧 / created_asc 创建时间旧→新
+
+function _createdAtMs(ch) {
+    const t = Date.parse(ch && ch.created_at ? ch.created_at : '');
+    return isNaN(t) ? 0 : t;
+}
+
+function _channelSortIcon() {
+    if (_channelSort === 'created_desc') return '<i class="bi bi-arrow-down small text-primary"></i>';
+    if (_channelSort === 'created_asc') return '<i class="bi bi-arrow-up small text-primary"></i>';
+    return '<i class="bi bi-arrow-down-up small text-muted"></i>';
+}
+
+function _setChannelSort(mode) {
+    _channelSort = ['default', 'created_desc', 'created_asc'].includes(mode) ? mode : 'default';
+    const sel = document.getElementById('channel-sort');
+    if (sel) sel.value = _channelSort;
+    try { localStorage.setItem('channel_sort_mode', _channelSort); } catch (e) {}
+    renderChannels();
+}
+
+function onChannelSortChange() {
+    const sel = document.getElementById('channel-sort');
+    _setChannelSort(sel ? sel.value : 'default');
+}
+
+// 点击「创建时间」列头：在 新→旧 / 旧→新 之间切换
+function toggleSortByCreatedAt() {
+    _setChannelSort(_channelSort === 'created_desc' ? 'created_asc' : 'created_desc');
+}
 
 async function loadChannels() {
     try {
@@ -229,6 +264,12 @@ function renderChannels() {
     let channels = _allChannels;
     if (filter) channels = channels.filter(ch => (ch.group_name || '') === filter);
     if (kw) channels = channels.filter(ch => channelMatchesKeyword(ch, kw));
+    // 排序（在各分组内部及全局可见顺序中生效，不改变分组结构）
+    if (_channelSort === 'created_desc') {
+        channels = [...channels].sort((a, b) => (_createdAtMs(b) - _createdAtMs(a)) || String(a.channel_name).localeCompare(String(b.channel_name)));
+    } else if (_channelSort === 'created_asc') {
+        channels = [...channels].sort((a, b) => (_createdAtMs(a) - _createdAtMs(b)) || String(a.channel_name).localeCompare(String(b.channel_name)));
+    }
 
     // 按当前分组模式组织：手动分组 / 按代理自动分组 / 按描述自动分组
     const groups = new Map();   // key -> {title, icon, autoLabel, emptyTitle, isUngrouped, channels}
@@ -301,7 +342,9 @@ function updateChannelCountInfo(visibleCount, filter, kw) {
         ? `共 ${_allChannels.length} 个频道，匹配 ${visibleCount} 个`
         : `共 ${_allChannels.length} 个频道`;
     const modeLabel = { proxy: '按代理自动分组', description: '按描述自动分组' }[_groupMode];
-    el.textContent = modeLabel ? `${base} · ${modeLabel}` : base;
+    const sortLabel = { created_desc: '创建时间 新→旧', created_asc: '创建时间 旧→新' }[_channelSort];
+    const extras = [modeLabel, sortLabel].filter(Boolean).join(' · ');
+    el.textContent = extras ? `${base} · ${extras}` : base;
 }
 
 function renderGroupCard(title, channels, idx, opts = {}) {
@@ -324,7 +367,7 @@ function renderGroupCard(title, channels, idx, opts = {}) {
                 <table class="table table-hover align-middle mb-0">
                     <thead><tr>
                         <th style="width:36px;"></th>
-                        <th>频道名</th><th>显示名 / 描述</th><th>分组</th><th>代理</th><th>OAuth</th><th>凭证</th><th>成功数</th><th>创建时间</th><th>操作</th>
+                        <th>频道名</th><th>显示名 / 描述</th><th>分组</th><th>代理</th><th>OAuth</th><th>凭证</th><th>成功数</th><th style="cursor:pointer; white-space:nowrap;" onclick="toggleSortByCreatedAt()" title="点击按创建时间排序（新→旧 / 旧→新）">创建时间 ${_channelSortIcon()}</th><th>操作</th>
                     </tr></thead>
                     <tbody>
                         ${channels.map(ch => {
@@ -1063,8 +1106,11 @@ function pickDefaultsCategory(btn, category) {
 try {
     const savedMode = localStorage.getItem('channel_group_mode');
     if (savedMode === 'manual' || savedMode === 'proxy' || savedMode === 'description') _groupMode = savedMode;
+    const savedSort = localStorage.getItem('channel_sort_mode');
+    if (['default', 'created_desc', 'created_asc'].includes(savedSort)) _channelSort = savedSort;
 } catch (e) {}
 document.getElementById('group-mode').value = _groupMode;
+document.getElementById('channel-sort').value = _channelSort;
 
 // 新增频道弹窗：打开时刷新频道列表（保证同名检测基于最新数据），关闭时清除频道名错误提示
 document.getElementById('addModal').addEventListener('show.bs.modal', () => {
