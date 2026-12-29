@@ -244,7 +244,7 @@ def get_dashboard_stats() -> dict:
         """)
     )
 
-    total_books = fetch_one(sql.SQL("SELECT COUNT(*) AS cnt FROM public.books"))
+    total_books = fetch_one(sql.SQL("SELECT COUNT(*) AS cnt FROM public.books WHERE deleted_at IS NULL"))
     total_tasks = fetch_one(sql.SQL("SELECT COUNT(*) AS cnt FROM public.run_tasks"))
     success_tasks = fetch_one(sql.SQL("SELECT COUNT(*) AS cnt FROM public.run_tasks WHERE status = 'success'"))
 

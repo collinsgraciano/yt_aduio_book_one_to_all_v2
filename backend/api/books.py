@@ -11,7 +11,7 @@ from psycopg import sql, connect as pg_connect
 from psycopg.types.json import Jsonb
 
 from ..database import fetch_all, fetch_one, execute
-from ..models.book import BookCreate, BookUpdate, BookTagsUpdate
+from ..models.book import BookBatchDelete, BookCreate, BookUpdate, BookTagsUpdate
 from ..settings import get_dsn
 
 logger = logging.getLogger(__name__)
@@ -43,20 +43,21 @@ def _count_chapters_from_book_data(book_data: dict) -> int:
     return 0
 
 
-@router.get("")
-def list_books(
-    page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=200),
-    category: str = Query(None),
-    search: str = Query(None),
-    book_status: str = Query(None),
-):
-    """获取书籍列表（分页，含 TG 缓存章节统计）。
+def _query_book_page(
+    *,
+    deleted: bool,
+    page: int,
+    page_size: int,
+    category: str | None = None,
+    search: str | None = None,
+    book_status: str | None = None,
+) -> dict:
+    """分页查询书籍（deleted=False 查正常列表，True 查回收站）。
 
-    分类直接查 category 顶层列（迁移后的数据已有真实顶层列，无需 COALESCE JSON 回退）。
+    回收站书籍仅靠 deleted_at 标记，原书籍信息完整保留。
     """
-    conditions = []
-    params = []
+    conditions = ["b.deleted_at IS NOT NULL" if deleted else "b.deleted_at IS NULL"]
+    params: list = []
     if category:
         conditions.append("b.category = %s")
         params.append(category)
@@ -67,8 +68,9 @@ def list_books(
         conditions.append("b.book_status = %s")
         params.append(book_status)
 
-    where_clause = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+    where_clause = " WHERE " + " AND ".join(conditions)
     offset = (page - 1) * page_size
+    order_by = "p.deleted_at DESC NULLS LAST, p.created_at DESC" if deleted else "p.created_at DESC"
 
     count_row = fetch_one(
         sql.SQL(f"SELECT COUNT(*) AS cnt FROM public.books b{where_clause}"),
@@ -82,14 +84,16 @@ def list_books(
         sql.SQL(f"""
             WITH page AS (
                 SELECT b.book_id, b.book_name, b.author, b.category, b.total_chapters,
-                       b.tags, b.status, b.book_status, b.note, b.created_at, b.updated_at
+                       b.tags, b.status, b.book_status, b.note,
+                       b.created_at, b.updated_at, b.deleted_at
                 FROM public.books b
                 {where_clause}
-                ORDER BY b.created_at DESC
+                ORDER BY b.{"deleted_at DESC NULLS LAST, b.created_at DESC" if deleted else "created_at DESC"}
                 LIMIT %s OFFSET %s
             )
             SELECT p.book_id, p.book_name, p.author, p.category, p.total_chapters,
-                   p.tags, p.status, p.book_status, p.note, p.created_at, p.updated_at,
+                   p.tags, p.status, p.book_status, p.note,
+                   p.created_at, p.updated_at, p.deleted_at,
                    COALESCE(ch.ch_total, 0)       AS ch_total,
                    COALESCE(ch.ch_uploaded, 0)    AS ch_uploaded,
                    COALESCE(ch.ch_failed, 0)      AS ch_failed,
@@ -103,7 +107,7 @@ def list_books(
                 FROM public.audiobook_chapters c
                 WHERE c.book_id = p.book_id
             ) ch ON true
-            ORDER BY p.created_at DESC
+            ORDER BY {order_by}
         """),
         tuple(params) + (page_size, offset),
     )
@@ -127,9 +131,53 @@ def list_books(
     return {"books": rows, "total": total, "page": page, "page_size": page_size}
 
 
+@router.get("")
+def list_books(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    category: str = Query(None),
+    search: str = Query(None),
+    book_status: str = Query(None),
+):
+    """获取书籍列表（分页，仅正常列表，不含回收站；含 TG 缓存章节统计）。
+
+    分类直接查 category 顶层列（迁移后的数据已有真实顶层列，无需 COALESCE JSON 回退）。
+    """
+    result = _query_book_page(
+        deleted=False,
+        page=page,
+        page_size=page_size,
+        category=category,
+        search=search,
+        book_status=book_status,
+    )
+    recycle_row = fetch_one(
+        sql.SQL("SELECT COUNT(*) AS cnt FROM public.books WHERE deleted_at IS NOT NULL")
+    )
+    result["recycle_total"] = recycle_row["cnt"] if recycle_row else 0
+    return result
+
+
+@router.get("/recycle")
+def list_deleted_books(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    search: str = Query(None),
+):
+    """获取回收站列表（已软删除书籍，按删除时间倒序）。"""
+    result = _query_book_page(
+        deleted=True,
+        page=page,
+        page_size=page_size,
+        search=search,
+    )
+    result["recycle_total"] = result["total"]
+    return result
+
+
 @router.get("/categories")
 def list_categories():
-    """获取书籍分类列表。
+    """获取书籍分类列表（不含回收站书籍）。
 
     直接查 category 顶层列（迁移后的数据已有真实顶层列，无需 COALESCE JSON 回退）。
     """
@@ -138,6 +186,7 @@ def list_categories():
             SELECT category, COUNT(*) AS cnt
             FROM public.books
             WHERE category IS NOT NULL AND category != ''
+              AND deleted_at IS NULL
             GROUP BY category
             ORDER BY cnt DESC
         """)
@@ -169,6 +218,7 @@ def sync_book_status():
                        AND COUNT(*) = COUNT(CASE WHEN upload_status = 'uploaded' THEN 1 END)
                 )
                 AND book_status != 'success'
+                AND deleted_at IS NULL
                 RETURNING book_id
             )
             SELECT COUNT(*) AS updated_cnt FROM updated
@@ -176,7 +226,7 @@ def sync_book_status():
     )
     updated_cnt = result_row["updated_cnt"] if result_row else 0
 
-    # 统计同步后的状态分布
+    # 统计同步后的状态分布（仅统计正常列表书籍，不含回收站）
     verify_row = fetch_one(
         sql.SQL("""
             SELECT
@@ -184,6 +234,7 @@ def sync_book_status():
                 COUNT(*) FILTER (WHERE book_status = 'success') AS success_books,
                 COUNT(*) FILTER (WHERE book_status = 'pending')  AS pending_books
             FROM public.books
+            WHERE deleted_at IS NULL
         """)
     )
 
@@ -378,6 +429,7 @@ def sync_chapters_from_remote():
                        AND COUNT(*) = COUNT(CASE WHEN upload_status = 'uploaded' THEN 1 END)
                 )
                 AND book_status != 'success'
+                AND deleted_at IS NULL
                 RETURNING book_id
             )
             SELECT COUNT(*) AS updated_cnt FROM updated
@@ -414,24 +466,50 @@ def sync_chapters_from_remote():
 
 @router.get("/{book_id}")
 def get_book(book_id: str):
-    """获取单本书详情。"""
+    """获取单本书详情（含章节统计与 book_data，供在线查看）。"""
     row = fetch_one(
         sql.SQL("SELECT * FROM public.books WHERE book_id = %s"),
         (book_id,),
     )
     if not row:
         raise HTTPException(status_code=404, detail="书籍不存在")
+    stats = fetch_one(
+        sql.SQL("""
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE upload_status = 'uploaded') AS uploaded,
+                   COUNT(*) FILTER (WHERE upload_status = 'failed') AS failed,
+                   COUNT(*) FILTER (WHERE telegram_bot_user_id IS NOT NULL) AS has_bot_uid
+            FROM public.audiobook_chapters
+            WHERE book_id = %s
+        """),
+        (book_id,),
+    )
+    row["chapter_stats"] = {
+        "total": stats["total"] if stats else 0,
+        "uploaded": stats["uploaded"] if stats else 0,
+        "failed": stats["failed"] if stats else 0,
+        "has_bot_uid": stats["has_bot_uid"] if stats else 0,
+    }
     return row
 
 
 @router.post("")
 def create_book(body: BookCreate):
     """新增书籍。"""
+    book_id = body.book_id.strip()
+    book_name = (body.book_name or "").strip()
+    if not book_id:
+        raise HTTPException(status_code=400, detail="book_id 不能为空")
+    if not book_name:
+        raise HTTPException(status_code=400, detail="书名不能为空")
+
     existing = fetch_one(
-        sql.SQL("SELECT book_id FROM public.books WHERE book_id = %s"),
-        (body.book_id,),
+        sql.SQL("SELECT book_id, deleted_at FROM public.books WHERE book_id = %s"),
+        (book_id,),
     )
     if existing:
+        if existing.get("deleted_at") is not None:
+            raise HTTPException(status_code=409, detail="该 book_id 已存在于回收站中，请先还原或更换 book_id")
         raise HTTPException(status_code=409, detail="book_id 已存在")
 
     row = fetch_one(
@@ -440,7 +518,7 @@ def create_book(body: BookCreate):
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING *
         """),
-        (body.book_id, body.book_name, body.author, body.category,
+        (book_id, book_name, body.author, body.category,
          body.total_chapters, Jsonb(body.book_data) if body.book_data else None,
          body.tags, body.note),
     )
@@ -449,8 +527,26 @@ def create_book(body: BookCreate):
 
 @router.put("/{book_id}")
 def update_book(book_id: str, body: BookUpdate):
-    """更新书籍信息。"""
-    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    """更新书籍信息（仅正常列表中的书籍，回收站书籍需先还原）。"""
+    updates = body.model_dump(exclude_unset=True)
+
+    if "book_name" in updates:
+        name = (updates["book_name"] or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="书名不能为空")
+        updates["book_name"] = name
+    if "total_chapters" in updates and updates["total_chapters"] is not None and updates["total_chapters"] < 0:
+        raise HTTPException(status_code=400, detail="总章节数不能为负数")
+    if "tags" in updates:
+        tags = updates["tags"]
+        if tags is None:
+            tags = []
+        if not isinstance(tags, list):
+            raise HTTPException(status_code=400, detail="标签格式不正确")
+        updates["tags"] = list(dict.fromkeys(str(t).strip() for t in tags if str(t).strip()))
+    if "book_data" in updates and updates["book_data"] is not None:
+        updates["book_data"] = Jsonb(updates["book_data"])
+
     if not updates:
         return {"message": "无更新"}
 
@@ -458,34 +554,129 @@ def update_book(book_id: str, body: BookUpdate):
         sql.SQL("{} = {}").format(sql.Identifier(k), sql.Placeholder())
         for k in updates.keys()
     )
-    count = execute(
-        sql.SQL("UPDATE public.books SET {}, updated_at = now() WHERE book_id = %s").format(set_parts),
+    row = fetch_one(
+        sql.SQL(
+            "UPDATE public.books SET {}, updated_at = now() "
+            "WHERE book_id = %s AND deleted_at IS NULL RETURNING *"
+        ).format(set_parts),
         tuple(updates.values()) + (book_id,),
     )
-    if count == 0:
+    if not row:
+        existing = fetch_one(
+            sql.SQL("SELECT deleted_at FROM public.books WHERE book_id = %s"),
+            (book_id,),
+        )
+        if existing and existing.get("deleted_at") is not None:
+            raise HTTPException(status_code=409, detail="书籍已在回收站中，请先还原后再编辑")
         raise HTTPException(status_code=404, detail="书籍不存在")
-    return {"message": "更新成功"}
+    return {"message": "保存成功", "book": row}
 
 
 @router.put("/{book_id}/tags")
 def update_book_tags(book_id: str, body: BookTagsUpdate):
-    """更新书籍标签。"""
+    """更新书籍标签（仅正常列表中的书籍）。"""
     count = execute(
-        sql.SQL("UPDATE public.books SET tags = %s, updated_at = now() WHERE book_id = %s"),
+        sql.SQL(
+            "UPDATE public.books SET tags = %s, updated_at = now() "
+            "WHERE book_id = %s AND deleted_at IS NULL"
+        ),
         (body.tags, book_id),
     )
     if count == 0:
+        existing = fetch_one(
+            sql.SQL("SELECT deleted_at FROM public.books WHERE book_id = %s"),
+            (book_id,),
+        )
+        if existing and existing.get("deleted_at") is not None:
+            raise HTTPException(status_code=409, detail="书籍已在回收站中，请先还原后再编辑")
         raise HTTPException(status_code=404, detail="书籍不存在")
     return {"message": "标签已更新"}
 
 
-@router.delete("/{book_id}")
-def delete_book(book_id: str):
-    """删除书籍。"""
-    count = execute(
-        sql.SQL("DELETE FROM public.books WHERE book_id = %s"),
+@router.post("/batch-delete")
+def batch_delete_books(body: BookBatchDelete):
+    """批量删除书籍：软删除移入回收站，保留原书籍信息。"""
+    book_ids: list[str] = []
+    seen: set[str] = set()
+    for raw in body.book_ids or []:
+        bid = str(raw or "").strip()
+        if bid and bid not in seen:
+            seen.add(bid)
+            book_ids.append(bid)
+    if not book_ids:
+        raise HTTPException(status_code=400, detail="请先选择要删除的书籍")
+
+    rows = fetch_all(
+        sql.SQL(
+            "UPDATE public.books SET deleted_at = now() "
+            "WHERE book_id = ANY(%s) AND deleted_at IS NULL "
+            "RETURNING book_id, book_name"
+        ),
+        (book_ids,),
+    )
+    deleted_ids = [r["book_id"] for r in rows]
+    skipped_ids = [bid for bid in book_ids if bid not in set(deleted_ids)]
+    message = f"已删除 {len(deleted_ids)} 本书，已移入回收站"
+    if skipped_ids:
+        message += f"（跳过 {len(skipped_ids)} 本：不存在或已在回收站）"
+    return {
+        "ok": True,
+        "deleted": len(deleted_ids),
+        "deleted_ids": deleted_ids,
+        "skipped": len(skipped_ids),
+        "skipped_ids": skipped_ids,
+        "message": message,
+    }
+
+
+@router.post("/{book_id}/restore")
+def restore_book(book_id: str):
+    """从回收站还原书籍到正常列表。"""
+    row = fetch_one(
+        sql.SQL(
+            "UPDATE public.books SET deleted_at = NULL "
+            "WHERE book_id = %s AND deleted_at IS NOT NULL "
+            "RETURNING book_id, book_name"
+        ),
         (book_id,),
     )
-    if count == 0:
+    if not row:
+        existing = fetch_one(
+            sql.SQL("SELECT deleted_at FROM public.books WHERE book_id = %s"),
+            (book_id,),
+        )
+        if not existing:
+            raise HTTPException(status_code=404, detail="书籍不存在，无法还原")
+        raise HTTPException(status_code=409, detail="书籍不在回收站中，无需还原")
+    return {
+        "message": f"《{row.get('book_name') or row['book_id']}》已还原到书籍列表",
+        "book": row,
+    }
+
+
+@router.delete("/{book_id}")
+def delete_book(book_id: str):
+    """删除书籍：移入回收站（软删除，不物理删除，保留原书籍信息）。"""
+    row = fetch_one(
+        sql.SQL(
+            "UPDATE public.books SET deleted_at = now() "
+            "WHERE book_id = %s AND deleted_at IS NULL "
+            "RETURNING book_id, book_name, deleted_at"
+        ),
+        (book_id,),
+    )
+    if not row:
+        existing = fetch_one(
+            sql.SQL("SELECT deleted_at FROM public.books WHERE book_id = %s"),
+            (book_id,),
+        )
+        if existing and existing.get("deleted_at") is not None:
+            raise HTTPException(status_code=409, detail="书籍已在回收站中")
         raise HTTPException(status_code=404, detail="书籍不存在")
-    return {"message": "书籍已删除"}
+    name = row.get("book_name") or row["book_id"]
+    return {
+        "message": f"《{name}》已移入回收站",
+        "ok": True,
+        "deleted": 1,
+        "book": row,
+    }

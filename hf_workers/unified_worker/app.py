@@ -360,7 +360,7 @@ def _fetch_book_record(book_id: str) -> dict | None:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT book_id, book_name, author, category, total_chapters, book_data, tags, status, book_status "
-                "FROM public.books WHERE book_id = %s LIMIT 1",
+                "FROM public.books WHERE book_id = %s AND deleted_at IS NULL LIMIT 1",
                 (str(book_id),),
             )
             row = cur.fetchone()

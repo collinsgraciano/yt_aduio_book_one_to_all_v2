@@ -87,5 +87,6 @@ def test_fetch_books_empty_category_returns_all_books(monkeypatch):
     captured = _capture_books_query(monkeypatch)
     _fetch_books_page_from_database(0, 100, "")
     assert "category = ANY" not in captured["sql"]
-    assert "WHERE" not in captured["sql"]
+    # 空分类不过滤分类，但仍需排除回收站中的书籍（deleted_at 非空）
+    assert "deleted_at IS NULL" in captured["sql"]
     assert captured["params"] == (100, 0)

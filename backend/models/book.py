@@ -21,6 +21,7 @@ class BookResponse(BaseModel):
     note: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+    deleted_at: Optional[datetime] = None
 
 
 class BookCreate(BaseModel):
@@ -38,7 +39,7 @@ class BookUpdate(BaseModel):
     book_name: Optional[str] = None
     author: Optional[str] = None
     category: Optional[str] = None
-    total_chapters: Optional[int] = None
+    total_chapters: Optional[int] = Field(None, ge=0)
     book_data: Optional[dict] = None
     tags: Optional[list[str]] = None
     note: Optional[str] = None
@@ -46,3 +47,9 @@ class BookUpdate(BaseModel):
 
 class BookTagsUpdate(BaseModel):
     tags: list[str]
+
+
+class BookBatchDelete(BaseModel):
+    """批量删除书籍（移入回收站）。"""
+
+    book_ids: list[str] = Field(default_factory=list)

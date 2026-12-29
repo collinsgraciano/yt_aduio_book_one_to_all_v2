@@ -3,26 +3,54 @@
 {% block nav_books %}active{% endblock %}
 
 {% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4">
-    <h3><i class="bi bi-book"></i> 书籍管理</h3>
-    <div class="d-flex gap-2">
-<button class="btn btn-sm btn-outline-primary" onclick="syncBookStatus()" title="扫描章节上传状态，将所有章节已上传的书标记为已完成"><i class="bi bi-check2-all"></i> 同步章节状态</button>
+<div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
+    <h3 class="mb-0"><i class="bi bi-book"></i> 书籍管理</h3>
+    <div class="d-flex gap-2 flex-wrap align-items-center">
+        <button class="btn btn-sm btn-outline-primary" onclick="syncBookStatus()" title="扫描章节上传状态，将所有章节已上传的书标记为已完成"><i class="bi bi-check2-all"></i> 同步章节状态</button>
         <button class="btn btn-sm btn-outline-info" onclick="syncChaptersFromRemote()" title="从远程 audiobook_pipeline 数据库拉取已上传章节的 TG file_id / Bot 信息到本地"><i class="bi bi-cloud-arrow-down"></i> 从远程同步章节</button>
-        <input class="form-control form-control-sm" id="search-input" placeholder="搜索书名/作者/ID" style="width:220px;" onkeypress="if(event.key==='Enter')searchBooks()">
-        <select class="form-select form-select-sm" id="filter-category" style="width:150px;" onchange="loadBooks()"></select>
-        <select class="form-select form-select-sm" id="filter-book-status" style="width:130px;" onchange="loadBooks()">
+        <button class="btn btn-sm btn-outline-secondary" id="btn-recycle" onclick="openRecycle()" title="查看已删除书籍（回收站），可随时还原">
+            <i class="bi bi-trash3"></i> 回收站 <span class="badge rounded-pill text-bg-secondary ms-1" id="recycle-count-badge">0</span>
+        </button>
+        <input class="form-control form-control-sm" id="search-input" placeholder="搜索书名/作者/ID" style="width:200px;" onkeypress="if(event.key==='Enter')searchBooks()">
+        <select class="form-select form-select-sm" id="filter-category" style="width:150px;" onchange="searchBooks()"></select>
+        <select class="form-select form-select-sm" id="filter-book-status" style="width:120px;" onchange="searchBooks()">
             <option value="">全部状态</option>
             <option value="pending">待处理</option>
             <option value="success">已完成</option>
         </select>
-        <button class="btn btn-sm btn-outline-primary" onclick="searchBooks()"><i class="bi bi-search"></i></button>
+        <button class="btn btn-sm btn-outline-primary" onclick="searchBooks()" title="搜索"><i class="bi bi-search"></i></button>
     </div>
 </div>
 
 <div class="card p-3">
+    <!-- 多选批量操作栏（仅选中书籍后出现） -->
+    <div class="d-flex justify-content-between align-items-center mb-2 py-1 px-2 bg-light rounded border d-none" id="batch-bar">
+        <span class="small text-muted">已选择 <strong class="text-primary" id="selected-count">0</strong> 本书</span>
+        <div class="d-flex gap-2">
+            <button class="btn btn-sm btn-danger" id="btn-batch-delete" onclick="batchDeleteBooks()">
+                <i class="bi bi-trash"></i> 批量删除
+            </button>
+            <button class="btn btn-sm btn-outline-secondary" onclick="clearSelection()">取消选择</button>
+        </div>
+    </div>
+
     <div class="table-responsive">
         <table class="table table-hover align-middle">
-            <thead><tr><th>书名</th><th>作者</th><th>分类</th><th>章节数</th><th>TG缓存</th><th>Bot UID</th><th>处理状态</th><th>章节完成</th><th>更新时间</th></tr></thead>
+            <thead>
+                <tr>
+                    <th style="width:36px;"><input class="form-check-input" type="checkbox" id="select-all" title="全选当前页" onchange="toggleSelectAll(this)"></th>
+                    <th>书名</th>
+                    <th>作者</th>
+                    <th>分类</th>
+                    <th>章节数</th>
+                    <th>TG缓存</th>
+                    <th>Bot UID</th>
+                    <th>处理状态</th>
+                    <th>章节完成</th>
+                    <th>更新时间</th>
+                    <th style="width:200px;">操作</th>
+                </tr>
+            </thead>
             <tbody id="books-tbody"></tbody>
         </table>
     </div>
@@ -34,19 +62,146 @@
         </div>
     </div>
 </div>
+
+<!-- 书籍详情 Modal -->
+<div class="modal fade" id="detailModal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-book"></i> 书籍详情 <small class="text-muted fw-normal" id="detail-id"></small></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body" id="detail-body"></div>
+            <div class="modal-footer">
+                <button class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">关闭</button>
+                <button class="btn btn-primary btn-sm d-none" id="btn-detail-edit" onclick="editFromDetail()"><i class="bi bi-pencil"></i> 编辑</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 编辑书籍 Modal -->
+<div class="modal fade" id="editModal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-pencil-square"></i> 编辑书籍 <small class="text-muted fw-normal" id="edit-book-id"></small></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3">
+                    <label class="form-label">书名 <span class="text-danger">*</span></label>
+                    <input class="form-control" id="edit-name" maxlength="200" autocomplete="off" placeholder="请输入书名">
+                </div>
+                <div class="row g-3">
+                    <div class="col-md-6">
+                        <label class="form-label">作者</label>
+                        <input class="form-control" id="edit-author" autocomplete="off" placeholder="留空表示未填写">
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">分类</label>
+                        <input class="form-control" id="edit-category" list="category-options" autocomplete="off" placeholder="选择或输入分类">
+                        <datalist id="category-options"></datalist>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">总章节数</label>
+                        <input type="number" min="0" step="1" class="form-control" id="edit-chapters" placeholder="留空表示未设置">
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">标签</label>
+                        <input class="form-control" id="edit-tags" autocomplete="off" placeholder="多个标签用逗号分隔">
+                    </div>
+                </div>
+                <div class="mt-3">
+                    <label class="form-label">备注</label>
+                    <textarea class="form-control" id="edit-note" rows="3" placeholder="可选，留空表示无备注"></textarea>
+                </div>
+                <div class="alert alert-danger py-2 small mt-3 mb-0 d-none" id="edit-error"></div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">取消</button>
+                <button class="btn btn-primary btn-sm" id="btn-save-book" onclick="saveBook()"><i class="bi bi-check2"></i> 保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 回收站 Modal -->
+<div class="modal fade" id="recycleModal" tabindex="-1">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-trash3"></i> 回收站 <small class="text-muted fw-normal">已删除书籍保留原书籍信息，可随时还原</small></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="d-flex justify-content-between align-items-center mb-2 gap-2 flex-wrap">
+                    <span class="text-muted small" id="recycle-info"></span>
+                    <div class="input-group input-group-sm" style="max-width:280px;">
+                        <input class="form-control" id="recycle-search" placeholder="搜索书名/作者/ID" autocomplete="off" onkeypress="if(event.key==='Enter')searchRecycle()">
+                        <button class="btn btn-outline-secondary" type="button" onclick="searchRecycle()" title="搜索回收站"><i class="bi bi-search"></i></button>
+                    </div>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th>书名</th>
+                                <th>作者</th>
+                                <th>分类</th>
+                                <th>章节数</th>
+                                <th>删除时间</th>
+                                <th style="width:100px;">操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="recycle-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer d-flex justify-content-between align-items-center">
+                <span class="text-muted small" id="recycle-page-info"></span>
+                <div>
+                    <button class="btn btn-sm btn-outline-secondary" id="recycle-prev-btn" onclick="changeRecyclePage(-1)">上一页</button>
+                    <button class="btn btn-sm btn-outline-secondary me-2" id="recycle-next-btn" onclick="changeRecyclePage(1)">下一页</button>
+                    <button class="btn btn-sm btn-secondary" data-bs-dismiss="modal">关闭</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
 <script>
+const PAGE_SIZE = 20;
+const RECYCLE_PAGE_SIZE = 20;
+
 let currentPage = 1;
 let totalPages = 1;
 let loadAbortController = null;
 let loadRequestSeq = 0;
 let booksLoading = false;
 
+let currentBooks = new Map();      // 当前页书籍：book_id -> row
+let selectedBooks = new Map();     // 已勾选书籍（跨页保留）：book_id -> book_name
+let detailBook = null;             // 详情弹窗当前展示的书籍
+
+let editingBookId = null;          // 正在编辑的 book_id
+let savingBook = false;
+
+let recyclePage = 1;
+let recycleTotalPages = 1;
+let recycleTotal = 0;
+let recycleLoading = false;
+let recycleReqSeq = 0;
+
+// ═══════════════════════════════════════════
+// 列表加载与渲染
+// ═══════════════════════════════════════════
+
 function updatePagerButtons() {
     document.getElementById('prev-btn').disabled = booksLoading || currentPage <= 1;
-    document.getElementById('next-btn').disabled = booksLoading || currentPage >= (totalPages || 1);
+    document.getElementById('next-btn').disabled = booksLoading || totalPages === 0 || currentPage >= totalPages;
 }
 
 function setBooksLoading(loading) {
@@ -54,92 +209,165 @@ function setBooksLoading(loading) {
     if (loading) {
         const tbody = document.getElementById('books-tbody');
         if (!tbody.children.length) {
-            tbody.innerHTML = '<tr><td colspan="9" class="text-center text-muted py-3"><span class="spinner-border spinner-border-sm me-2"></span>加载中...</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="11" class="text-center text-muted py-4"><span class="spinner-border spinner-border-sm me-2"></span>加载中...</td></tr>';
         }
         document.getElementById('page-info').textContent = '加载中...';
     }
     updatePagerButtons();
 }
 
+function updateRecycleBadge(n) {
+    const badge = document.getElementById('recycle-count-badge');
+    if (badge) badge.textContent = Number(n) || 0;
+}
+
+function getActiveFilters() {
+    return {
+        search: document.getElementById('search-input').value.trim(),
+        category: document.getElementById('filter-category').value,
+        bookStatus: document.getElementById('filter-book-status').value,
+    };
+}
+
 async function loadBooks() {
-    const search = document.getElementById('search-input').value.trim();
-    const category = document.getElementById('filter-category').value;
-    const bookStatus = document.getElementById('filter-book-status').value;
+    const filters = getActiveFilters();
     // 取消上一次尚未返回的请求，避免连续切换筛选/翻页时并发查询堆积
     if (loadAbortController) loadAbortController.abort();
     const controller = new AbortController();
     loadAbortController = controller;
     const seq = ++loadRequestSeq;
+    let needReload = false;
     setBooksLoading(true);
     try {
-        const params = new URLSearchParams({ page: currentPage, page_size: 20 });
-        if (search) params.set('search', search);
-        if (category) params.set('category', category);
-        if (bookStatus) params.set('book_status', bookStatus);
+        const params = new URLSearchParams({ page: currentPage, page_size: PAGE_SIZE });
+        if (filters.search) params.set('search', filters.search);
+        if (filters.category) params.set('category', filters.category);
+        if (filters.bookStatus) params.set('book_status', filters.bookStatus);
         const data = await api(`/api/books?${params}`, { signal: controller.signal });
         if (seq !== loadRequestSeq) return;
-        totalPages = Math.ceil(data.total / 20);
-        const tbody = document.getElementById('books-tbody');
-        tbody.innerHTML = (data.books || []).map(b => {
-            const chTotal = b.ch_total || 0;
-            const chUploaded = b.ch_uploaded || 0;
-            const chFailed = b.ch_failed || 0;
-            const chBotUid = b.ch_has_bot_uid || 0;
-            const pct = chTotal > 0 ? Math.round(chUploaded / chTotal * 100) : 0;
-            const cacheBadge = chTotal > 0
-                ? `<span class="badge bg-success-subtle text-success border border-success-subtle">${chUploaded}/${chTotal}</span>`
-                : `<span class="text-muted">-</span>`;
-            const failedBadge = chFailed > 0
-                ? ` <span class="badge bg-danger-subtle text-danger border border-danger-subtle" title="失败章节">${chFailed}</span>`
-                : '';
-            const progressBar = chTotal > 0
-                ? `<div class="progress" style="height: 4px;" title="${pct}%"><div class="progress-bar bg-success" style="width: ${pct}%"></div></div>`
-                : '';
-            const botUidBadge = chBotUid > 0
-                ? `<span class="badge bg-info-subtle text-info border border-info-subtle" title="有Bot永久ID的章节">${chBotUid}</span>`
-                : `<span class="text-muted">-</span>`;
-            const bookStatusBadge = b.book_status === 'success'
-                ? `<span class="badge bg-success-subtle text-success border border-success-subtle">已完成</span>`
-                : `<span class="badge bg-warning-subtle text-warning border border-warning-subtle">待处理</span>`;
-            return `
-            <tr>
-                <td>${b.book_name}</td>
-                <td>${b.author || '-'}</td>
-                <td>${b.category || '-'}</td>
-                <td>${b.total_chapters || '-'}</td>
-                <td>${cacheBadge}${failedBadge}${progressBar}</td>
-                <td>${botUidBadge}</td>
-                <td><small>${b.status || '-'}</small></td>
-                <td>${bookStatusBadge}</td>
-                <td>${fmtTime(b.updated_at)}</td>
-            </tr>`;
-        }).join('') || '<tr><td colspan="9" class="text-center text-muted">暂无书籍</td></tr>';
-        document.getElementById('page-info').textContent = `第 ${currentPage}/${totalPages || 1} 页，共 ${data.total} 条`;
+
+        const total = data.total || 0;
+        totalPages = Math.ceil(total / PAGE_SIZE);
+        // 删除后当前页可能已被删空：自动回退到最后一页
+        if (total > 0 && currentPage > totalPages) {
+            currentPage = totalPages;
+            needReload = true;
+            return;
+        }
+        if (total === 0) currentPage = 1;
+
+        const books = data.books || [];
+        currentBooks = new Map(books.map(b => [String(b.book_id), b]));
+        updateRecycleBadge(data.recycle_total || 0);
+        renderBooks(books, filters);
+        document.getElementById('page-info').textContent =
+            total > 0 ? `第 ${currentPage}/${totalPages} 页，共 ${total} 条` : '共 0 条';
     } catch (e) {
         if (e.name === 'AbortError' || seq !== loadRequestSeq) return;
         showToast('加载失败: ' + e.message, 'danger');
         const tbody = document.getElementById('books-tbody');
-        if (!tbody.children.length) {
-            tbody.innerHTML = '<tr><td colspan="9" class="text-center text-danger py-3">加载失败，请重试</td></tr>';
-        }
-        document.getElementById('page-info').textContent = `第 ${currentPage}/${totalPages || 1} 页，加载失败`;
+        tbody.innerHTML = `<tr><td colspan="11" class="text-center text-danger py-4"><i class="bi bi-exclamation-triangle me-1"></i>加载失败：${_escHtml(e.message)}</td></tr>`;
+        document.getElementById('page-info').textContent = '加载失败';
     } finally {
         if (seq === loadRequestSeq) {
             loadAbortController = null;
             booksLoading = false;
             updatePagerButtons();
+            if (needReload) loadBooks();
         }
     }
+}
+
+function renderBooks(books, filters) {
+    const tbody = document.getElementById('books-tbody');
+    if (!books.length) {
+        const hasFilter = filters.search || filters.category || filters.bookStatus;
+        tbody.innerHTML = `<tr><td colspan="11" class="text-center text-muted py-5">
+            <i class="bi bi-inbox fs-2 d-block mb-2"></i>
+            ${hasFilter ? '没有找到符合条件的书籍<br><span class="small">请尝试调整搜索关键词或筛选条件</span>'
+                        : '暂无书籍<br><span class="small">当前书籍列表为空</span>'}
+        </td></tr>`;
+        syncSelectionUI();
+        return;
+    }
+
+    tbody.innerHTML = books.map(b => {
+        const bookId = String(b.book_id);
+        const idAttr = _escHtml(bookId);
+        const name = _escHtml(b.book_name || '-');
+        const chTotal = b.ch_total || 0;
+        const chUploaded = b.ch_uploaded || 0;
+        const chFailed = b.ch_failed || 0;
+        const chBotUid = b.ch_has_bot_uid || 0;
+        const pct = chTotal > 0 ? Math.round(chUploaded / chTotal * 100) : 0;
+        const cacheBadge = chTotal > 0
+            ? `<span class="badge bg-success-subtle text-success border border-success-subtle">${chUploaded}/${chTotal}</span>`
+            : `<span class="text-muted">-</span>`;
+        const failedBadge = chFailed > 0
+            ? ` <span class="badge bg-danger-subtle text-danger border border-danger-subtle" title="失败章节">${chFailed}</span>`
+            : '';
+        const progressBar = chTotal > 0
+            ? `<div class="progress mt-1" style="height: 4px;" title="${pct}%"><div class="progress-bar bg-success" style="width: ${pct}%"></div></div>`
+            : '';
+        const botUidBadge = chBotUid > 0
+            ? `<span class="badge bg-info-subtle text-info border border-info-subtle" title="有Bot永久ID的章节">${chBotUid}</span>`
+            : `<span class="text-muted">-</span>`;
+        const bookStatusBadge = b.book_status === 'success'
+            ? `<span class="badge bg-success-subtle text-success border border-success-subtle">已完成</span>`
+            : `<span class="badge bg-warning-subtle text-warning border border-warning-subtle">待处理</span>`;
+        const tagsHtml = Array.isArray(b.tags) && b.tags.length
+            ? `<div class="mt-1">${b.tags.map(t => `<span class="badge text-bg-light border me-1">${_escHtml(t)}</span>`).join('')}</div>`
+            : '';
+        return `
+        <tr>
+            <td><input class="form-check-input book-check" type="checkbox" value="${idAttr}" onchange="onBookCheckChange(this)"></td>
+            <td>
+                <div class="fw-medium">${name}${tagsHtml}</div>
+                <div class="small text-muted">ID: ${idAttr}</div>
+            </td>
+            <td>${_escHtml(b.author || '-')}</td>
+            <td>${_escHtml(b.category || '-')}</td>
+            <td>${b.total_chapters != null ? b.total_chapters : '-'}</td>
+            <td>${cacheBadge}${failedBadge}${progressBar}</td>
+            <td>${botUidBadge}</td>
+            <td><small>${_escHtml(b.status || '-')}</small></td>
+            <td>${bookStatusBadge}</td>
+            <td><small>${fmtTime(b.updated_at)}</small></td>
+            <td>
+                <div class="btn-group btn-group-sm" role="group">
+                    <button class="btn btn-outline-primary" data-id="${idAttr}" onclick="viewBook(this.dataset.id)" title="在线查看书籍详情"><i class="bi bi-eye"></i> 查看</button>
+                    <button class="btn btn-outline-secondary" data-id="${idAttr}" onclick="openEdit(this.dataset.id)" title="在线编辑书籍信息"><i class="bi bi-pencil"></i> 编辑</button>
+                    <button class="btn btn-outline-danger" data-id="${idAttr}" onclick="deleteBook(this.dataset.id)" title="删除（移入回收站）"><i class="bi bi-trash"></i> 删除</button>
+                </div>
+            </td>
+        </tr>`;
+    }).join('');
+    syncSelectionUI();
 }
 
 async function loadCategories() {
     try {
         const data = await api('/api/books/categories');
+        const categories = data.categories || [];
         const sel = document.getElementById('filter-category');
-        sel.innerHTML = '<option value="">全部分类</option>' + (data.categories || []).map(c =>
-            `<option value="${c.category}">${c.category} (${c.count})</option>`
+        const prev = sel.value;
+        let options = '<option value="">全部分类</option>' + categories.map(c =>
+            `<option value="${_escHtml(c.category)}">${_escHtml(c.category)} (${c.count})</option>`
         ).join('');
-    } catch (e) {}
+        // 保留当前选中的分类；即使该分类因书籍删除而暂时没有计数，也保留选项避免筛选状态丢失
+        if (prev && !categories.some(c => String(c.category) === prev)) {
+            options += `<option value="${_escHtml(prev)}">${_escHtml(prev)}</option>`;
+        }
+        sel.innerHTML = options;
+        if (prev) sel.value = prev;
+        // 同步编辑弹窗的分类候选
+        const datalist = document.getElementById('category-options');
+        if (datalist) {
+            datalist.innerHTML = categories.map(c =>
+                `<option value="${_escHtml(c.category)}"></option>`
+            ).join('');
+        }
+    } catch (e) { /* 分类加载失败不影响主列表 */ }
 }
 
 function searchBooks() { currentPage = 1; loadBooks(); }
@@ -147,8 +375,456 @@ function changePage(delta) {
     if (booksLoading) return;
     currentPage += delta;
     if (currentPage < 1) currentPage = 1;
+    if (totalPages > 0 && currentPage > totalPages) currentPage = totalPages;
     loadBooks();
 }
+
+// ═══════════════════════════════════════════
+// 多选与批量删除
+// ═══════════════════════════════════════════
+
+function syncSelectionUI() {
+    document.querySelectorAll('.book-check').forEach(cb => {
+        cb.checked = selectedBooks.has(cb.value);
+    });
+    const visibleIds = [...currentBooks.keys()];
+    const checkedOnPage = visibleIds.filter(id => selectedBooks.has(id)).length;
+    const allBox = document.getElementById('select-all');
+    allBox.disabled = visibleIds.length === 0;
+    allBox.checked = visibleIds.length > 0 && checkedOnPage === visibleIds.length;
+    allBox.indeterminate = checkedOnPage > 0 && checkedOnPage < visibleIds.length;
+
+    const count = selectedBooks.size;
+    document.getElementById('selected-count').textContent = count;
+    document.getElementById('batch-bar').classList.toggle('d-none', count === 0);
+    document.getElementById('btn-batch-delete').disabled = count === 0;
+}
+
+function onBookCheckChange(cb) {
+    const id = String(cb.value);
+    if (cb.checked) {
+        const book = currentBooks.get(id);
+        selectedBooks.set(id, book ? (book.book_name || id) : id);
+    } else {
+        selectedBooks.delete(id);
+    }
+    syncSelectionUI();
+}
+
+function toggleSelectAll(el) {
+    for (const [id, book] of currentBooks) {
+        if (el.checked) selectedBooks.set(id, book.book_name || id);
+        else selectedBooks.delete(id);
+    }
+    syncSelectionUI();
+}
+
+function clearSelection() {
+    selectedBooks.clear();
+    syncSelectionUI();
+}
+
+async function deleteBook(bookId) {
+    const id = String(bookId);
+    const book = currentBooks.get(id);
+    const name = book ? (book.book_name || id) : id;
+    if (!confirm(`确认删除《${name}》？\n\n删除后书籍将移入回收站，原书籍信息会保留，可随时在回收站中还原。`)) return;
+    try {
+        const res = await api(`/api/books/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showToast(res.message || `《${name}》已移入回收站`);
+        selectedBooks.delete(id);
+        await Promise.all([loadBooks(), loadCategories()]);
+    } catch (e) {
+        showToast('删除失败: ' + e.message, 'danger');
+    }
+}
+
+async function batchDeleteBooks() {
+    const ids = [...selectedBooks.keys()];
+    if (!ids.length) {
+        showToast('请先勾选要删除的书籍', 'warning');
+        return;
+    }
+    const names = ids.map(id => selectedBooks.get(id) || id);
+    const preview = names.slice(0, 5).map(n => `《${n}》`).join('、')
+        + (names.length > 5 ? ` 等 ${names.length} 本` : '');
+    if (!confirm(`确认删除选中的 ${ids.length} 本书？\n\n${preview}\n\n删除后书籍将移入回收站，原书籍信息会保留，可随时在回收站中还原。`)) return;
+    try {
+        const res = await api('/api/books/batch-delete', {
+            method: 'POST',
+            body: JSON.stringify({ book_ids: ids }),
+        });
+        const msg = res.message || `已删除 ${res.deleted || 0} 本书，已移入回收站`;
+        showToast(msg, res.skipped > 0 ? 'warning' : 'success');
+        selectedBooks.clear();
+        await Promise.all([loadBooks(), loadCategories()]);
+    } catch (e) {
+        showToast('批量删除失败: ' + e.message, 'danger');
+    }
+}
+
+// ═══════════════════════════════════════════
+// 单个书籍在线查看
+// ═══════════════════════════════════════════
+
+async function viewBook(bookId) {
+    const id = String(bookId);
+    const modalEl = document.getElementById('detailModal');
+    const body = document.getElementById('detail-body');
+    document.getElementById('detail-id').textContent = id ? `#${id}` : '';
+    document.getElementById('btn-detail-edit').classList.add('d-none');
+    detailBook = null;
+    body.innerHTML = '<div class="text-center text-muted py-5"><span class="spinner-border spinner-border-sm me-2"></span>加载中...</div>';
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    try {
+        const book = await api(`/api/books/${encodeURIComponent(id)}`);
+        detailBook = book;
+        renderBookDetail(book);
+    } catch (e) {
+        body.innerHTML = `<div class="alert alert-danger py-2 mb-0"><i class="bi bi-exclamation-triangle me-1"></i>加载书籍详情失败：${_escHtml(e.message)}</div>`;
+    }
+}
+
+function renderBookDetail(b) {
+    const esc = _escHtml;
+    const stats = b.chapter_stats || {};
+    const chTotal = stats.total || 0;
+    const chUploaded = stats.uploaded || 0;
+    const chFailed = stats.failed || 0;
+    const chBot = stats.has_bot_uid || 0;
+    const pct = chTotal > 0 ? Math.round(chUploaded / chTotal * 100) : 0;
+
+    const tagsHtml = Array.isArray(b.tags) && b.tags.length
+        ? b.tags.map(t => `<span class="badge text-bg-light border me-1 mb-1">${esc(t)}</span>`).join('')
+        : '<span class="text-muted">-</span>';
+    const statusBadge = b.book_status === 'success'
+        ? '<span class="badge bg-success-subtle text-success border border-success-subtle">已完成</span>'
+        : '<span class="badge bg-warning-subtle text-warning border border-warning-subtle">待处理</span>';
+    const deletedBadge = b.deleted_at
+        ? ` <span class="badge text-bg-secondary" title="删除时间：${esc(fmtTime(b.deleted_at))}">已在回收站</span>`
+        : '';
+
+    let bookDataHtml = '<div class="small text-muted">无</div>';
+    if (b.book_data !== null && b.book_data !== undefined) {
+        let raw = '';
+        try {
+            raw = typeof b.book_data === 'string' ? b.book_data : JSON.stringify(b.book_data, null, 2);
+        } catch (e) { raw = String(b.book_data); }
+        const limit = 100000;
+        const truncated = raw.length > limit;
+        const shown = truncated ? raw.slice(0, limit) + '\n...（内容过长，已截断显示）' : raw;
+        bookDataHtml = `
+            <details class="mt-2">
+                <summary class="text-muted small" style="cursor:pointer;">book_data 原始数据（${raw.length} 字符）</summary>
+                <pre class="bg-light border rounded p-2 mt-2 mb-0" style="max-height: 320px; overflow: auto; font-size: 12px;">${esc(shown)}</pre>
+            </details>`;
+    }
+
+    const body = document.getElementById('detail-body');
+    body.innerHTML = `
+        <div class="row g-3">
+            <div class="col-md-6">
+                <div class="small text-muted">书名</div>
+                <div class="fw-semibold">${esc(b.book_name || '-')}</div>
+            </div>
+            <div class="col-md-6">
+                <div class="small text-muted">book_id</div>
+                <div class="fw-medium">${esc(b.book_id)}${deletedBadge}</div>
+            </div>
+            <div class="col-md-4">
+                <div class="small text-muted">作者</div>
+                <div>${esc(b.author || '-')}</div>
+            </div>
+            <div class="col-md-4">
+                <div class="small text-muted">分类</div>
+                <div>${esc(b.category || '-')}</div>
+            </div>
+            <div class="col-md-4">
+                <div class="small text-muted">总章节数</div>
+                <div>${b.total_chapters != null ? esc(b.total_chapters) : '-'}</div>
+            </div>
+            <div class="col-md-4">
+                <div class="small text-muted">处理状态（status）</div>
+                <div><small>${esc(b.status || '-')}</small></div>
+            </div>
+            <div class="col-md-4">
+                <div class="small text-muted">章节完成（book_status）</div>
+                <div>${statusBadge}</div>
+            </div>
+            <div class="col-md-4">
+                <div class="small text-muted">创建时间</div>
+                <div><small>${esc(fmtTime(b.created_at))}</small></div>
+            </div>
+            <div class="col-md-4">
+                <div class="small text-muted">更新时间</div>
+                <div><small>${esc(fmtTime(b.updated_at))}</small></div>
+            </div>
+            <div class="col-md-8">
+                <div class="small text-muted">标签</div>
+                <div>${tagsHtml}</div>
+            </div>
+            <div class="col-12">
+                <div class="small text-muted">备注</div>
+                <div style="white-space: pre-wrap; word-break: break-word;">${b.note ? esc(b.note) : '<span class="text-muted">-</span>'}</div>
+            </div>
+            <div class="col-12">
+                <div class="small text-muted mb-1">章节统计（audiobook_chapters）</div>
+                <div class="d-flex flex-wrap gap-2 align-items-center small">
+                    <span class="badge bg-secondary-subtle text-secondary border">章节总数 ${chTotal}</span>
+                    <span class="badge bg-success-subtle text-success border">已上传 ${chUploaded}</span>
+                    <span class="badge bg-danger-subtle text-danger border">失败 ${chFailed}</span>
+                    <span class="badge bg-info-subtle text-info border">有 Bot UID ${chBot}</span>
+                    <span class="text-muted">上传进度 ${pct}%</span>
+                </div>
+                <div class="progress mt-2" style="height: 6px;"><div class="progress-bar bg-success" style="width: ${pct}%"></div></div>
+            </div>
+            <div class="col-12">
+                <div class="small text-muted">原始数据（book_data）</div>
+                ${bookDataHtml}
+            </div>
+        </div>`;
+
+    const editBtn = document.getElementById('btn-detail-edit');
+    editBtn.classList.toggle('d-none', !!b.deleted_at);
+}
+
+function editFromDetail() {
+    if (!detailBook || detailBook.deleted_at) return;
+    const book = detailBook;
+    const modalEl = document.getElementById('detailModal');
+    modalEl.addEventListener('hidden.bs.modal', () => openEditModal(book), { once: true });
+    bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+}
+
+// ═══════════════════════════════════════════
+// 在线编辑并保存
+// ═══════════════════════════════════════════
+
+async function openEdit(bookId) {
+    const id = String(bookId);
+    const cached = currentBooks.get(id);
+    if (cached) {
+        openEditModal(cached);
+        return;
+    }
+    try {
+        const book = await api(`/api/books/${encodeURIComponent(id)}`);
+        openEditModal(book);
+    } catch (e) {
+        showToast('加载书籍信息失败: ' + e.message, 'danger');
+    }
+}
+
+function showEditError(msg) {
+    const box = document.getElementById('edit-error');
+    if (!box) return;
+    if (msg) {
+        box.textContent = msg;
+        box.classList.remove('d-none');
+    } else {
+        box.textContent = '';
+        box.classList.add('d-none');
+    }
+}
+
+function openEditModal(book) {
+    editingBookId = String(book.book_id);
+    document.getElementById('edit-book-id').textContent = `#${editingBookId}`;
+    document.getElementById('edit-name').value = book.book_name || '';
+    document.getElementById('edit-author').value = book.author || '';
+    document.getElementById('edit-category').value = book.category || '';
+    document.getElementById('edit-chapters').value =
+        (book.total_chapters === null || book.total_chapters === undefined) ? '' : book.total_chapters;
+    document.getElementById('edit-tags').value = Array.isArray(book.tags) ? book.tags.join(', ') : '';
+    document.getElementById('edit-note').value = book.note || '';
+    showEditError('');
+    const btn = document.getElementById('btn-save-book');
+    btn.disabled = false;
+    btn.innerHTML = '<i class="bi bi-check2"></i> 保存';
+    savingBook = false;
+    const modalEl = document.getElementById('editModal');
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    modalEl.addEventListener('shown.bs.modal', () => {
+        const input = document.getElementById('edit-name');
+        input.focus();
+        input.select();
+    }, { once: true });
+}
+
+async function saveBook() {
+    if (!editingBookId || savingBook) return;
+    const nameInput = document.getElementById('edit-name');
+    const bookName = nameInput.value.trim();
+    if (!bookName) {
+        showEditError('书名不能为空');
+        showToast('书名不能为空', 'warning');
+        nameInput.focus();
+        return;
+    }
+    const chaptersRaw = document.getElementById('edit-chapters').value.trim();
+    let totalChapters = null;
+    if (chaptersRaw !== '') {
+        if (!/^\d+$/.test(chaptersRaw)) {
+            showEditError('总章节数必须是非负整数');
+            showToast('总章节数必须是非负整数', 'warning');
+            return;
+        }
+        totalChapters = parseInt(chaptersRaw, 10);
+    }
+    const tagsRaw = document.getElementById('edit-tags').value;
+    const tags = [...new Set(tagsRaw.split(/[,，、;；]/).map(s => s.trim()).filter(Boolean))];
+    const payload = {
+        book_name: bookName,
+        author: document.getElementById('edit-author').value.trim() || null,
+        category: document.getElementById('edit-category').value.trim() || null,
+        total_chapters: totalChapters,
+        tags,
+        note: document.getElementById('edit-note').value.trim() || null,
+    };
+
+    const btn = document.getElementById('btn-save-book');
+    savingBook = true;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>保存中...';
+    showEditError('');
+    try {
+        const res = await api(`/api/books/${encodeURIComponent(editingBookId)}`, {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+        });
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('editModal')).hide();
+        const savedName = (res.book && res.book.book_name) || bookName;
+        showToast(`《${savedName}》保存成功`);
+        editingBookId = null;
+        await Promise.all([loadBooks(), loadCategories()]);
+    } catch (e) {
+        showEditError('保存失败：' + e.message);
+        showToast('保存失败: ' + e.message, 'danger');
+    } finally {
+        savingBook = false;
+        btn.disabled = false;
+        btn.innerHTML = '<i class="bi bi-check2"></i> 保存';
+    }
+}
+
+// ═══════════════════════════════════════════
+// 回收站：查看与还原
+// ═══════════════════════════════════════════
+
+function openRecycle() {
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('recycleModal')).show();
+    loadRecycle();
+}
+
+function searchRecycle() {
+    recyclePage = 1;
+    loadRecycle();
+}
+
+function changeRecyclePage(delta) {
+    if (recycleLoading) return;
+    recyclePage = Math.max(1, recyclePage + delta);
+    loadRecycle();
+}
+
+async function loadRecycle() {
+    const seq = ++recycleReqSeq;
+    recycleLoading = true;
+    const tbody = document.getElementById('recycle-tbody');
+    tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-4"><span class="spinner-border spinner-border-sm me-2"></span>加载中...</td></tr>';
+    document.getElementById('recycle-info').textContent = '已删除书籍保留原书籍信息，可随时还原';
+    document.getElementById('recycle-prev-btn').disabled = true;
+    document.getElementById('recycle-next-btn').disabled = true;
+    try {
+        const search = document.getElementById('recycle-search').value.trim();
+        const params = new URLSearchParams({ page: recyclePage, page_size: RECYCLE_PAGE_SIZE });
+        if (search) params.set('search', search);
+        const data = await api(`/api/books/recycle?${params}`);
+        if (seq !== recycleReqSeq) return;
+
+        recycleTotal = data.total || 0;
+        recycleTotalPages = Math.max(1, Math.ceil(recycleTotal / RECYCLE_PAGE_SIZE));
+        if (recycleTotal > 0 && recyclePage > recycleTotalPages) {
+            recyclePage = recycleTotalPages;
+            loadRecycle();
+            return;
+        }
+        if (recycleTotal === 0) recyclePage = 1;
+        updateRecycleBadge(data.recycle_total != null ? data.recycle_total : recycleTotal);
+        renderRecycle(data.books || [], search);
+        document.getElementById('recycle-info').textContent =
+            `共 ${recycleTotal} 本已删除书籍，保留原书籍信息，可随时还原`;
+        document.getElementById('recycle-page-info').textContent =
+            recycleTotal > 0 ? `第 ${recyclePage}/${recycleTotalPages} 页，共 ${recycleTotal} 本` : '共 0 本';
+    } catch (e) {
+        if (seq !== recycleReqSeq) return;
+        tbody.innerHTML = `<tr><td colspan="6" class="text-center text-danger py-4"><i class="bi bi-exclamation-triangle me-1"></i>加载回收站失败：${_escHtml(e.message)}</td></tr>`;
+        document.getElementById('recycle-info').textContent = '加载失败';
+        document.getElementById('recycle-page-info').textContent = '';
+    } finally {
+        if (seq === recycleReqSeq) {
+            recycleLoading = false;
+            document.getElementById('recycle-prev-btn').disabled = recyclePage <= 1;
+            document.getElementById('recycle-next-btn').disabled = recyclePage >= recycleTotalPages;
+        }
+    }
+}
+
+function renderRecycle(books, search) {
+    const tbody = document.getElementById('recycle-tbody');
+    if (!books.length) {
+        tbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted py-5">
+            <i class="bi bi-trash3 fs-2 d-block mb-2"></i>
+            ${search ? '没有找到符合条件的已删除书籍<br><span class="small">请尝试更换搜索关键词</span>'
+                     : '回收站为空<br><span class="small">删除的书籍会保留在这里，可随时还原到书籍列表</span>'}
+        </td></tr>`;
+        return;
+    }
+    tbody.innerHTML = books.map(b => {
+        const idAttr = _escHtml(b.book_id);
+        const nameAttr = _escHtml(b.book_name || b.book_id);
+        return `
+        <tr>
+            <td>
+                <div class="fw-medium">${_escHtml(b.book_name || '-')}</div>
+                <div class="small text-muted">ID: ${idAttr}</div>
+            </td>
+            <td>${_escHtml(b.author || '-')}</td>
+            <td>${_escHtml(b.category || '-')}</td>
+            <td>${b.total_chapters != null ? b.total_chapters : '-'}</td>
+            <td><small>${fmtTime(b.deleted_at)}</small></td>
+            <td>
+                <button class="btn btn-sm btn-outline-success" data-id="${idAttr}" data-name="${nameAttr}"
+                        onclick="restoreBook(this)" title="还原到书籍列表">
+                    <i class="bi bi-arrow-counterclockwise"></i> 还原
+                </button>
+            </td>
+        </tr>`;
+    }).join('');
+}
+
+async function restoreBook(btn) {
+    if (!btn || btn.disabled) return;
+    const bookId = btn.dataset.id;
+    const name = btn.dataset.name || bookId;
+    const original = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
+    try {
+        const res = await api(`/api/books/${encodeURIComponent(bookId)}/restore`, { method: 'POST' });
+        showToast(res.message || `《${name}》已还原到书籍列表`);
+        await loadRecycle();
+        await Promise.all([loadBooks(), loadCategories()]);
+    } catch (e) {
+        btn.disabled = false;
+        btn.innerHTML = original;
+        showToast('还原失败: ' + e.message, 'danger');
+    }
+}
+
+// ═══════════════════════════════════════════
+// 原有同步操作
+// ═══════════════════════════════════════════
 
 async function syncBookStatus() {
     if (!confirm('扫描所有书籍的章节上传状态。\n\n所有章节均已上传到 Telegram 的书将被标记为「已完成」(book_status=success)。\n此操作不会影响 status 列（项目处理标记）。'))

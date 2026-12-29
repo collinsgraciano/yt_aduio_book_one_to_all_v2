@@ -472,11 +472,14 @@ def _fetch_books_page_from_database(offset, page_size, target_category=""):
     ).format(table_sql)
     params = []
     categories = parse_category_filter(target_category)
+    # 回收站中的书籍（deleted_at 非空）不再参与流水线处理
+    conditions = ["deleted_at IS NULL"]
     if categories:
         # 直接查 category 顶层列（迁移后的数据已有真实顶层列）
         # TARGET_CATEGORY 支持多分类（逗号/顿号/分号分隔），为空则不过滤
-        statement += sql.SQL(" WHERE category = ANY(%s)")
+        conditions.append("category = ANY(%s)")
         params.append(categories)
+    statement += sql.SQL(" WHERE " + " AND ".join(conditions))
     statement += sql.SQL(" ORDER BY book_id LIMIT %s OFFSET %s")
     params.extend([page_size, offset])
     return execute_postgres_fetchall(statement, tuple(params))

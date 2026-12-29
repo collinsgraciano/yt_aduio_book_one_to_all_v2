@@ -91,7 +91,7 @@ def bgm_download(body: BgmDownloadRequest):
     # ── 从数据库取一本有章节 URL 的书 ──
     if body.book_id:
         row = fetch_one(
-            sql.SQL("SELECT book_id, book_name, book_data FROM public.books WHERE book_id = %s"),
+            sql.SQL("SELECT book_id, book_name, book_data FROM public.books WHERE book_id = %s AND deleted_at IS NULL"),
             (body.book_id,),
         )
     else:
@@ -100,6 +100,7 @@ def bgm_download(body: BgmDownloadRequest):
                 SELECT book_id, book_name, book_data
                 FROM public.books
                 WHERE book_data IS NOT NULL
+                  AND deleted_at IS NULL
                   AND book_data::text != 'null'
                   AND book_data::text LIKE %s
                 ORDER BY RANDOM()

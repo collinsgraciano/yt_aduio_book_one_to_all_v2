@@ -2198,7 +2198,7 @@ def api_seed_jobs():
     query = """
         SELECT b.book_id, b.book_name, b.category, b.status, b.tags
         FROM public.books b
-        WHERE 1=1
+        WHERE b.deleted_at IS NULL
     """
     params = []
 
