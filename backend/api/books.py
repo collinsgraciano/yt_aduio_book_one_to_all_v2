@@ -11,7 +11,7 @@ from psycopg import sql, connect as pg_connect
 from psycopg.types.json import Jsonb
 
 from ..database import fetch_all, fetch_one, execute
-from ..models.book import BookBatchDelete, BookCreate, BookUpdate, BookTagsUpdate
+from ..models.book import BookBatchDelete, BookCategoryDelete, BookCreate, BookUpdate, BookTagsUpdate
 from ..settings import get_dsn
 
 logger = logging.getLogger(__name__)
@@ -626,6 +626,74 @@ def batch_delete_books(body: BookBatchDelete):
         "skipped": len(skipped_ids),
         "skipped_ids": skipped_ids,
         "message": message,
+    }
+
+
+@router.post("/delete-category")
+def delete_books_by_category(body: BookCategoryDelete):
+    """一键删除某个分类下的全部书籍：软删除移入回收站，保留原书籍信息。"""
+    category = (body.category or "").strip()
+    if not category:
+        raise HTTPException(status_code=400, detail="请先选择要删除的分类")
+    count = execute(
+        sql.SQL(
+            "UPDATE public.books SET deleted_at = now() "
+            "WHERE category = %s AND deleted_at IS NULL"
+        ),
+        (category,),
+    )
+    if count == 0:
+        return {
+            "ok": True,
+            "deleted": 0,
+            "category": category,
+            "message": f"分类「{category}」下没有可删除的书籍",
+        }
+    return {
+        "ok": True,
+        "deleted": count,
+        "category": category,
+        "message": f"已将分类「{category}」下的 {count} 本书移入回收站",
+    }
+
+
+@router.post("/recycle/clear")
+def clear_recycle_bin():
+    """一键清空回收站：彻底删除回收站中的全部书籍（不可恢复）。"""
+    count = execute(sql.SQL("DELETE FROM public.books WHERE deleted_at IS NOT NULL"))
+    if count == 0:
+        return {"ok": True, "purged": 0, "message": "回收站已为空，无需清空"}
+    return {
+        "ok": True,
+        "purged": count,
+        "message": f"回收站已清空，共彻底删除 {count} 本书",
+    }
+
+
+@router.delete("/{book_id}/permanent")
+def permanently_delete_book(book_id: str):
+    """彻底删除回收站中的单本书籍（不可恢复；仅允许删除已在回收站的书籍）。"""
+    row = fetch_one(
+        sql.SQL(
+            "DELETE FROM public.books WHERE book_id = %s AND deleted_at IS NOT NULL "
+            "RETURNING book_id, book_name"
+        ),
+        (book_id,),
+    )
+    if not row:
+        existing = fetch_one(
+            sql.SQL("SELECT deleted_at FROM public.books WHERE book_id = %s"),
+            (book_id,),
+        )
+        if not existing:
+            raise HTTPException(status_code=404, detail="书籍不存在")
+        raise HTTPException(status_code=409, detail="仅回收站中的书籍可以彻底删除，请先将书籍移入回收站")
+    name = row.get("book_name") or row["book_id"]
+    return {
+        "ok": True,
+        "purged": 1,
+        "message": f"《{name}》已彻底删除，不可恢复",
+        "book": row,
     }
 
 

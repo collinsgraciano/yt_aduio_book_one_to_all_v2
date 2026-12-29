@@ -53,3 +53,9 @@ class BookBatchDelete(BaseModel):
     """批量删除书籍（移入回收站）。"""
 
     book_ids: list[str] = Field(default_factory=list)
+
+
+class BookCategoryDelete(BaseModel):
+    """一键删除某个分类下的全部书籍（移入回收站）。"""
+
+    category: str = ""

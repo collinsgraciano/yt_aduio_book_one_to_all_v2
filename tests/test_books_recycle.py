@@ -9,7 +9,7 @@ import pytest
 from fastapi import HTTPException
 
 from backend.api import books as books_api
-from backend.models.book import BookBatchDelete, BookCreate, BookUpdate
+from backend.models.book import BookBatchDelete, BookCategoryDelete, BookCreate, BookUpdate
 
 
 def _sql_text(query) -> str:
@@ -419,6 +419,114 @@ def test_restore_book_errors(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# 回收站彻底删除与一键清空
+# ---------------------------------------------------------------------------
+
+def test_permanent_delete_only_allows_recycled_book(monkeypatch):
+    captured = []
+
+    def fake_fetch_one(query, params=None):
+        captured.append((_sql_text(query), params))
+        return {"book_id": "b1", "book_name": "测试书籍"}
+
+    monkeypatch.setattr(books_api, "fetch_one", fake_fetch_one)
+    res = books_api.permanently_delete_book("b1")
+    assert res["ok"] is True
+    assert res["purged"] == 1
+    assert "彻底删除" in res["message"] and "测试书籍" in res["message"]
+    sql_text, params = captured[0]
+    assert "DELETE FROM public.books" in sql_text
+    assert "deleted_at IS NOT NULL" in sql_text
+    assert params == ("b1",)
+
+
+def test_permanent_delete_rejects_active_or_missing(monkeypatch):
+    seq = iter([
+        None, {"deleted_at": datetime(2026, 2, 1, tzinfo=timezone.utc)},
+        None, None,
+    ])
+    monkeypatch.setattr(books_api, "fetch_one", lambda *a, **k: next(seq))
+
+    with pytest.raises(HTTPException) as exc:
+        books_api.permanently_delete_book("b1")
+    assert exc.value.status_code == 409
+    assert "回收站" in exc.value.detail
+
+    with pytest.raises(HTTPException) as exc:
+        books_api.permanently_delete_book("missing")
+    assert exc.value.status_code == 404
+
+
+def test_clear_recycle_bin(monkeypatch):
+    captured = []
+
+    def fake_execute(query, params=None):
+        captured.append((_sql_text(query), params))
+        return 4
+
+    monkeypatch.setattr(books_api, "execute", fake_execute)
+    res = books_api.clear_recycle_bin()
+    assert res["ok"] is True
+    assert res["purged"] == 4
+    assert "清空" in res["message"] and "4" in res["message"]
+    sql_text, params = captured[0]
+    assert "DELETE FROM public.books" in sql_text
+    assert "deleted_at IS NOT NULL" in sql_text
+    assert params is None
+
+
+def test_clear_recycle_bin_when_empty(monkeypatch):
+    monkeypatch.setattr(books_api, "execute", lambda *a, **k: 0)
+    res = books_api.clear_recycle_bin()
+    assert res["ok"] is True
+    assert res["purged"] == 0
+    assert "已为空" in res["message"]
+
+
+# ---------------------------------------------------------------------------
+# 一键删除某个分类下的全部书籍（移入回收站）
+# ---------------------------------------------------------------------------
+
+def test_delete_category_books_soft_deletes_all(monkeypatch):
+    captured = []
+
+    def fake_execute(query, params=None):
+        captured.append((_sql_text(query), params))
+        return 7
+
+    monkeypatch.setattr(books_api, "execute", fake_execute)
+    monkeypatch.setattr(books_api, "fetch_one", lambda *a, **k: pytest.fail("不应查询数据库"))
+    res = books_api.delete_books_by_category(BookCategoryDelete(category=" 悬疑 "))
+    assert res["ok"] is True
+    assert res["deleted"] == 7
+    assert res["category"] == "悬疑"
+    assert "已将分类「悬疑」下的 7 本书移入回收站" == res["message"]
+    sql_text, params = captured[0]
+    assert "UPDATE public.books SET deleted_at = now()" in sql_text
+    assert "category = %s" in sql_text
+    assert "deleted_at IS NULL" in sql_text
+    assert "DELETE FROM" not in sql_text.upper()
+    assert params == ("悬疑",)
+
+
+def test_delete_category_books_empty_category_raises(monkeypatch):
+    monkeypatch.setattr(books_api, "execute", lambda *a, **k: pytest.fail("不应执行 SQL"))
+    for raw in ("", "   "):
+        with pytest.raises(HTTPException) as exc:
+            books_api.delete_books_by_category(BookCategoryDelete(category=raw))
+        assert exc.value.status_code == 400
+        assert "请先选择" in exc.value.detail
+
+
+def test_delete_category_books_with_no_active_books(monkeypatch):
+    monkeypatch.setattr(books_api, "execute", lambda *a, **k: 0)
+    res = books_api.delete_books_by_category(BookCategoryDelete(category="空分类"))
+    assert res["ok"] is True
+    assert res["deleted"] == 0
+    assert "没有可删除的书籍" in res["message"]
+
+
+# ---------------------------------------------------------------------------
 # 迁移与页面静态检查
 # ---------------------------------------------------------------------------
 
@@ -439,5 +547,8 @@ def test_books_template_has_management_features():
         "viewBook", "openEdit", "saveBook", "restoreBook", "batchDeleteBooks",
         "deleteBook", "/api/books/batch-delete", "/restore", "/api/books/recycle",
         "暂无书籍", "回收站为空", "请先勾选要删除的书籍",
+        "彻底删除", "permanentDeleteBook", "/permanent",
+        "清空回收站", "clearRecycle", "/api/books/recycle/clear",
+        "删除该分类全部书籍", "deleteCategoryBooks", "/api/books/delete-category",
     ]:
         assert marker in html, f"books.html 缺少 {marker}"

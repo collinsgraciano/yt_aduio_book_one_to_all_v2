@@ -13,6 +13,7 @@
         </button>
         <input class="form-control form-control-sm" id="search-input" placeholder="搜索书名/作者/ID" style="width:200px;" onkeypress="if(event.key==='Enter')searchBooks()">
         <select class="form-select form-select-sm" id="filter-category" style="width:150px;" onchange="searchBooks()"></select>
+        <button class="btn btn-sm btn-outline-danger" id="btn-delete-category" onclick="deleteCategoryBooks()" title="将当前所选分类下的全部书籍移入回收站"><i class="bi bi-folder-x"></i> 删除该分类全部书籍</button>
         <select class="form-select form-select-sm" id="filter-book-status" style="width:120px;" onchange="searchBooks()">
             <option value="">全部状态</option>
             <option value="pending">待处理</option>
@@ -151,7 +152,7 @@
                                 <th>分类</th>
                                 <th>章节数</th>
                                 <th>删除时间</th>
-                                <th style="width:100px;">操作</th>
+                                <th style="width:200px;">操作</th>
                             </tr>
                         </thead>
                         <tbody id="recycle-tbody"></tbody>
@@ -160,7 +161,10 @@
             </div>
             <div class="modal-footer d-flex justify-content-between align-items-center">
                 <span class="text-muted small" id="recycle-page-info"></span>
-                <div>
+                <div class="d-flex align-items-center">
+                    <button class="btn btn-sm btn-danger me-2" id="btn-clear-recycle" onclick="clearRecycle()" title="彻底删除回收站中的全部书籍（不可恢复）" disabled>
+                        <i class="bi bi-trash3"></i> 清空回收站
+                    </button>
                     <button class="btn btn-sm btn-outline-secondary" id="recycle-prev-btn" onclick="changeRecyclePage(-1)">上一页</button>
                     <button class="btn btn-sm btn-outline-secondary me-2" id="recycle-next-btn" onclick="changeRecyclePage(1)">下一页</button>
                     <button class="btn btn-sm btn-secondary" data-bs-dismiss="modal">关闭</button>
@@ -464,6 +468,48 @@ async function batchDeleteBooks() {
 }
 
 // ═══════════════════════════════════════════
+// 一键删除某个分类下的全部书籍（移入回收站）
+// ═══════════════════════════════════════════
+
+async function deleteCategoryBooks() {
+    const sel = document.getElementById('filter-category');
+    const category = sel.value;
+    if (!category) {
+        showToast('请先在上方筛选框选择要删除的分类', 'warning');
+        return;
+    }
+    let total = 0;
+    try {
+        const params = new URLSearchParams({ page: 1, page_size: 1, category });
+        const data = await api(`/api/books?${params}`);
+        total = data.total || 0;
+    } catch (e) {
+        showToast('获取分类书籍数量失败: ' + e.message, 'danger');
+        return;
+    }
+    if (total === 0) {
+        showToast(`分类「${category}」下暂无书籍`, 'warning');
+        return;
+    }
+    if (!confirm(`确认删除分类「${category}」下的全部 ${total} 本书？\n\n删除后这 ${total} 本书将全部移入回收站，原书籍信息会保留，可随时在回收站中还原。`)) return;
+    try {
+        const res = await api('/api/books/delete-category', {
+            method: 'POST',
+            body: JSON.stringify({ category }),
+        });
+        showToast(res.message || `已将分类「${category}」下的书籍移入回收站`, res.deleted ? 'success' : 'warning');
+        if ((res.deleted || 0) > 0) {
+            selectedBooks.clear();
+            currentPage = 1;
+            sel.value = '';
+            await Promise.all([loadBooks(), loadCategories()]);
+        }
+    } catch (e) {
+        showToast('删除分类书籍失败: ' + e.message, 'danger');
+    }
+}
+
+// ═══════════════════════════════════════════
 // 单个书籍在线查看
 // ═══════════════════════════════════════════
 
@@ -735,6 +781,8 @@ async function loadRecycle() {
     document.getElementById('recycle-info').textContent = '已删除书籍保留原书籍信息，可随时还原';
     document.getElementById('recycle-prev-btn').disabled = true;
     document.getElementById('recycle-next-btn').disabled = true;
+    const clearBtn = document.getElementById('btn-clear-recycle');
+    if (clearBtn) clearBtn.disabled = true;
     try {
         const search = document.getElementById('recycle-search').value.trim();
         const params = new URLSearchParams({ page: recyclePage, page_size: RECYCLE_PAGE_SIZE });
@@ -766,6 +814,8 @@ async function loadRecycle() {
             recycleLoading = false;
             document.getElementById('recycle-prev-btn').disabled = recyclePage <= 1;
             document.getElementById('recycle-next-btn').disabled = recyclePage >= recycleTotalPages;
+            const cb = document.getElementById('btn-clear-recycle');
+            if (cb) cb.disabled = recycleTotal <= 0;
         }
     }
 }
@@ -794,10 +844,16 @@ function renderRecycle(books, search) {
             <td>${b.total_chapters != null ? b.total_chapters : '-'}</td>
             <td><small>${fmtTime(b.deleted_at)}</small></td>
             <td>
-                <button class="btn btn-sm btn-outline-success" data-id="${idAttr}" data-name="${nameAttr}"
-                        onclick="restoreBook(this)" title="还原到书籍列表">
-                    <i class="bi bi-arrow-counterclockwise"></i> 还原
-                </button>
+                <div class="btn-group btn-group-sm" role="group">
+                    <button class="btn btn-outline-success" data-id="${idAttr}" data-name="${nameAttr}"
+                            onclick="restoreBook(this)" title="还原到书籍列表">
+                        <i class="bi bi-arrow-counterclockwise"></i> 还原
+                    </button>
+                    <button class="btn btn-outline-danger" data-id="${idAttr}" data-name="${nameAttr}"
+                            onclick="permanentDeleteBook(this)" title="彻底删除（不可恢复）">
+                        <i class="bi bi-x-octagon"></i> 彻底删除
+                    </button>
+                </div>
             </td>
         </tr>`;
     }).join('');
@@ -819,6 +875,50 @@ async function restoreBook(btn) {
         btn.disabled = false;
         btn.innerHTML = original;
         showToast('还原失败: ' + e.message, 'danger');
+    }
+}
+
+async function permanentDeleteBook(btn) {
+    if (!btn || btn.disabled) return;
+    const bookId = btn.dataset.id;
+    const name = btn.dataset.name || bookId;
+    if (!confirm(`确认彻底删除《${name}》？\n\n彻底删除后该书籍将从数据库永久移除，无法恢复，也不能再还原。`)) return;
+    const original = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
+    try {
+        const res = await api(`/api/books/${encodeURIComponent(bookId)}/permanent`, { method: 'DELETE' });
+        showToast(res.message || `《${name}》已彻底删除，不可恢复`);
+        await loadRecycle();
+    } catch (e) {
+        btn.disabled = false;
+        btn.innerHTML = original;
+        showToast('彻底删除失败: ' + e.message, 'danger');
+    }
+}
+
+async function clearRecycle() {
+    if (recycleLoading) return;
+    if (recycleTotal <= 0) {
+        showToast('回收站已为空，无需清空', 'warning');
+        return;
+    }
+    if (!confirm(`确认清空回收站中的全部 ${recycleTotal} 本书？\n\n清空后这些书籍将从数据库永久移除，无法恢复，也不能再还原。`)) return;
+    const btn = document.getElementById('btn-clear-recycle');
+    const original = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>清空中...';
+    try {
+        const res = await api('/api/books/recycle/clear', { method: 'POST' });
+        showToast(res.message || '回收站已清空');
+        document.getElementById('recycle-search').value = '';
+        recyclePage = 1;
+        await loadRecycle();
+    } catch (e) {
+        showToast('清空回收站失败: ' + e.message, 'danger');
+    } finally {
+        btn.innerHTML = original;
+        btn.disabled = recycleTotal <= 0;
     }
 }
 
