@@ -72,8 +72,7 @@ def start_oauth(body: StartOAuthBody):
 def start_pending_oauth(body: PendingOAuthBody):
     """发起预授权（不填频道名，授权成功后自动获取真实频道名并创建频道）。
 
-    显示名 / 描述 / 代理与其他频道重复且未确认 force 时返回 409（detail 含 duplicates 明细），
-    前端据此弹出「复用配置 / 仍然创建」窗口 —— 在发起授权前完成确认，避免授权码被消费后才报错。
+    只有频道名需要唯一；显示名 / 描述 / 代理允许与其他频道重复，不在发起阶段拦截。
     """
     try:
         return oauth_service.start_pending_oauth(body.model_dump())

@@ -287,8 +287,9 @@ def find_new_channel_duplicates(display_name: str = "", description: str = "", p
                                 reuse_from_channel: str = "") -> dict:
     """计算「按给定字段新建频道」会命中的重复配置（只读，不写库）。
 
-    与 create_channel 的重复校验规则完全一致，供预授权（频道名留空）在发起授权前
-    提前发现重复，避免授权码被消费后才报错。
+    与 create_channel 的重复校验规则完全一致；create_channel 用它决定是否抛
+    DuplicateChannelError（force=True 时跳过）。注意：预授权（频道名留空）流程
+    不走重复校验，直接以 force=True 创建（只有频道名唯一）。
     """
     duplicates = _find_duplicate_channels(
         display_name=display_name, description=description, proxy=proxy,
