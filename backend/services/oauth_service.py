@@ -150,13 +150,16 @@ def _build_authorization_url(client_secret: dict, state: str) -> tuple[str, str]
     from google_auth_oauthlib.flow import Flow
 
     redirect_uri = f"{app_settings.base_url}/api/oauth/callback"
-    flow = Flow.from_client_config(
-        client_secret,
-        scopes=[app_settings.youtube_scopes],
-        state=state,
-        redirect_uri=redirect_uri,
-    )
-    auth_url, _ = flow.authorization_url(prompt="consent", access_type="offline")
+    try:
+        flow = Flow.from_client_config(
+            client_secret,
+            scopes=[app_settings.youtube_scopes],
+            state=state,
+            redirect_uri=redirect_uri,
+        )
+        auth_url, _ = flow.authorization_url(prompt="consent", access_type="offline")
+    except Exception as exc:  # noqa: BLE001 - client_secret 格式错误给出可读提示
+        raise ValueError(f"OAuth client_secret.json 格式不正确，无法生成授权链接：{exc}") from exc
     return auth_url, redirect_uri
 
 
@@ -341,6 +344,8 @@ def start_oauth(channel_name: str) -> dict:
         raise ValueError(f"频道 {channel_name} 未上传 OAuth client_secret.json")
 
     state = secrets.token_urlsafe(32)
+    # 先生成授权 URL（校验 client_secret 格式），成功后再写入 state，避免留下无效会话
+    auth_url, redirect_uri = _build_authorization_url(client_secret, state)
 
     # 存入数据库 oauth_states 表
     execute(
@@ -351,7 +356,6 @@ def start_oauth(channel_name: str) -> dict:
     # 顺手清理过期 state
     _cleanup_expired_states()
 
-    auth_url, redirect_uri = _build_authorization_url(client_secret, state)
     return {"auth_url": auth_url, "state": state, "redirect_uri": redirect_uri}
 
 
@@ -399,6 +403,8 @@ def start_pending_oauth(payload: dict) -> dict:
         raise DuplicateChannelError(format_duplicate_message(duplicates), duplicates)
 
     state = secrets.token_urlsafe(32)
+    # 先生成授权 URL（校验 client_secret 格式），成功后再写入 state，避免留下无效会话
+    auth_url, redirect_uri = _build_authorization_url(secret, state)
     execute(
         sql.SQL(
             "INSERT INTO public.oauth_states (state, channel_name, mode, payload) "
@@ -407,8 +413,6 @@ def start_pending_oauth(payload: dict) -> dict:
         (state, "", Jsonb(data)),
     )
     _cleanup_expired_states()
-
-    auth_url, redirect_uri = _build_authorization_url(secret, state)
     return {"auth_url": auth_url, "state": state, "redirect_uri": redirect_uri}
 
 
