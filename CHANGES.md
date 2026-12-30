@@ -190,3 +190,10 @@
 - `oauth_service.py`：`start_pending_oauth` 移除发起授权前的重复配置拦截（不再返回 409，也不再保存 `force`）；`_complete_pending_oauth` 新建频道固定传 `force=True`，解决「已从 YouTube 获取频道名「X」，但创建频道时检测到配置重复：代理/描述与频道「Y」重复」导致授权后建频道失败的问题。
 - `channels.html`：留空频道名的预授权路径不再走「复用配置 / 仍然创建」重复弹窗；预授权弹窗补充唯一性规则说明「只有频道名需要唯一；显示名 / 描述 / 代理允许与已有频道重复」。
 - `tests/test_oauth_channel_identity.py`：删除重复拦截 / force 放行两条旧测试，新增 `test_start_pending_oauth_allows_duplicate_config`，并在建频道用例中断言 `force=True`。
+
+## 中继请求加固：连接类异常与网关 5xx 退避重试（2026-12-30）
+
+- 事故：2026-12-30 10:19 UTC 任务 1095（竹影书廊/回话的艺术）执行到上传阶段时 VPS 中继容器重启窗口（10:19~10:26），`/yt-api/<channel>/token` Connection refused，Worker 直接判失败，音视频成果空耗一次重跑。
+- `pipeline/youtube.py`：新增 `_relay_request_with_retry(method, url, log_prefix, **kwargs)`：`ConnectionError`/`Timeout` 与网关 502/503/504 退避重试，`RELAY_REQUEST_MAX_ATTEMPTS=5`、退避 3s/6s/12s/24s（封顶 30s，叠加 30% 抖动，最长约 45s）；4xx 与业务错误不重试；耗尽后抛出最后一次原异常，报错文案「请求 token 中继异常」保持不变。
+- `_upload_via_youtube_relay` 的 `_fetch_token` 与 `_sync_playlist_via_relay` 改为走该重试封装（token 请求 + 播放列表同步两处中继调用）。
+- `tests/test_relay_request_retry.py`：新增 5 条单测（连接异常重试后成功 / 耗尽后报错 / 502→200 重试 / 401 不重试 / token 报错文案保持）。
