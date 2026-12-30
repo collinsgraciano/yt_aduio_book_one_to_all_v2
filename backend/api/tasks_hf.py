@@ -129,10 +129,15 @@ def get_hf_status():
 def list_hf_jobs(
     status: str = "",
     channel_name: str = "",
+    channel_q: str = "",
     page: int = 1,
     page_size: int = 20,
 ):
-    """分页查询 HF 外包任务列表。"""
+    """分页查询 HF 外包任务列表。
+
+    - channel_name：频道名精确匹配（兼容旧调用）
+    - channel_q：频道名关键词模糊搜索（不区分大小写，可匹配部分频道名）
+    """
     page = max(1, page)
     page_size = max(1, min(page_size, 100))
     offset = (page - 1) * page_size
@@ -145,6 +150,16 @@ def list_hf_jobs(
     if channel_name:
         conditions.append("channel_name = %s")
         params.append(channel_name)
+    channel_q = (channel_q or "").strip()
+    if channel_q:
+        # 转义 LIKE 通配符，避免用户输入的 % / _ 被当成通配符
+        escaped = (
+            channel_q.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        conditions.append("channel_name ILIKE %s ESCAPE '\\'")
+        params.append(f"%{escaped}%")
 
     where_clause = (" WHERE " + " AND ".join(conditions)) if conditions else ""
 
@@ -167,6 +182,27 @@ def list_hf_jobs(
         "page": page,
         "page_size": page_size,
     }
+
+
+@router.get("/channels")
+def list_hf_job_channels():
+    """列出 hf_jobs 中出现过的频道及其任务数（含已删除频道的残留任务）。
+
+    用于前端「搜索频道任务」的输入建议，按任务数倒序。
+    """
+    rows = fetch_all(
+        sql.SQL(
+            "SELECT channel_name, COUNT(*) AS total, "
+            "COUNT(*) FILTER (WHERE status = 'pending') AS pending, "
+            "COUNT(*) FILTER (WHERE status = 'processing') AS processing, "
+            "COUNT(*) FILTER (WHERE status = 'done') AS done, "
+            "COUNT(*) FILTER (WHERE status = 'failed') AS failed "
+            "FROM public.hf_jobs "
+            "WHERE channel_name IS NOT NULL AND channel_name <> '' "
+            "GROUP BY channel_name ORDER BY total DESC, channel_name ASC"
+        )
+    )
+    return {"channels": rows, "total": len(rows)}
 
 
 @router.post("/jobs/batch-delete")

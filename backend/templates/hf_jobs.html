@@ -79,9 +79,14 @@
                 <option value="done">已完成</option>
                 <option value="failed">失败</option>
             </select>
-            <select class="form-select form-select-sm" id="filter-channel" style="width:150px;" onchange="loadJobs()">
-                <option value="">全部频道</option>
-            </select>
+            <div class="input-group input-group-sm" style="width:210px;" title="输入频道名关键词搜索该频道的全部任务（支持模糊匹配，回车立即搜索）">
+                <span class="input-group-text"><i class="bi bi-search"></i></span>
+                <input type="text" class="form-control" id="filter-channel" list="channel-suggestions"
+                       placeholder="搜索频道…" autocomplete="off"
+                       oninput="onChannelSearchInput()" onkeydown="onChannelSearchKeydown(event)">
+                <button class="btn btn-outline-secondary" type="button" id="btn-clear-channel" onclick="clearChannelSearch()" title="清空频道搜索" style="display:none"><i class="bi bi-x-lg"></i></button>
+                <datalist id="channel-suggestions"></datalist>
+            </div>
         </div>
     </div>
     <div class="table-responsive">
@@ -385,14 +390,61 @@ async function clearAllJobs() {
 // 任务列表
 // ═══════════════════════════════════════════
 
+let _channelSearchTimer = null;
+let _knownChannelNames = new Set();   // 已知频道名（含任务表中的历史频道），用于输入完整频道名时走精确匹配
+
+function onChannelSearchInput() {
+    updateChannelClearBtn();
+    clearTimeout(_channelSearchTimer);
+    _channelSearchTimer = setTimeout(() => {
+        currentPage = 1;
+        loadJobs();
+    }, 300);
+}
+
+function onChannelSearchKeydown(e) {
+    if (e.key === 'Enter') {
+        e.preventDefault();
+        clearTimeout(_channelSearchTimer);
+        currentPage = 1;
+        loadJobs();
+    } else if (e.key === 'Escape') {
+        clearChannelSearch();
+    }
+}
+
+function updateChannelClearBtn() {
+    const val = (document.getElementById('filter-channel').value || '').trim();
+    document.getElementById('btn-clear-channel').style.display = val ? '' : 'none';
+}
+
+function clearChannelSearch() {
+    clearTimeout(_channelSearchTimer);
+    document.getElementById('filter-channel').value = '';
+    updateChannelClearBtn();
+    currentPage = 1;
+    loadJobs();
+}
+
+let _jobsRequestSeq = 0;   // 防止快速输入搜索关键词时旧请求后返回覆盖新结果
+
 async function loadJobs() {
+    const requestSeq = ++_jobsRequestSeq;
     const status = document.getElementById('filter-status').value;
-    const channel = document.getElementById('filter-channel').value;
+    const channelInput = (document.getElementById('filter-channel').value || '').trim();
     try {
         const params = new URLSearchParams({ page: currentPage, page_size: PAGE_SIZE });
         if (status) params.set('status', status);
-        if (channel) params.set('channel_name', channel);
+        if (channelInput) {
+            // 输入完整频道名 → 精确匹配该频道全部任务；输入部分关键词 → 模糊搜索匹配的频道
+            if (_knownChannelNames.has(channelInput)) {
+                params.set('channel_name', channelInput);
+            } else {
+                params.set('channel_q', channelInput);
+            }
+        }
         const data = await api(`/api/tasks-hf/jobs?${params}`);
+        if (requestSeq !== _jobsRequestSeq) return;   // 已有更新的查询发出，丢弃旧响应
         totalPages = Math.ceil(data.total / PAGE_SIZE);
         const tbody = document.getElementById('jobs-tbody');
         const jobs = data.jobs || [];
@@ -436,6 +488,7 @@ async function loadJobs() {
         document.getElementById('prev-btn').disabled = currentPage <= 1;
         document.getElementById('next-btn').disabled = currentPage >= totalPages;
     } catch (e) {
+        if (requestSeq !== _jobsRequestSeq) return;
         showToast('加载任务列表失败: ' + e.message, 'danger');
     }
 }
@@ -606,22 +659,46 @@ function escapeHtml(s) {
 }
 
 async function loadChannels() {
+    let channels = [];
+    let jobChannels = [];
     try {
         const data = await api('/api/channels');
-        const sel = document.getElementById('filter-channel');
-        sel.innerHTML = '<option value="">全部频道</option>' + (data.channels || []).map(ch =>
-            `<option value="${ch.channel_name}">${ch.display_name || ch.channel_name}</option>`
-        ).join('');
-        // 支持从其它页面带 ?channel=xxx 跳转过来时预选频道筛选
-        const wanted = new URLSearchParams(location.search).get('channel') || '';
-        if (wanted) {
-            if ([...sel.options].some(o => o.value === wanted)) {
-                sel.value = wanted;
-            } else {
-                showToast(`未找到频道「${wanted}」，已显示全部频道的任务`, 'warning');
-            }
-        }
+        channels = data.channels || [];
     } catch (e) {}
+    try {
+        const data = await api('/api/tasks-hf/channels');
+        jobChannels = data.channels || [];
+    } catch (e) {}
+
+    // 输入建议：所有频道（显示名）+ 任务表里出现过的历史频道（带任务数）
+    const labelByName = new Map();
+    channels.forEach(ch => labelByName.set(ch.channel_name, ch.display_name || ch.channel_name));
+    const jobCountByName = new Map();
+    jobChannels.forEach(ch => {
+        jobCountByName.set(ch.channel_name, Number(ch.total) || 0);
+        if (!labelByName.has(ch.channel_name)) labelByName.set(ch.channel_name, ch.channel_name);
+    });
+    const names = [...labelByName.keys()].sort((a, b) => {
+        const diff = (jobCountByName.get(b) || 0) - (jobCountByName.get(a) || 0);
+        return diff !== 0 ? diff : a.localeCompare(b);
+    });
+    _knownChannelNames = new Set(names);
+    document.getElementById('channel-suggestions').innerHTML = names.map(name => {
+        const cnt = jobCountByName.get(name) || 0;
+        const label = labelByName.get(name);
+        const text = cnt ? `${label} · ${cnt} 个任务` : `${label} · 暂无任务`;
+        return `<option value="${escapeHtml(name)}">${escapeHtml(text)}</option>`;
+    }).join('');
+
+    // 支持从其它页面带 ?channel=xxx 跳转过来时预填频道搜索
+    const wanted = (new URLSearchParams(location.search).get('channel') || '').trim();
+    if (wanted) {
+        document.getElementById('filter-channel').value = wanted;
+        updateChannelClearBtn();
+        if (!_knownChannelNames.has(wanted)) {
+            showToast(`未找到频道「${wanted}」，已按关键词搜索其任务`, 'warning');
+        }
+    }
 }
 
 function loadAll() {
