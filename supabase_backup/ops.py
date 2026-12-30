@@ -56,9 +56,12 @@ CRITICAL_TABLES = [
 ]
 
 # 当前架构下 .env 必须具备的键（备份/恢复时用于校验与补齐）
+# 前 5 个为冷恢复硬性校验键；BASE_URL / WORKER_URLS / COOKIE_SECURE 缺失时
+# 在就地恢复中用当前 VPS .env 的值补齐，冷恢复由脚本重写 BASE_URL / 默认值兜底
 REQUIRED_ENV_KEYS = (
     "POSTGRES_PASSWORD", "SECRET_KEY", "APP_PASSWORD",
     "RELAY_API_KEY", "RELAY_WEB_PASSWORD",
+    "BASE_URL", "WORKER_URLS", "COOKIE_SECURE",
 )
 
 # 配置备份名 → 项目目录内相对路径（relay_config.json 单独按容器/卷写入，不在此表）
@@ -900,16 +903,22 @@ def _run_migrations_on_vps(ssh, log) -> list[str] | None:
         timeout=180,
     )
     if rc != 0:
-        log(f"  WARN: 恢复后自动迁移失败（可手动重启 Web 触发迁移）: {_extract_sql_errors(err or out)}")
-        return None
+        detail = _extract_sql_errors(err or out)
+        raise RuntimeError(f"恢复后数据库迁移失败: {detail}")
     applied: list[str] = []
+    found_result = False
     for line in (out or "").splitlines():
         if line.startswith("MIGRATIONS_RESULT="):
+            found_result = True
             try:
                 result = json.loads(line[len("MIGRATIONS_RESULT="):])
                 applied = [str(v) for v in (result.get("applied") or [])]
             except Exception:  # noqa: BLE001
-                pass
+                raise RuntimeError(f"恢复后数据库迁移结果无法解析: {line[:200]}")
+    if not found_result:
+        raise RuntimeError(
+            f"恢复后数据库迁移未返回结果（MIGRATIONS_RESULT 缺失）: {(out or err or '').strip()[:200]}"
+        )
     log(f"  OK: 数据库迁移已对齐当前代码（本次新应用 {len(applied)} 个: {', '.join(applied) or '无'}）")
     return applied
 
@@ -1080,9 +1089,22 @@ def do_restore(
                         )
                     log("  数据校验通过")
 
-                    # 恢复旧备份时，需补齐备份之后新增的迁移（新表/新列）
+                    # 恢复旧备份时，需补齐备份之后新增的迁移（新表/新列）；
+                    # 迁移失败（如旧数据不满足新唯一约束）按恢复失败处理并自动回滚到恢复前快照
                     log("\n--- 恢复后数据库迁移 ---")
-                    summary["migrations"] = _run_migrations_on_vps(ssh, log) or []
+                    try:
+                        summary["migrations"] = _run_migrations_on_vps(ssh, log) or []
+                    except Exception as e:  # noqa: BLE001
+                        log(f"  FAIL: {e}，尝试用恢复前快照自动回滚 ...")
+                        rc2, out2, err2 = _remote_restore_dump(ssh, snap_path)
+                        if rc2 != 0:
+                            raise RuntimeError(
+                                f"恢复后数据库迁移失败（{e}），且自动回滚失败: "
+                                f"{_extract_sql_errors(err2 or out2)}。请手动使用快照恢复: {snap_path}"
+                            ) from e
+                        raise RuntimeError(
+                            f"恢复后数据库迁移失败（{e}），已自动回滚到恢复前快照: {snap_path}"
+                        ) from e
                     if summary["migrations"]:
                         after_mig = _collect_db_summary(ssh, log)
                         summary["table_counts"] = after_mig.get("table_counts") or summary["table_counts"]

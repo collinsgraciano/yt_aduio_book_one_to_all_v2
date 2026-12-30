@@ -42,9 +42,11 @@ supabase_backup/
 4. **上传并核对**：把备份 dump 上传到 VPS 临时目录并校验远端 SHA256
 5. **单事务恢复**：`psql -v ON_ERROR_STOP=1 --single-transaction` 导入，任何 SQL 错误整体回滚
 6. **恢复后行数核对**：逐表对比备份清单与现库行数（覆盖 `channel_runtime_settings`、`channel_view_snapshots` 等近期新增业务表）；核心表缺失/为空时**自动用刚才的快照回滚**并报错
-7. **恢复后自动迁移**：若 Web 容器在运行，调用 `docker exec ... python -c "from backend.migrations import run_migrations..."` 补齐恢复旧备份后缺失的迁移；Web 未运行（如冷恢复部署前）则跳过，由 Web 启动时自动执行。Web 端恢复还会在进程内幂等校验一次迁移
-8. **配置还原**（非 `--db-only` 时）：原文件先备份为 `.bak_<ts>`，再原子替换；`.env` 校验必填键并用当前值补齐缺失项；`docker-compose.yml` 以仓库版本为准（与仓库不一致时保留仓库版本并告警，防止旧备份回退 compose）；`b2_schedule.json` 写回 `backups/`；`relay_config.json` 写回中继容器（运行中则 `docker restart` 生效），容器不存在时写入 `relay-data` 卷（首次启动自动加载）
-9. 还原成功后 Web 端会自动重置数据库连接池
+7. **恢复后自动迁移**：若 Web 容器在运行，调用 `docker exec ... python -c "from backend.migrations import run_migrations..."` 补齐恢复旧备份后缺失的迁移；**迁移失败（例如恢复 005 之前的旧备份、数据中存在大小写重名频道导致唯一索引创建失败）按恢复失败处理，自动用恢复前快照回滚并报错**；Web 未运行（如冷恢复部署前）则跳过，由 Web 启动时自动执行。Web 端恢复还会在进程内幂等校验一次迁移，校验失败同样报错
+8. **配置还原**（非 `--db-only` 时）：原文件先备份为 `.bak_<ts>`，再原子替换；`.env` 校验 8 个必填键（`POSTGRES_PASSWORD` / `SECRET_KEY` / `APP_PASSWORD` / `RELAY_API_KEY` / `RELAY_WEB_PASSWORD` / `BASE_URL` / `WORKER_URLS` / `COOKIE_SECURE`）并用当前 VPS 的值补齐缺失项；`docker-compose.yml` 以仓库版本为准（与仓库不一致时保留仓库版本并告警，防止旧备份回退 compose）；`b2_schedule.json` 写回 `backups/`；`relay_config.json` 写回中继容器（运行中则 `docker restart` 生效），容器不存在时写入 `relay-data` 卷（首次启动自动加载）
+9. 还原成功、失败或已回滚后 Web 端都会自动重置数据库连接池
+
+> **数据回填注意**：恢复 2026-12-30 之前（缺少 migration `007_oauth_auto_channel_name`）的备份后，`channels.youtube_channel_id` 列会由迁移补出，但历史频道的 ID 不会自动回填（按 YouTube 账号精确查重暂不可用）。请在 Web 容器内重跑 `scripts/backfill_youtube_channel_ids.py`（冷恢复脚本验收段会检测到空值并打印命令）。
 
 > 整站冷恢复（VPS 完全损毁、只剩 GitHub + B2）：```bash scripts/disaster_recovery/cold_restore.sh ...```，说明见 [scripts/disaster_recovery/README.md](../scripts/disaster_recovery/README.md)。
 

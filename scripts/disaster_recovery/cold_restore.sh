@@ -263,6 +263,11 @@ for key in (b"POSTGRES_PASSWORD", b"SECRET_KEY", b"APP_PASSWORD", b"RELAY_API_KE
     if key + b"=" not in data:
         print(f"ERROR: 备份 .env 缺少 {key.decode()}", file=sys.stderr)
         sys.exit(2)
+# 其余 3 键缺失不阻断恢复：BASE_URL 会在恢复后重写，WORKER_URLS 由 relay_config.json 兜底，
+# COOKIE_SECURE 默认 false；仅提示人工确认
+for key in (b"BASE_URL", b"WORKER_URLS", b"COOKIE_SECURE"):
+    if key + b"=" not in data:
+        print(f"WARN: 备份 .env 缺少 {key.decode()}（将使用默认值/由脚本补写）")
 print(f"  已取回 .env（{len(data)} bytes）")
 PY
 then
@@ -395,6 +400,15 @@ if [ "$SKIP_DEPLOY" = false ]; then
         2>/dev/null | tr -d '[:space:]' || true)"
     if [ -n "$PENDING_RESUME" ] && [ "$PENDING_RESUME" -gt 0 ] 2>/dev/null; then
         warn "检测到 ${PENDING_RESUME} 个 pending_resume 续跑状态；output_data 卷未备份，中间产物不存在，请到 Web 检查后再续跑"
+    fi
+
+    # 备份早于 migration 007 时，youtube_channel_id 列由迁移补出但历史数据不会自动回填
+    YT_EMPTY="$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
+        "SELECT count(*) FROM public.channels WHERE youtube_channel_id IS NULL OR youtube_channel_id = '';" \
+        2>/dev/null | tr -d '[:space:]' || true)"
+    if [ -n "$YT_EMPTY" ] && [ "$YT_EMPTY" -gt 0 ] 2>/dev/null; then
+        warn "检测到 ${YT_EMPTY} 个频道未回填 youtube_channel_id（备份早于 2026-12-30 时会出现），按 YouTube 账号精确查重暂不可用；请重跑回填脚本："
+        warn "  docker cp scripts/backfill_youtube_channel_ids.py audiobook_web:/tmp/ && docker exec -w /app -e PYTHONPATH=/app audiobook_web python /tmp/backfill_youtube_channel_ids.py"
     fi
 
     COUNTS="$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \

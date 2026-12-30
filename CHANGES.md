@@ -197,3 +197,13 @@
 - `pipeline/youtube.py`：新增 `_relay_request_with_retry(method, url, log_prefix, **kwargs)`：`ConnectionError`/`Timeout` 与网关 502/503/504 退避重试，`RELAY_REQUEST_MAX_ATTEMPTS=5`、退避 3s/6s/12s/24s（封顶 30s，叠加 30% 抖动，最长约 45s）；4xx 与业务错误不重试；耗尽后抛出最后一次原异常，报错文案「请求 token 中继异常」保持不变。
 - `_upload_via_youtube_relay` 的 `_fetch_token` 与 `_sync_playlist_via_relay` 改为走该重试封装（token 请求 + 播放列表同步两处中继调用）。
 - `tests/test_relay_request_retry.py`：新增 5 条单测（连接异常重试后成功 / 耗尽后报错 / 502→200 重试 / 401 不重试 / token 报错文案保持）。
+
+## 备份恢复加固：迁移失败自动回滚 + env 必填键补全 + 冷恢复回填提示（2026-12-30）
+
+- `supabase_backup/ops.py`：
+  - `_run_migrations_on_vps` 迁移失败（rc≠0、结果缺失或无法解析）由只记 WARN 改为抛出 `RuntimeError`；`do_restore` 在恢复后迁移失败时自动用恢复前快照回滚数据库并报错中止（回滚失败则报错并给出快照路径），不再把迁移失败的恢复标记为成功。
+  - `REQUIRED_ENV_KEYS` 由 5 个扩为 8 个，新增 `BASE_URL`、`WORKER_URLS`、`COOKIE_SECURE`（就地恢复时缺失/为空用当前 VPS `.env` 的值补齐）。
+- `backend/api/b2_backup.py`：`_restore_job` 进程内迁移校验失败改为抛错（任务失败而非仅 WARN）；`finally` 中统一重置数据库连接池（成功、失败或回滚都重置）。
+- `scripts/disaster_recovery/cold_restore.sh`：备份 `.env` 对 `BASE_URL`/`WORKER_URLS`/`COOKIE_SECURE` 缺失给出告警（不阻断，仍硬性校验 5 个核心键）；验收段新增 `channels.youtube_channel_id` 空值检测，提示恢复早于 007 的备份后重跑 `scripts/backfill_youtube_channel_ids.py`。
+- 文档：`supabase_backup/README.md`、`scripts/disaster_recovery/README.md` 同步迁移失败回滚、8 个 env 键、007 数据回填注意事项。
+- 测试：`tests/test_backup_restore_sync.py` 新增 8 条（8 键补齐、迁移函数失败/未返回结果/成功/未运行、恢复迁移失败回滚成功与回滚失败）。

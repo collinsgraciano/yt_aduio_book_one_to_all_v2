@@ -317,24 +317,28 @@ def _backup_job(log) -> dict:
 
 def _restore_job(log, folder, db_only, config_only, force) -> dict:
     _inject_config()
-    result = b2_ops.do_restore(
-        log, folder=folder, db_only=db_only, config_only=config_only,
-        force=force, tmp_dir=str(_TMP_DIR),
-    )
-    if result.get("db_restored"):
-        # ops.do_restore 已通过 docker exec 尝试执行迁移；这里再在 Web 进程内校验一次（幂等），
-        # 确保无论恢复由 Web 还是 CLI 触发，数据库结构都与当前代码一致
-        try:
-            from ..migrations import run_migrations
-            log("  进程内迁移校验（幂等）...")
-            mig = run_migrations()
-            log(f"  迁移校验完成: 本次新应用 {len(mig.get('applied') or [])} 个，共 {mig.get('total', 0)} 个迁移文件")
-            if mig.get("applied"):
-                result["migrations"] = sorted(set(result.get("migrations") or []) | set(mig["applied"]))
-        except Exception as e:  # noqa: BLE001
-            log(f"  WARN: 进程内迁移校验失败: {e}")
+    try:
+        result = b2_ops.do_restore(
+            log, folder=folder, db_only=db_only, config_only=config_only,
+            force=force, tmp_dir=str(_TMP_DIR),
+        )
+        if result.get("db_restored"):
+            # ops.do_restore 已通过 docker exec 执行迁移（失败会回滚并抛错）；这里再在 Web 进程内
+            # 校验一次（幂等），确保数据库结构与本进程代码一致；校验失败同样按恢复失败处理
+            try:
+                from ..migrations import run_migrations
+                log("  进程内迁移校验（幂等）...")
+                mig = run_migrations()
+                log(f"  迁移校验完成: 本次新应用 {len(mig.get('applied') or [])} 个，共 {mig.get('total', 0)} 个迁移文件")
+                if mig.get("applied"):
+                    result["migrations"] = sorted(set(result.get("migrations") or []) | set(mig["applied"]))
+            except Exception as e:  # noqa: BLE001
+                log(f"  FAIL: 进程内迁移校验失败: {e}")
+                raise RuntimeError(f"恢复后进程内迁移校验失败: {e}") from e
+        return result
+    finally:
+        # 无论成功、失败或已回滚，都重置连接池，避免残留旧连接/缓存计划
         _reset_pools(log)
-    return result
 
 
 def _verify_job(log, folder) -> dict:

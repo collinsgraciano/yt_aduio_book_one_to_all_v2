@@ -9,7 +9,7 @@
 - 新 VPS root 允许密码 SSH 登录（脚本经 `127.0.0.1` 自连执行 `docker exec` 还原）
 - 磁盘剩余 ≥ 3 GB；端口 `59386`、`38080` 可访问（`5432` 不建议公网开放）
 
-**不会由冷恢复自动拿回的**：`output_data` 卷音频输出（不在 B2 备份内，含断点续跑中间产物）、`/root/.config/rclone`；`data/music`、`data/deepfilter` 会由部署脚本自动重新下载。定时备份计划 `backups/b2_schedule.json` 自 2026-12-23 起纳入 B2 备份；恢复更早的旧备份时会回落到默认关闭，需在网页重新开启。
+**不会由冷恢复自动拿回的**：`output_data` 卷音频输出（不在 B2 备份内，含断点续跑中间产物）、`/root/.config/rclone`；`data/music`、`data/deepfilter` 会由部署脚本自动重新下载。定时备份计划 `backups/b2_schedule.json` 自 2026-12-23 起纳入 B2 备份；恢复更早的旧备份时会回落到默认关闭，需在网页重新开启。恢复 2026-12-30 之前（缺少 migration 007）的备份时，`channels.youtube_channel_id` 列会由迁移补出但历史数据不会自动回填，验收段会检测空值并提示重跑 `scripts/backfill_youtube_channel_ids.py`。
 
 ## 用法
 
@@ -38,11 +38,11 @@ bash scripts/disaster_recovery/cold_restore.sh \
 1. 预检 Docker/Compose/python3/git/磁盘
 2. 创建 `.venv` 并安装 `supabase_backup/requirements.txt`（boto3、paramiko）
 3. 写入/补齐 `supabase_backup/.env`（B2 凭据 + `VPS_HOST=127.0.0.1` 等），并校验 SSH 自连
-4. 取最新备份目录，仅下载 `.env`（避免 304MB dump 重复下载）并校验关键键存在（`POSTGRES_PASSWORD` / `SECRET_KEY` / `APP_PASSWORD` / `RELAY_API_KEY` / `RELAY_WEB_PASSWORD`）
+4. 取最新备份目录，仅下载 `.env`（避免 304MB dump 重复下载）并校验关键键存在（硬性：`POSTGRES_PASSWORD` / `SECRET_KEY` / `APP_PASSWORD` / `RELAY_API_KEY` / `RELAY_WEB_PASSWORD`；`BASE_URL` / `WORKER_URLS` / `COOKIE_SECURE` 缺失仅告警，由脚本重写 BASE_URL 或默认值/`relay_config.json` 兜底）
 5. `docker compose up -d postgres` 等待就绪
-6. `restore.py restore <id> --force`：校验 SHA256 → 生成空库快照 → 单事务导入 → 逐表行数核对 → 还原 `.env`（必填键缺失时用现值补齐）、`b2_schedule.json`、`relay_config.json`（`docker-compose.yml` 以仓库版本为准，不一致不覆盖）
-7. 重写 `BASE_URL` 为新站点地址；`docker-compose.yml` 若与仓库不同切回仓库版本；执行 `scripts/deploy/git-server-deploy.sh`（Web 启动时自动执行未应用的数据库迁移）
-8. 把 `global_settings.VPS_HOST/VPS_PASS` 更新为新机；验收 Web 健康、中继（带 `X-Relay-Key`）、`relay_config.json` 加载、定时备份配置与表行数；若存在 `pending_resume` 续跑状态会提示（`output_data` 未备份，需人工确认）
+6. `restore.py restore <id> --force`：校验 SHA256 → 生成空库快照 → 单事务导入 → 逐表行数核对 → 还原 `.env`（必填键缺失时用现值补齐）、`b2_schedule.json`、`relay_config.json`（`docker-compose.yml` 以仓库版本为准，不一致不覆盖）；若恢复后自动迁移失败会回滚到恢复前快照并报错中止
+7. 重写 `BASE_URL` 为新站点地址；`docker-compose.yml` 若与仓库不同切回仓库版本；执行 `scripts/deploy/git-server-deploy.sh`（Web 启动时自动执行未应用的数据库迁移；启动迁移失败会导致部署失败）
+8. 把 `global_settings.VPS_HOST/VPS_PASS` 更新为新机；验收 Web 健康、中继（带 `X-Relay-Key`）、`relay_config.json` 加载、定时备份配置与表行数；若存在 `pending_resume` 续跑状态或 `youtube_channel_id` 未回填频道会提示（`output_data` 未备份，需人工确认）
 
 ## 恢复后手动确认
 
@@ -51,6 +51,7 @@ bash scripts/disaster_recovery/cold_restore.sh \
 3. Web「数据备份」页手动备份一次并校验，确认新链路可用；确认「定时备份」配置是否已随 `b2_schedule.json` 恢复（旧备份不含该文件时需手动重新开启）
 4. 确认三个 HF Space 在线（其 `RELAY_API_KEY` Secret 应与 `.env` 一致）
 5. 若提示存在 `pending_resume` 续跑状态：`output_data` 卷不在 B2 备份内，请先到 Web 核对/清理对应断点状态再重新执行任务
+6. 若提示 `youtube_channel_id` 未回填：按提示在 Web 容器内重跑 `scripts/backfill_youtube_channel_ids.py`（或等 Web 端手动备份一次后再观察）
 
 ## 其他方式
 
