@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from urllib.parse import quote
+from typing import Optional
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import RedirectResponse
@@ -17,14 +18,42 @@ class StartOAuthBody(BaseModel):
     channel_name: str
 
 
+class PendingOAuthBody(BaseModel):
+    """不填频道名、授权后自动获取频道名创建频道的预授权参数。"""
+    oauth_client_secret: Optional[dict] = None
+    reuse_from_channel: Optional[str] = None
+    proxy: Optional[str] = ""
+    display_name: Optional[str] = ""
+    description: Optional[str] = ""
+    group_name: Optional[str] = ""
+
+
 class ManualCallbackBody(BaseModel):
-    channel_name: str
+    channel_name: Optional[str] = None
     callback_url: str
+    state: Optional[str] = None
+
+
+def _result_redirect_url(result: dict) -> str:
+    """把授权结果字典转为 /oauth/success 结果页 URL（携带校验/重复提示参数）。"""
+    result = result or {}
+    q: dict[str, str] = {"channel": str(result.get("channel_name") or "")}
+    if result.get("created"):
+        q["created"] = "1"
+    if result.get("verified") is True:
+        q["verified"] = "1"
+    if result.get("name_mismatch"):
+        q["name_mismatch"] = "1"
+    for key in ("actual_title", "suggested_name", "conflict_channel", "note"):
+        val = result.get(key)
+        if val:
+            q[key] = str(val)
+    return "/oauth/success?" + urlencode(q)
 
 
 @router.post("/start")
 def start_oauth(body: StartOAuthBody):
-    """发起 OAuth 授权，返回授权 URL。"""
+    """发起 OAuth 授权（频道已存在），返回授权 URL。"""
     try:
         return oauth_service.start_oauth(body.channel_name)
     except ValueError as e:
@@ -33,15 +62,23 @@ def start_oauth(body: StartOAuthBody):
         raise HTTPException(status_code=500, detail=f"OAuth 发起失败: {e}")
 
 
+@router.post("/start-pending")
+def start_pending_oauth(body: PendingOAuthBody):
+    """发起预授权（不填频道名，授权成功后自动获取真实频道名并创建频道）。"""
+    try:
+        return oauth_service.start_pending_oauth(body.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"OAuth 发起失败: {e}")
+
+
 @router.get("/callback")
 def oauth_callback(code: str = Query(...), state: str = Query(...)):
-    """OAuth 回调端点。"""
+    """OAuth 回调端点：自动回调，处理后重定向到结果页。"""
     try:
-        channel_name = oauth_service.handle_oauth_callback(code, state)
-        return RedirectResponse(
-            url=f"/oauth/success?channel={quote(channel_name)}",
-            status_code=302,
-        )
+        result = oauth_service.handle_oauth_callback(code, state)
+        return RedirectResponse(url=_result_redirect_url(result), status_code=302)
     except ValueError as e:
         return RedirectResponse(
             url=f"/oauth/error?message={quote(str(e))}",
@@ -56,9 +93,21 @@ def oauth_callback(code: str = Query(...), state: str = Query(...)):
 
 @router.post("/manual-callback")
 def manual_callback(body: ManualCallbackBody):
-    """手动粘贴回调 URL。"""
+    """手动粘贴回调 URL。
+
+    - 传 state：自动获取频道名模式（pending）的授权会话
+    - 传 channel_name：频道已存在的普通模式
+    """
     try:
-        return oauth_service.handle_manual_oauth(body.channel_name, body.callback_url)
+        if body.state:
+            result = oauth_service.handle_pending_manual_oauth(body.state, body.callback_url)
+        elif body.channel_name:
+            result = oauth_service.handle_manual_oauth(body.channel_name, body.callback_url)
+        else:
+            raise ValueError("缺少 channel_name 或 state 参数")
+        result = dict(result)
+        result["redirect_url"] = _result_redirect_url(result)
+        return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:

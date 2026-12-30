@@ -385,10 +385,27 @@ async def page_test_bgm(request: Request):
 
 
 @app.get("/oauth/success", response_class=HTMLResponse)
-async def page_oauth_success(request: Request, channel: str = ""):
-    """OAuth 授权成功页。"""
+async def page_oauth_success(
+    request: Request,
+    channel: str = "",
+    created: str = "",
+    verified: str = "",
+    actual_title: str = "",
+    name_mismatch: str = "",
+    suggested_name: str = "",
+    conflict_channel: str = "",
+    note: str = "",
+):
+    """OAuth 授权成功页（含授权后频道名校验 / 自动创建 / 重复添加提示）。"""
     return templates.TemplateResponse("oauth_result.html", {
         "request": request, "success": True, "channel": channel,
+        "created": created == "1",
+        "verified": verified == "1",
+        "actual_title": actual_title,
+        "name_mismatch": name_mismatch == "1",
+        "suggested_name": suggested_name,
+        "conflict_channel": conflict_channel,
+        "note": note,
     })
 
 

@@ -3,18 +3,92 @@
 
 {% block content %}
 <div class="d-flex justify-content-center align-items-center" style="min-height: 400px;">
-    <div class="text-center">
+    <div class="text-center" style="max-width: 720px;">
         {% if success %}
         <i class="bi bi-check-circle-fill text-success" style="font-size: 64px;"></i>
+        {% if created %}
+        <h3 class="mt-3">频道创建成功并完成授权！</h3>
+        {% else %}
         <h3 class="mt-3">授权成功！</h3>
-        <p class="text-muted">频道 <code>{{ channel }}</code> 的 YouTube OAuth 授权已完成。</p>
-        <a href="/channels/{{ channel }}" class="btn btn-primary mt-2">返回频道详情</a>
+        {% endif %}
+        <p class="text-muted mb-2">频道 <code>{{ channel }}</code> 的 YouTube OAuth 授权已完成。</p>
+
+        {% if note %}
+        <div class="alert alert-info py-2 px-3 small text-start mt-3 mb-3">
+            <i class="bi bi-info-circle"></i> {{ note }}
+        </div>
+        {% endif %}
+
+        {% if name_mismatch %}
+        <div class="alert alert-warning py-3 px-3 small text-start mt-3 mb-3" id="mismatch-alert">
+            <div class="fw-semibold mb-1">
+                <i class="bi bi-exclamation-triangle"></i> 频道名可能填错了
+            </div>
+            <div>
+                你填写的频道名是「<code>{{ channel }}</code>」，但本次授权账号对应的 YouTube 实际频道名是「<code>{{ actual_title }}</code>」。
+            </div>
+            {% if suggested_name %}
+            <div class="mt-2">
+                可以将频道名更正为「<code>{{ suggested_name }}</code>」（该频道的配置、授权凭证、定时任务等数据会同步迁移）：
+            </div>
+            <div class="mt-2">
+                <button type="button" class="btn btn-sm btn-warning" id="btn-rename-to-actual" onclick="renameToActual()">
+                    <i class="bi bi-pencil-square"></i> 使用实际频道名「{{ suggested_name }}」重命名
+                </button>
+                <span class="small text-danger ms-2 d-none" id="rename-error"></span>
+            </div>
+            {% elif conflict_channel %}
+            <div class="mt-2">
+                实际频道名「<code>{{ actual_title }}</code>」对应的频道在系统中已存在：
+                <a href="/channels/{{ conflict_channel | urlencode }}"><code>{{ conflict_channel }}</code></a>
+                （可能是重复添加了同一个 YouTube 账号），请前往该频道处理。
+            </div>
+            {% else %}
+            <div class="mt-2">
+                实际频道名无法直接作为系统频道名（可能包含空格或斜杠），可进入频道详情页点击「编辑」自行修改频道名。
+            </div>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        <div class="mt-3">
+            <a href="/channels/{{ channel | urlencode }}" class="btn btn-primary mt-2">返回频道详情</a>
+            <a href="/channels" class="btn btn-outline-secondary mt-2 ms-2">返回频道列表</a>
+        </div>
         {% else %}
         <i class="bi bi-x-circle-fill text-danger" style="font-size: 64px;"></i>
         <h3 class="mt-3">授权失败</h3>
-        <p class="text-danger">{{ message }}</p>
+        <p class="text-danger" style="word-break: break-word;">{{ message }}</p>
         <a href="/channels" class="btn btn-primary mt-2">返回频道列表</a>
         {% endif %}
     </div>
 </div>
+{% endblock %}
+
+{% block scripts %}
+{% if success and name_mismatch and suggested_name %}
+<script>
+async function renameToActual() {
+    const btn = document.getElementById('btn-rename-to-actual');
+    const errEl = document.getElementById('rename-error');
+    const currentName = {{ channel | tojson }};
+    const target = {{ suggested_name | tojson }};
+    if (!confirm(`确认将频道名「${currentName}」改为「${target}」？\n\n该频道关联的配置、OAuth 凭证、定时任务、任务记录等数据会一并迁移到新频道名。`)) return;
+    if (errEl) { errEl.classList.add('d-none'); errEl.textContent = ''; }
+    if (btn) btn.disabled = true;
+    try {
+        const res = await api(`/api/channels/${encodeURIComponent(currentName)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ channel_name: target }),
+        });
+        const finalName = (res && res.channel_name) || target;
+        showToast(`频道名已更新为「${finalName}」`);
+        setTimeout(() => { location.href = `/channels/${encodeURIComponent(finalName)}`; }, 600);
+    } catch (e) {
+        if (errEl) { errEl.textContent = '重命名失败: ' + e.message; errEl.classList.remove('d-none'); }
+        if (btn) btn.disabled = false;
+    }
+}
+</script>
+{% endif %}
 {% endblock %}

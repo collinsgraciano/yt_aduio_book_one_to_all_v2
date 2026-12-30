@@ -160,3 +160,14 @@
 - `backend/api/b2_backup.py`：恢复摘要包含 migrations/warnings；恢复后进程内迁移校验。
 - 文档：更新 `supabase_backup/README.md`、`scripts/disaster_recovery/README.md`；`scripts/db_backup`、`scripts/data_migration`、`scripts/project_migration` README 标注 legacy 废弃。
 - 新增 `tests/test_backup_restore_sync.py`（6 条纯逻辑单测）。
+
+## 新建频道支持授权后自动获取/校验 YouTube 频道名（2026-12-30）
+
+- 迁移 `007_oauth_auto_channel_name.sql`：`channels.youtube_channel_id`（记录绑定的 YouTube 频道 ID，用于重复添加检测）、`oauth_states.mode` / `oauth_states.payload`（预授权模式保存 `client_secret` / 代理 / 表单字段）。
+- `oauth_service.py`：
+  - 新增 `_fetch_youtube_channel_identity`（YouTube Data API `channels.list(part=snippet, mine=true)`，走频道代理 / 预授权代理），授权回调成功后获取授权账号的真实频道 ID 与标题。
+  - 新增 pending 预授权流程（`start_pending_oauth` / `_complete_pending_oauth` / `handle_pending_manual_oauth`）：新建频道时频道名留空 → 先 OAuth 授权 → 回调后自动用真实频道标题创建频道（标题含空格或斜杠时规范化为 `_` / `-`，显示名保留原始标题），并自动创建定时任务。重复添加处理：先按 YouTube 频道 ID、再按频道名查重；同一个 YouTube 频道已存在时不重复创建，只更新已有频道凭证；同名但绑定另一个 YouTube 频道时中止并提示。
+  - channel 模式授权回调后校验所填频道名与真实频道标题是否一致（`_verify_channel_name_against_youtube`）：不一致时返回 `name_mismatch / actual_title / suggested_name / conflict_channel`，并回填 `youtube_channel_id`。
+- `api/oauth.py` / `main.py`：新增 `POST /api/oauth/start-pending`；`/callback` 与 `/manual-callback` 返回重定向参数（created / verified / name_mismatch / note 等）；`/oauth/success` 页支持展示提示、一键用实际频道名重命名或跳转已存在频道。
+- `channels.html`：频道名可留空（按钮变为「授权并自动获取频道名」），新增授权 URL 弹窗（复制 / 手动粘贴回调 URL）；`channel_detail.html` 手动回调成功后跳转统一结果页。
+- 新增 `tests/test_oauth_channel_identity.py`（18 条纯逻辑/模拟单测）。

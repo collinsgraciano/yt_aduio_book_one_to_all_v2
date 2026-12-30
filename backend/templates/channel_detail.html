@@ -383,7 +383,12 @@ async function submitManualOAuth() {
     const url = document.getElementById('callback-url').value.trim();
     if (!url) { showToast('请粘贴回调 URL', 'warning'); return; }
     try {
-        await api('/api/oauth/manual-callback', { method: 'POST', body: JSON.stringify({ channel_name: CHANNEL, callback_url: url }) });
+        const res = await api('/api/oauth/manual-callback', { method: 'POST', body: JSON.stringify({ channel_name: CHANNEL, callback_url: url }) });
+        if (res && res.redirect_url) {
+            // 跳转统一结果页：展示授权后频道名校验（是否填错频道名）与一键改名提示
+            location.href = res.redirect_url;
+            return;
+        }
         showToast('授权成功');
         bootstrap.Modal.getInstance(document.getElementById('manualOAuthModal')).hide();
         loadChannel();

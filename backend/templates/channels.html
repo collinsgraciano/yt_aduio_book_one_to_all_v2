@@ -62,9 +62,9 @@
             <div class="modal-body">
                 <div id="reuse-source-banner" class="alert alert-success py-2 small d-none mb-3"></div>
                 <div class="mb-3">
-                    <label class="form-label">频道名（唯一标识）</label>
-                    <input class="form-control" id="ch-name" placeholder="如: my_channel" autocomplete="off" oninput="onChannelNameInput(false)" onblur="onChannelNameInput(true)">
-                    <div class="form-text" id="ch-name-feedback">频道名不能与已有频道重复（不区分大小写），也不能包含空格或斜杠。</div>
+                    <label class="form-label">频道名（唯一标识）<span class="badge bg-info ms-1 fw-normal">可留空：授权后自动获取</span></label>
+                    <input class="form-control" id="ch-name" placeholder="如: my_channel；留空则授权后自动获取真实频道名" autocomplete="off" oninput="onChannelNameInput(false)" onblur="onChannelNameInput(true)">
+                    <div class="form-text" id="ch-name-feedback">留空时：先完成 YouTube 授权，系统会自动通过 YouTube API 获取该账号的真实频道名并创建频道（若频道已存在则不会重复创建，只更新其授权）。手动填写时：不能与已有频道重复（不区分大小写），也不能包含空格或斜杠；授权完成后会校验所填频道名是否与真实频道名一致。</div>
                 </div>
                 <div class="mb-3"><label class="form-label">显示名</label><input class="form-control" id="ch-display" placeholder="可选（复用配置时不沿用来源显示名，留空则默认同频道名）" onchange="onAddConfigChange()"></div>
                 <div class="mb-3"><label class="form-label">分组</label><input class="form-control" id="ch-group" placeholder="可选，如: A组" list="group-list"><datalist id="group-list"></datalist></div>
@@ -74,6 +74,40 @@
                 <div class="form-text">填写已存在的显示名 / 描述 / 代理时，会自动弹出对应频道的其余配置供一键复用（频道名、显示名除外）。</div>
             </div>
             <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary" id="btn-create-channel" onclick="createChannel()">创建</button></div>
+        </div>
+    </div>
+</div>
+
+<!-- 留空频道名：授权并自动获取频道名 Modal -->
+<div class="modal fade" id="pendingOAuthModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-youtube"></i> 授权并自动获取频道名</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="alert alert-info py-2 small mb-3">
+                    <i class="bi bi-info-circle"></i> 你选择了不填写频道名：请先完成 YouTube 账号授权。授权成功后系统会自动调用 YouTube API 获取该账号的真实频道名并创建频道并绑定凭证；
+                    如果该 YouTube 频道在系统中已存在，<strong>不会重复创建</strong>，而是更新已有频道的授权凭证。
+                </div>
+                <div class="mb-3" id="pending-auth-url-box" style="display:none;">
+                    <div class="small text-muted mb-1">授权 URL（点击链接可直接打开，或先复制再粘贴到浏览器）</div>
+                    <div class="d-flex align-items-start gap-2">
+                        <a id="pending-auth-url-link" href="#" target="_blank" rel="noopener" class="small text-decoration-none flex-grow-1" style="word-break:break-all;"></a>
+                        <button class="btn btn-sm btn-primary flex-shrink-0" type="button" onclick="copyPendingAuthUrl()"><i class="bi bi-clipboard"></i> 复制 URL</button>
+                    </div>
+                </div>
+                <div class="mb-1">
+                    <label class="form-label small">手动粘贴回调 URL（仅当授权后未自动跳转时使用）</label>
+                    <textarea class="form-control" id="pending-callback-url" rows="2" placeholder="粘贴完整的回调 URL"></textarea>
+                </div>
+                <div class="form-text">授权完成后浏览器会自动跳转到结果页并创建/更新频道；若未能自动跳转，可把浏览器地址栏中的回调 URL 复制到上方提交。</div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+                <button class="btn btn-primary" id="btn-pending-manual-submit" onclick="submitPendingManualCallback()">提交回调 URL</button>
+            </div>
         </div>
     </div>
 </div>
@@ -529,14 +563,26 @@ function findExistingChannelByName(name) {
     return _allChannels.find(ch => _normChannelName(ch.channel_name) === key) || null;
 }
 
-// 校验新增频道的频道名：返回错误提示，返回空串表示可用
+const CH_NAME_HELP_TEXT = '留空时：先完成 YouTube 授权，系统会自动通过 YouTube API 获取该账号的真实频道名并创建频道（若频道已存在则不会重复创建，只更新其授权）。手动填写时：不能与已有频道重复（不区分大小写），也不能包含空格或斜杠；授权完成后会校验所填频道名是否与真实频道名一致。';
+
+// 校验新增频道的频道名：返回错误提示，返回空串表示可用（频道名留空 = 授权后自动获取）
 function validateNewChannelName(name) {
     const trimmed = String(name == null ? '' : name).trim();
-    if (!trimmed) return '请输入频道名';
+    if (!trimmed) return '';
     if (/\s/.test(trimmed) || trimmed.includes('/')) return '频道名不能包含空格或斜杠';
     const existing = findExistingChannelByName(trimmed);
     if (existing) return `频道名「${existing.channel_name}」已存在，请换一个频道名`;
     return '';
+}
+
+// 频道名留空时切换创建按钮文案：提示将走「授权后自动获取频道名」流程
+function syncCreateBtnLabel() {
+    const input = document.getElementById('ch-name');
+    const btn = document.getElementById('btn-create-channel');
+    if (!input || !btn) return;
+    btn.innerHTML = input.value.trim()
+        ? '创建'
+        : '<i class="bi bi-youtube"></i> 授权并自动获取频道名';
 }
 
 // 显示 / 清除频道名输入框的错误提示（msg 为空时恢复默认说明）；有错误时禁用「创建」按钮
@@ -545,32 +591,34 @@ function setChannelNameError(msg) {
     const fb = document.getElementById('ch-name-feedback');
     if (!input || !fb) return;
     input.classList.toggle('is-invalid', !!msg);
-    fb.textContent = msg || '频道名不能与已有频道重复（不区分大小写），也不能包含空格或斜杠。';
+    fb.textContent = msg || CH_NAME_HELP_TEXT;
     fb.classList.toggle('text-danger', !!msg);
     const btn = document.getElementById('btn-create-channel');
     if (btn) {
         btn.disabled = !!msg;
         btn.title = msg || '';
     }
+    syncCreateBtnLabel();
 }
 
 function onChannelNameInput(showEmpty) {
     const input = document.getElementById('ch-name');
     if (!input) return;
-    const value = input.value.trim();
-    if (!value) { setChannelNameError(showEmpty ? '请输入频道名' : ''); return; }
+    // 留空不再提示错误：留空 = 授权后自动获取频道名并创建
     setChannelNameError(validateNewChannelName(input.value));
 }
 
 function _readNewChannelForm() {
     const name = document.getElementById('ch-name').value.trim();
-    const nameErr = validateNewChannelName(name);
-    if (nameErr) {
-        setChannelNameError(nameErr);
-        showToast(nameErr, 'warning');
-        const input = document.getElementById('ch-name');
-        if (input) input.focus();
-        return null;
+    if (name) {
+        const nameErr = validateNewChannelName(name);
+        if (nameErr) {
+            setChannelNameError(nameErr);
+            showToast(nameErr, 'warning');
+            const input = document.getElementById('ch-name');
+            if (input) input.focus();
+            return null;
+        }
     }
     setChannelNameError('');
     return {
@@ -886,6 +934,11 @@ async function submitCreateChannel(force) {
         }
     }
     const reuseFrom = _reuseSource || '';
+    // 频道名留空：先发起 OAuth 授权，授权成功后由后端从 YouTube 获取真实频道名并创建频道
+    if (!form.channel_name) {
+        await startPendingOAuth(form, secret, reuseFrom);
+        return;
+    }
     // 已选择复用频道配置：复用操作即视为用户已确认，直接创建，不再弹出「仍然创建」二次确认
     const effectiveForce = !!force || !!reuseFrom;
     try {
@@ -909,6 +962,93 @@ async function submitCreateChannel(force) {
             return;
         }
         showToast('创建失败: ' + e.message, 'danger');
+    }
+}
+
+let _pendingOAuthState = '';
+
+// 频道名留空：发起预授权（pending），授权完成后后端自动获取真实频道名并创建/更新频道
+async function startPendingOAuth(form, secret, reuseFrom) {
+    let srcHasSecret = false;
+    if (reuseFrom) {
+        const src = _allChannels.find(c => c.channel_name === reuseFrom) || _dupMatchedMap[reuseFrom];
+        srcHasSecret = !!(src && src.has_client_secret);
+    }
+    if (!secret && !srcHasSecret) {
+        showToast('频道名留空时需要先准备 OAuth 授权密钥：请上传 OAuth client_secret.json，或先复用已有频道配置（沿用其 client_secret）', 'warning');
+        const input = document.getElementById('ch-secret');
+        if (input) input.focus();
+        return;
+    }
+    const btn = document.getElementById('btn-create-channel');
+    if (btn) btn.disabled = true;
+    try {
+        const payload = {
+            oauth_client_secret: secret,
+            reuse_from_channel: reuseFrom || null,
+            proxy: form.proxy,
+            display_name: form.display_name,
+            description: form.description,
+            group_name: form.group_name,
+        };
+        const res = await api('/api/oauth/start-pending', { method: 'POST', body: JSON.stringify(payload) });
+        _pendingOAuthState = res.state || '';
+        const linkEl = document.getElementById('pending-auth-url-link');
+        if (linkEl) {
+            linkEl.href = res.auth_url || '#';
+            linkEl.textContent = res.auth_url || '';
+        }
+        const boxEl = document.getElementById('pending-auth-url-box');
+        if (boxEl) boxEl.style.display = res.auth_url ? '' : 'none';
+        const cbEl = document.getElementById('pending-callback-url');
+        if (cbEl) cbEl.value = '';
+        // 隐藏新增频道弹窗，展示授权弹窗（授权完成后浏览器会跳转到结果页）
+        const addEl = document.getElementById('addModal');
+        const pendingEl = document.getElementById('pendingOAuthModal');
+        const showPending = () => bootstrap.Modal.getOrCreateInstance(pendingEl).show();
+        const addInst = bootstrap.Modal.getInstance(addEl);
+        if (addInst && addEl.classList.contains('show')) {
+            addEl.addEventListener('hidden.bs.modal', showPending, { once: true });
+            addInst.hide();
+        } else {
+            showPending();
+        }
+    } catch (e) {
+        showToast('发起授权失败: ' + e.message, 'danger');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function copyPendingAuthUrl() {
+    const linkEl = document.getElementById('pending-auth-url-link');
+    const url = linkEl ? linkEl.textContent : '';
+    if (!url) { showToast('请先获取授权 URL', 'warning'); return; }
+    const ok = await copyTextToClipboard(url);
+    if (ok) showToast('授权 URL 已复制到剪贴板');
+    else showToast('复制失败，请手动选中链接文本复制', 'warning');
+}
+
+async function submitPendingManualCallback() {
+    const url = (document.getElementById('pending-callback-url').value || '').trim();
+    if (!url) { showToast('请粘贴回调 URL', 'warning'); return; }
+    if (!_pendingOAuthState) { showToast('授权会话已失效，请重新发起授权', 'warning'); return; }
+    const btn = document.getElementById('btn-pending-manual-submit');
+    if (btn) btn.disabled = true;
+    try {
+        const res = await api('/api/oauth/manual-callback', {
+            method: 'POST',
+            body: JSON.stringify({ state: _pendingOAuthState, callback_url: url }),
+        });
+        if (res && res.redirect_url) {
+            location.href = res.redirect_url;
+            return;
+        }
+        showToast('授权成功');
+    } catch (e) {
+        showToast('授权失败: ' + e.message, 'danger');
+    } finally {
+        if (btn) btn.disabled = false;
     }
 }
 
