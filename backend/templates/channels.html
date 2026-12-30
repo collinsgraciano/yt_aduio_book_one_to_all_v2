@@ -90,6 +90,7 @@
                 <div class="alert alert-info py-2 small mb-3">
                     <i class="bi bi-info-circle"></i> 你选择了不填写频道名：请先完成 YouTube 账号授权。授权成功后系统会自动调用 YouTube API 获取该账号的真实频道名并创建频道并绑定凭证；
                     如果该 YouTube 频道在系统中已存在，<strong>不会重复创建</strong>，而是更新已有频道的授权凭证。
+                    <br>唯一性规则：只有<strong>频道名</strong>需要唯一；显示名 / 描述 / 代理允许与已有频道重复。
                 </div>
                 <div class="alert alert-danger py-2 small mb-3 d-none" id="pending-oauth-error"></div>
                 <div class="mb-3" id="pending-auth-url-box" style="display:none;">
@@ -908,14 +909,6 @@ async function forceCreateChannel() {
     try {
         if (btn) btn.disabled = true;
         _dupForceProceed = true;
-        if (pending.pendingOAuth) {
-            // 频道名留空模式：确认「仍然创建」后带着 force=true 继续发起授权
-            const dupEl = document.getElementById('dupModal');
-            const dupInst = bootstrap.Modal.getInstance(dupEl);
-            if (dupInst) dupInst.hide();
-            await startPendingOAuth(pending.form, pending.secret, pending.reuseFrom || '', true);
-            return;
-        }
         const dupEl = document.getElementById('dupModal');
         const dupInst = bootstrap.Modal.getInstance(dupEl);
         if (dupInst) dupInst.hide();
@@ -977,7 +970,8 @@ async function submitCreateChannel(force) {
 let _pendingOAuthState = '';
 
 // 频道名留空：发起预授权（pending），授权完成后后端自动获取真实频道名并创建/更新频道
-async function startPendingOAuth(form, secret, reuseFrom, force = false) {
+// 唯一性规则：只有频道名必须唯一；显示名 / 描述 / 代理允许与已有频道重复，此处不做重复弹窗拦截
+async function startPendingOAuth(form, secret, reuseFrom) {
     let srcHasSecret = false;
     if (reuseFrom) {
         const src = _allChannels.find(c => c.channel_name === reuseFrom) || _dupMatchedMap[reuseFrom];
@@ -999,7 +993,6 @@ async function startPendingOAuth(form, secret, reuseFrom, force = false) {
             display_name: form.display_name,
             description: form.description,
             group_name: form.group_name,
-            force: !!force,
         };
         const res = await api('/api/oauth/start-pending', { method: 'POST', body: JSON.stringify(payload) });
         _pendingOAuthState = res.state || '';
@@ -1014,26 +1007,18 @@ async function startPendingOAuth(form, secret, reuseFrom, force = false) {
         if (boxEl) boxEl.style.display = res.auth_url ? '' : 'none';
         const cbEl = document.getElementById('pending-callback-url');
         if (cbEl) cbEl.value = '';
-        // 隐藏新增频道 / 重复配置弹窗，展示授权弹窗（授权完成后浏览器会跳转到结果页）
+        // 隐藏新增频道弹窗，展示授权弹窗（授权完成后浏览器会跳转到结果页）
         const addEl = document.getElementById('addModal');
-        const dupEl = document.getElementById('dupModal');
         const pendingEl = document.getElementById('pendingOAuthModal');
         const showPending = () => bootstrap.Modal.getOrCreateInstance(pendingEl).show();
-        const visibleModal = [addEl, dupEl].find(el => el && el.classList.contains('show'));
-        if (visibleModal) {
-            visibleModal.addEventListener('hidden.bs.modal', showPending, { once: true });
-            bootstrap.Modal.getInstance(visibleModal).hide();
+        const addInst = bootstrap.Modal.getInstance(addEl);
+        if (addInst && addEl.classList.contains('show')) {
+            addEl.addEventListener('hidden.bs.modal', showPending, { once: true });
+            addInst.hide();
         } else {
             showPending();
         }
     } catch (e) {
-        // 显示名 / 描述 / 代理与已有频道重复：在发起授权前弹出「复用配置 / 仍然创建」窗口
-        const dups = extractDuplicateDetail(e);
-        if (dups && _REUSE_FIELD_META.some(f => (dups[f.key] || []).length)) {
-            _pendingChannelCreate = { form, secret, reuseFrom, pendingOAuth: true };
-            openReuseModal(dups, e.message, _pendingChannelCreate);
-            return;
-        }
         showToast('发起授权失败: ' + e.message, 'danger');
     } finally {
         if (btn) btn.disabled = false;

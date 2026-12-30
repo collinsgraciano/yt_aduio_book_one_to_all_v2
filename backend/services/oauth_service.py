@@ -28,12 +28,9 @@ from .channel_service import (
     DuplicateChannelError,
     create_channel,
     find_channel_name_conflict,
-    find_new_channel_duplicates,
-    format_duplicate_message,
     get_channel,
     get_channel_proxy,
     get_oauth_client_secret,
-    has_duplicate_channels,
     update_oauth_status,
     validate_channel_name,
 )
@@ -363,11 +360,11 @@ def start_pending_oauth(payload: dict) -> dict:
     """发起「不填频道名、授权后自动获取频道名创建」的预授权流程。
 
     payload 字段：oauth_client_secret（可选，若复用来源频道可留空）、
-    reuse_from_channel、proxy、display_name、description、group_name、force。
+    reuse_from_channel、proxy、display_name、description、group_name。
 
-    发起前就按新建频道的规则检查显示名 / 描述 / 代理是否重复（与 create_channel 一致），
-    重复时抛出 DuplicateChannelError（携带 duplicates 明细），由前端走「复用配置 / 仍然创建」；
-    force=True 表示用户已确认仍然创建。
+    唯一性规则：只有「频道名」必须唯一（由 YouTube 真实频道标题推导，并在创建时查重）。
+    显示名 / 描述 / 代理允许与已有频道重复，因此这里不做重复配置拦截，
+    建频道时以 force=True 创建。
     """
     data = dict(payload or {})
     secret = data.get("oauth_client_secret")
@@ -389,18 +386,6 @@ def start_pending_oauth(payload: dict) -> dict:
     data["display_name"] = str(data.get("display_name") or "").strip()
     data["description"] = str(data.get("description") or "").strip()
     data["group_name"] = str(data.get("group_name") or "").strip()
-    force = bool(data.get("force"))
-    data["force"] = force
-
-    # 授权码只能使用一次：在发起授权前先做重复配置校验，重复时让用户先选择复用配置或确认仍然创建
-    duplicates = find_new_channel_duplicates(
-        display_name=data["display_name"],
-        description=data["description"],
-        proxy=data["proxy"],
-        reuse_from_channel=reuse_from,
-    )
-    if not force and has_duplicate_channels(duplicates):
-        raise DuplicateChannelError(format_duplicate_message(duplicates), duplicates)
 
     state = secrets.token_urlsafe(32)
     # 先生成授权 URL（校验 client_secret 格式），成功后再写入 state，避免留下无效会话
@@ -515,7 +500,7 @@ def _complete_pending_oauth(code: str, payload: dict, state: str = "") -> dict:
             ),
         })
 
-    # 4) 新建频道（force 已在发起预授权时由重复配置弹窗确认）
+    # 4) 新建频道（只有频道名需要唯一；显示名 / 描述 / 代理允许与已有频道重复，固定 force=True）
     display_name = str(payload.get("display_name") or "").strip()
     if not display_name and title_was_normalized:
         # 标题含空格/斜杠被规范化时，显示名保留 YouTube 原始标题
@@ -529,7 +514,7 @@ def _complete_pending_oauth(code: str, payload: dict, state: str = "") -> dict:
             proxy=proxy,
             group_name=str(payload.get("group_name") or "").strip(),
             reuse_from_channel=str(payload.get("reuse_from_channel") or "").strip(),
-            force=bool(payload.get("force")),
+            force=True,
         )
     except DuplicateChannelError as exc:
         raise ValueError(

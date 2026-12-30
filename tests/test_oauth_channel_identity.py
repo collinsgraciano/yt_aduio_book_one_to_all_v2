@@ -50,7 +50,6 @@ def test_start_pending_oauth_inherits_secret_from_reuse_source(monkeypatch):
         oauth_service, "get_channel",
         lambda name: {"channel_name": name, "oauth_client_secret": src_secret} if name == "src" else None,
     )
-    monkeypatch.setattr(oauth_service, "find_new_channel_duplicates", lambda **kwargs: {"display_name": [], "description": [], "proxy": []})
     inserted = []
 
     def fake_execute(query, params=()):
@@ -72,40 +71,11 @@ def test_start_pending_oauth_inherits_secret_from_reuse_source(monkeypatch):
     payload = insert_params[-1].obj
     assert payload["oauth_client_secret"] == src_secret
     assert payload["proxy"] == "socks5://127.0.0.1:1080"
-    assert payload["force"] is False
 
 
-def test_start_pending_oauth_rejects_duplicate_config_before_auth(monkeypatch):
-    """显示名 / 描述 / 代理与其他频道重复时，应在发起授权前就抛出 DuplicateChannelError。"""
-    from backend.services.channel_service import DuplicateChannelError
-
+def test_start_pending_oauth_allows_duplicate_config(monkeypatch):
+    """只有频道名唯一：显示名 / 描述 / 代理与已有频道重复时不拦截，可正常发起授权。"""
     secret = {"installed": {"client_id": "cid", "client_secret": "sec"}}
-    dup_channel = {"channel_name": "已有频道", "proxy": "socks5h://127.0.0.1:1080"}
-    monkeypatch.setattr(
-        oauth_service, "find_new_channel_duplicates",
-        lambda **kwargs: {"display_name": [], "description": [], "proxy": [dup_channel]},
-    )
-    executed = []
-    monkeypatch.setattr(oauth_service, "execute", lambda *a, **k: executed.append(a) or 1)
-
-    with pytest.raises(DuplicateChannelError) as exc_info:
-        oauth_service.start_pending_oauth({
-            "oauth_client_secret": secret,
-            "proxy": "socks5h://127.0.0.1:1080",
-        })
-    assert "已有频道" in str(exc_info.value)
-    assert exc_info.value.duplicates["proxy"][0]["channel_name"] == "已有频道"
-    assert not executed, "重复配置未确认前不应写入 oauth_states"
-
-
-def test_start_pending_oauth_force_allows_duplicate_config(monkeypatch):
-    secret = {"installed": {"client_id": "cid", "client_secret": "sec"}}
-    monkeypatch.setattr(
-        oauth_service, "find_new_channel_duplicates",
-        lambda **kwargs: {"display_name": [], "description": [], "proxy": [
-            {"channel_name": "已有频道", "proxy": "socks5h://127.0.0.1:1080"}
-        ]},
-    )
     inserted = []
     monkeypatch.setattr(oauth_service, "execute", lambda query, params=(): inserted.append((str(query), params)) or 1)
     monkeypatch.setattr(
@@ -116,10 +86,11 @@ def test_start_pending_oauth_force_allows_duplicate_config(monkeypatch):
     res = oauth_service.start_pending_oauth({
         "oauth_client_secret": secret,
         "proxy": "socks5h://127.0.0.1:1080",
-        "force": True,
+        "description": "already-used@gmail.com",
+        "display_name": "与已有频道相同的显示名",
     })
-    assert res["state"]
-    assert inserted and inserted[0][1][-1].obj["force"] is True
+    assert res["state"] and res["auth_url"].startswith("https://accounts.google.com/auth?state=")
+    assert inserted and inserted[0][1][-1].obj["proxy"] == "socks5h://127.0.0.1:1080"
 
 
 def test_start_pending_oauth_rejects_malformed_proxy(monkeypatch):
@@ -231,6 +202,8 @@ def test_pending_oauth_creates_channel_from_fetched_title(monkeypatch, fake_flow
     assert res["actual_title"] == "雾隐书途"
     assert created["name"] == "雾隐书途"
     assert created["kwargs"]["proxy"] == ""
+    # 留空频道名模式：除频道名外允许重复配置，创建时固定 force=True
+    assert created["kwargs"]["force"] is True
     assert no_db["upsert"] and no_db["upsert"][0][0] == "雾隐书途"
     assert no_db["status"] == [("雾隐书途", "authorized")]
     assert no_db["auto_task"] == ["雾隐书途"]

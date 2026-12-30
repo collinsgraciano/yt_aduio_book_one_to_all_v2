@@ -183,3 +183,10 @@
 - `channels.html`：留空频道路径复用重复配置弹窗（「仍然创建」带着 `force=true` 继续发起授权）；授权弹窗内新增常驻错误提示条；文案适配留空频道名与手动粘贴回调 URL。
 - 新增 `scripts/backfill_youtube_channel_ids.py`：为迁移 007 之前已授权的历史频道调用 YouTube API 回填 `channels.youtube_channel_id`（已在线上回填 71 个频道，全部唯一）；补录后按 YouTube 频道 ID 的精确去重对历史频道同样生效。
 - `tests/test_oauth_channel_identity.py`：新增 6 条测试（重复配置拦截/force 放行/代理格式校验/缓存 token 复用/state 成功才删除），全套 218 条通过。
+
+## 修正：留空频道名授权建频道仅要求频道名唯一（2026-12-30）
+
+- 规则修正：新建频道唯一性约束**仅针对频道名**（`lower(btrim(channel_name))` 唯一索引 + `assert_channel_name_available` 兜底）；显示名、描述、代理等其他配置均允许与已有频道重复。
+- `oauth_service.py`：`start_pending_oauth` 移除发起授权前的重复配置拦截（不再返回 409，也不再保存 `force`）；`_complete_pending_oauth` 新建频道固定传 `force=True`，解决「已从 YouTube 获取频道名「X」，但创建频道时检测到配置重复：代理/描述与频道「Y」重复」导致授权后建频道失败的问题。
+- `channels.html`：留空频道名的预授权路径不再走「复用配置 / 仍然创建」重复弹窗；预授权弹窗补充唯一性规则说明「只有频道名需要唯一；显示名 / 描述 / 代理允许与已有频道重复」。
+- `tests/test_oauth_channel_identity.py`：删除重复拦截 / force 放行两条旧测试，新增 `test_start_pending_oauth_allows_duplicate_config`，并在建频道用例中断言 `force=True`。
