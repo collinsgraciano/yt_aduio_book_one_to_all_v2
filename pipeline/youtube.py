@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import subprocess
 import time
 import requests
@@ -1338,6 +1339,52 @@ def _upload_to_youtube_with_client(
     }
 
 
+# ── VPS 中继请求的重试策略 ──
+# 中继容器 / VPS 重启窗口内端口会短暂 Connection refused（或网关返回 502/503/504），
+# 属于可自愈的瞬时故障，直接判任务失败代价过高（音视频已生成，仅差上传一步）。
+# 退避序列 3s / 6s / 12s / 24s（封顶 30s，叠加 30% 抖动），最长等待约 45s，足以覆盖容器重启。
+RELAY_REQUEST_MAX_ATTEMPTS = 5
+RELAY_REQUEST_BACKOFF_BASE = 3.0
+RELAY_REQUEST_BACKOFF_CAP = 30.0
+RELAY_REQUEST_RETRY_STATUS = (502, 503, 504)
+
+
+def _relay_request_with_retry(method, url, log_prefix, **kwargs):
+    """向 VPS 中继发起请求；连接类异常与网关类 5xx 自动退避重试。
+
+    - 连接异常（ConnectionError / Timeout）：重试，耗尽后抛出最后一次的原异常，便于调用方包装报错
+    - 响应 502/503/504：重试，耗尽后把最后一次响应原样返回，由调用方按 HTTP 状态处理
+    - 其余 4xx / 5xx 与业务错误不重试，直接返回响应
+    """
+    last_exc = None
+    for attempt in range(1, RELAY_REQUEST_MAX_ATTEMPTS + 1):
+        try:
+            resp = requests.request(method, url, **kwargs)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            last_exc = e
+            if attempt >= RELAY_REQUEST_MAX_ATTEMPTS:
+                break
+            delay = min(RELAY_REQUEST_BACKOFF_BASE * (2 ** (attempt - 1)), RELAY_REQUEST_BACKOFF_CAP)
+            delay += random.uniform(0, delay * 0.3)
+            log.warning(
+                "⚠️ %s连接异常 (尝试 %d/%d): %s，%.1f 秒后重试",
+                log_prefix, attempt, RELAY_REQUEST_MAX_ATTEMPTS, e, delay,
+            )
+            time.sleep(delay)
+            continue
+        if resp.status_code in RELAY_REQUEST_RETRY_STATUS and attempt < RELAY_REQUEST_MAX_ATTEMPTS:
+            delay = min(RELAY_REQUEST_BACKOFF_BASE * (2 ** (attempt - 1)), RELAY_REQUEST_BACKOFF_CAP)
+            delay += random.uniform(0, delay * 0.3)
+            log.warning(
+                "⚠️ %sHTTP %d (尝试 %d/%d)，%.1f 秒后重试",
+                log_prefix, resp.status_code, attempt, RELAY_REQUEST_MAX_ATTEMPTS, delay,
+            )
+            time.sleep(delay)
+            continue
+        return resp
+    raise last_exc
+
+
 def _upload_via_youtube_relay(
     video_path,
     title,
@@ -1380,7 +1427,14 @@ def _upload_via_youtube_relay(
             params["force_refresh"] = "1"
             params["schedule"] = "0"
         try:
-            resp = requests.get(token_url, params=params, timeout=60, headers=cfg.relay_headers())
+            resp = _relay_request_with_retry(
+                "GET",
+                token_url,
+                log_prefix="[token中继] ",
+                params=params,
+                timeout=60,
+                headers=cfg.relay_headers(),
+            )
         except Exception as e:
             raise RuntimeError(f"YouTube 上传失败: 请求 token 中继异常: {e}") from e
         if resp.status_code != 200:
@@ -2246,7 +2300,14 @@ def _sync_playlist_via_youtube_relay(
     }
 
     try:
-        resp = requests.post(sync_url, json=payload, timeout=300, headers=cfg.relay_headers())
+        resp = _relay_request_with_retry(
+            "POST",
+            sync_url,
+            log_prefix="[中继播放列表] ",
+            json=payload,
+            timeout=300,
+            headers=cfg.relay_headers(),
+        )
         if resp.status_code != 200:
             log.error("❌ [中继播放列表] HTTP %d: %s", resp.status_code, resp.text[:500])
             return {
