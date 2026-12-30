@@ -50,6 +50,7 @@ def test_start_pending_oauth_inherits_secret_from_reuse_source(monkeypatch):
         oauth_service, "get_channel",
         lambda name: {"channel_name": name, "oauth_client_secret": src_secret} if name == "src" else None,
     )
+    monkeypatch.setattr(oauth_service, "find_new_channel_duplicates", lambda **kwargs: {"display_name": [], "description": [], "proxy": []})
     inserted = []
 
     def fake_execute(query, params=()):
@@ -71,6 +72,78 @@ def test_start_pending_oauth_inherits_secret_from_reuse_source(monkeypatch):
     payload = insert_params[-1].obj
     assert payload["oauth_client_secret"] == src_secret
     assert payload["proxy"] == "socks5://127.0.0.1:1080"
+    assert payload["force"] is False
+
+
+def test_start_pending_oauth_rejects_duplicate_config_before_auth(monkeypatch):
+    """显示名 / 描述 / 代理与其他频道重复时，应在发起授权前就抛出 DuplicateChannelError。"""
+    from backend.services.channel_service import DuplicateChannelError
+
+    secret = {"installed": {"client_id": "cid", "client_secret": "sec"}}
+    dup_channel = {"channel_name": "已有频道", "proxy": "socks5h://127.0.0.1:1080"}
+    monkeypatch.setattr(
+        oauth_service, "find_new_channel_duplicates",
+        lambda **kwargs: {"display_name": [], "description": [], "proxy": [dup_channel]},
+    )
+    executed = []
+    monkeypatch.setattr(oauth_service, "execute", lambda *a, **k: executed.append(a) or 1)
+
+    with pytest.raises(DuplicateChannelError) as exc_info:
+        oauth_service.start_pending_oauth({
+            "oauth_client_secret": secret,
+            "proxy": "socks5h://127.0.0.1:1080",
+        })
+    assert "已有频道" in str(exc_info.value)
+    assert exc_info.value.duplicates["proxy"][0]["channel_name"] == "已有频道"
+    assert not executed, "重复配置未确认前不应写入 oauth_states"
+
+
+def test_start_pending_oauth_force_allows_duplicate_config(monkeypatch):
+    secret = {"installed": {"client_id": "cid", "client_secret": "sec"}}
+    monkeypatch.setattr(
+        oauth_service, "find_new_channel_duplicates",
+        lambda **kwargs: {"display_name": [], "description": [], "proxy": [
+            {"channel_name": "已有频道", "proxy": "socks5h://127.0.0.1:1080"}
+        ]},
+    )
+    inserted = []
+    monkeypatch.setattr(oauth_service, "execute", lambda query, params=(): inserted.append((str(query), params)) or 1)
+    monkeypatch.setattr(
+        oauth_service, "_build_authorization_url",
+        lambda secret, state: ("https://accounts.google.com/auth?state=" + state, "https://x/callback"),
+    )
+
+    res = oauth_service.start_pending_oauth({
+        "oauth_client_secret": secret,
+        "proxy": "socks5h://127.0.0.1:1080",
+        "force": True,
+    })
+    assert res["state"]
+    assert inserted and inserted[0][1][-1].obj["force"] is True
+
+
+def test_start_pending_oauth_rejects_malformed_proxy(monkeypatch):
+    secret = {"installed": {"client_id": "cid", "client_secret": "sec"}}
+    executed = []
+    monkeypatch.setattr(oauth_service, "execute", lambda *a, **k: executed.append(a) or 1)
+    with pytest.raises(ValueError) as exc_info:
+        oauth_service.start_pending_oauth({
+            "oauth_client_secret": secret,
+            "proxy": "45.13.214.22:20302",
+        })
+    assert "代理地址格式" in str(exc_info.value)
+    assert not executed
+
+
+def test_validate_proxy_url_accepts_common_schemes():
+    assert oauth_service.validate_proxy_url("") == ""
+    assert oauth_service.validate_proxy_url(" socks5h://u:p@1.2.3.4:1080 ") == "socks5h://u:p@1.2.3.4:1080"
+    assert oauth_service.validate_proxy_url("socks5://[2001:db8::1]:1080") == "socks5://[2001:db8::1]:1080"
+    assert oauth_service.validate_proxy_url("http://127.0.0.1:7890") == "http://127.0.0.1:7890"
+    with pytest.raises(ValueError):
+        oauth_service.validate_proxy_url("socks5h://127.0.0.1")  # 缺端口
+    with pytest.raises(ValueError):
+        oauth_service.validate_proxy_url("127.0.0.1:1080")  # 缺协议
 
 
 # ── pending 模式完成：自动创建 / 重复添加处理 ────────────────────────────────
@@ -248,6 +321,69 @@ def test_pending_oauth_same_name_different_youtube_channel_raises(monkeypatch, f
     with pytest.raises(ValueError) as exc_info:
         oauth_service._complete_pending_oauth("code-5", _pending_payload())
     assert "重名" in str(exc_info.value)
+
+
+def test_pending_oauth_reuses_cached_token_and_skips_code_exchange(monkeypatch, no_db):
+    """payload 已缓存 token（上次重试前换取成功）时，不再用授权码重复换取。"""
+    import google_auth_oauthlib.flow as flow_mod
+
+    def fail_flow(*args, **kwargs):
+        raise AssertionError("不应再次用授权码换取 token")
+
+    monkeypatch.setattr(flow_mod, "Flow", type("_FailFlow", (), {"from_client_config": classmethod(fail_flow)}))
+    payload = _pending_payload()
+    payload["token"] = {"token": "cached-token", "refresh_token": "r-1"}
+    seen = {}
+
+    def fake_identity(token, proxy=None):
+        seen["token"] = token
+        return {"channel_id": "UC9", "title": "雾隐书途"}
+
+    monkeypatch.setattr(oauth_service, "_fetch_youtube_channel_identity", fake_identity)
+    monkeypatch.setattr(oauth_service, "fetch_one", lambda query, params=(): None)
+    monkeypatch.setattr(oauth_service, "find_channel_name_conflict", lambda name, exclude_channel=None: None)
+    monkeypatch.setattr(oauth_service, "create_channel", lambda name, **kwargs: {"channel_name": name})
+
+    res = oauth_service._complete_pending_oauth("code-any", payload)
+    assert res["created"] is True
+    assert seen["token"]["token"] == "cached-token"
+
+
+def test_pending_oauth_persists_state_until_success(monkeypatch, fake_flow, no_db):
+    """换取 token 后写入 state；失败保留 state 便于重试，成功才删除。"""
+    monkeypatch.setattr(
+        oauth_service, "_fetch_youtube_channel_identity",
+        lambda token, proxy=None: {"channel_id": "UC_NEW", "title": "雾隐书途"},
+    )
+    monkeypatch.setattr(oauth_service, "fetch_one", lambda query, params=(): None)
+    monkeypatch.setattr(oauth_service, "find_channel_name_conflict", lambda name, exclude_channel=None: "雾隐书途")
+    monkeypatch.setattr(oauth_service, "_resolve_existing_channel_identity", lambda name: "UC_OLD")
+    saved = []
+    monkeypatch.setattr(
+        oauth_service, "_save_pending_state_payload",
+        lambda state, payload: saved.append((state, payload)),
+    )
+    executed = []
+
+    def fake_execute(query, params=()):
+        executed.append((str(query), params))
+        return 1
+
+    monkeypatch.setattr(oauth_service, "execute", fake_execute)
+
+    with pytest.raises(ValueError):
+        oauth_service._complete_pending_oauth("code-x", _pending_payload(), state="st-1")
+    assert saved and saved[0][0] == "st-1"
+    assert saved[0][1]["token"]["token"] == "access-token"
+    assert not any("DELETE" in query for query, _ in executed), "失败时不应删除 state"
+
+    monkeypatch.setattr(oauth_service, "find_channel_name_conflict", lambda name, exclude_channel=None: None)
+    monkeypatch.setattr(oauth_service, "create_channel", lambda name, **kwargs: {"channel_name": name})
+    executed.clear()
+    res = oauth_service._complete_pending_oauth("code-x", _pending_payload(), state="st-2")
+    assert res["created"] is True
+    assert any("DELETE FROM public.oauth_states" in query for query, _ in executed)
+    assert executed[-1][1] == ("st-2",)
 
 
 # ── channel 模式：授权后校验频道名 ───────────────────────────────────────────

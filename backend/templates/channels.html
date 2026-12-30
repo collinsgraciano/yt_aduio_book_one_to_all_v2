@@ -91,6 +91,7 @@
                     <i class="bi bi-info-circle"></i> 你选择了不填写频道名：请先完成 YouTube 账号授权。授权成功后系统会自动调用 YouTube API 获取该账号的真实频道名并创建频道并绑定凭证；
                     如果该 YouTube 频道在系统中已存在，<strong>不会重复创建</strong>，而是更新已有频道的授权凭证。
                 </div>
+                <div class="alert alert-danger py-2 small mb-3 d-none" id="pending-oauth-error"></div>
                 <div class="mb-3" id="pending-auth-url-box" style="display:none;">
                     <div class="small text-muted mb-1">授权 URL（点击链接可直接打开，或先复制再粘贴到浏览器）</div>
                     <div class="d-flex align-items-start gap-2">
@@ -102,7 +103,7 @@
                     <label class="form-label small">手动粘贴回调 URL（仅当授权后未自动跳转时使用）</label>
                     <textarea class="form-control" id="pending-callback-url" rows="2" placeholder="粘贴完整的回调 URL"></textarea>
                 </div>
-                <div class="form-text">授权完成后浏览器会自动跳转到结果页并创建/更新频道；若未能自动跳转，可把浏览器地址栏中的回调 URL 复制到上方提交。</div>
+                <div class="form-text">授权完成后浏览器会跳转到回调地址；如果该地址打不开（例如显示无法访问 <code>localhost</code>），浏览器地址栏里的完整 URL 就是回调 URL，请复制粘贴到上方提交。</div>
             </div>
             <div class="modal-footer">
                 <button class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
@@ -772,10 +773,10 @@ async function openReuseModal(dups, message, pending = null) {
         const configs = await _fetchChannelConfigs(allMatched.map(c => c.channel_name));
 
         const newName = (pending && pending.form && pending.form.channel_name)
-            || (document.getElementById('ch-name').value || '').trim() || '（待填写）';
+            || (document.getElementById('ch-name').value || '').trim() || '（授权后自动获取）';
         let body = `<div class="alert alert-warning py-2 px-3 small mb-3"><i class="bi bi-exclamation-triangle"></i> ${_escHtml(message || '填写的内容与已有频道一致')}</div>`;
         if (allMatched.length) {
-            body += `<div class="alert alert-info py-2 px-3 small mb-3"><i class="bi bi-recycle"></i> 点击「复用配置」后，将采用该频道除<b>频道名、显示名</b>以外的配置（分组 / 描述 / 代理、OAuth client_secret、频道运行配置）；新频道名仍使用你填写的 <code>${_escHtml(newName)}</code>，显示名需自行填写。</div>`;
+            body += `<div class="alert alert-info py-2 px-3 small mb-3"><i class="bi bi-recycle"></i> 点击「复用配置」后，将采用该频道除<b>频道名、显示名</b>以外的配置（分组 / 描述 / 代理、OAuth client_secret、频道运行配置）；频道名：<code>${_escHtml(newName)}</code>，显示名需自行填写。</div>`;
         }
         for (const f of _REUSE_FIELD_META) {
             const list = (dups && dups[f.key]) || [];
@@ -812,7 +813,7 @@ function chooseReuseSource(channelName) {
     document.getElementById('ch-proxy').value = ch.proxy || '';
     renderReuseBanner();
     _hideDupAndShowAdd();
-    showToast(`已复用频道「${channelName}」的配置（频道名、显示名除外），确认后点击「创建」`, 'success');
+    showToast(`已复用频道「${channelName}」的配置（频道名、显示名除外），确认后点击底部按钮继续`, 'success');
 }
 
 function renderReuseBanner() {
@@ -841,7 +842,7 @@ function renderReuseBanner() {
     if (!el) return;
     if (!_reuseSource) { el.classList.add('d-none'); el.innerHTML = ''; return; }
     el.classList.remove('d-none');
-    el.innerHTML = `<i class="bi bi-recycle"></i> 已选择复用频道 <code>${_escHtml(_reuseSource)}</code> 的配置（频道名、显示名除外）：分组 / 描述 / 代理已填入，OAuth client_secret 与频道运行配置将在创建时一并复用；频道名仍使用上方填写的值，显示名请自行填写（留空则默认同频道名）。
+    el.innerHTML = `<i class="bi bi-recycle"></i> 已选择复用频道 <code>${_escHtml(_reuseSource)}</code> 的配置（频道名、显示名除外）：分组 / 描述 / 代理已填入，OAuth client_secret 与频道运行配置将在创建时一并复用；频道名仍使用上方填写的值（留空则授权后自动获取），显示名请自行填写（留空则默认同频道名）。
         <button type="button" class="btn btn-sm btn-outline-secondary ms-2" onclick="cancelReuseSource()">取消复用</button>`;
 }
 
@@ -907,6 +908,14 @@ async function forceCreateChannel() {
     try {
         if (btn) btn.disabled = true;
         _dupForceProceed = true;
+        if (pending.pendingOAuth) {
+            // 频道名留空模式：确认「仍然创建」后带着 force=true 继续发起授权
+            const dupEl = document.getElementById('dupModal');
+            const dupInst = bootstrap.Modal.getInstance(dupEl);
+            if (dupInst) dupInst.hide();
+            await startPendingOAuth(pending.form, pending.secret, pending.reuseFrom || '', true);
+            return;
+        }
         const dupEl = document.getElementById('dupModal');
         const dupInst = bootstrap.Modal.getInstance(dupEl);
         if (dupInst) dupInst.hide();
@@ -968,7 +977,7 @@ async function submitCreateChannel(force) {
 let _pendingOAuthState = '';
 
 // 频道名留空：发起预授权（pending），授权完成后后端自动获取真实频道名并创建/更新频道
-async function startPendingOAuth(form, secret, reuseFrom) {
+async function startPendingOAuth(form, secret, reuseFrom, force = false) {
     let srcHasSecret = false;
     if (reuseFrom) {
         const src = _allChannels.find(c => c.channel_name === reuseFrom) || _dupMatchedMap[reuseFrom];
@@ -990,9 +999,12 @@ async function startPendingOAuth(form, secret, reuseFrom) {
             display_name: form.display_name,
             description: form.description,
             group_name: form.group_name,
+            force: !!force,
         };
         const res = await api('/api/oauth/start-pending', { method: 'POST', body: JSON.stringify(payload) });
         _pendingOAuthState = res.state || '';
+        const errBox = document.getElementById('pending-oauth-error');
+        if (errBox) { errBox.classList.add('d-none'); errBox.textContent = ''; }
         const linkEl = document.getElementById('pending-auth-url-link');
         if (linkEl) {
             linkEl.href = res.auth_url || '#';
@@ -1002,18 +1014,26 @@ async function startPendingOAuth(form, secret, reuseFrom) {
         if (boxEl) boxEl.style.display = res.auth_url ? '' : 'none';
         const cbEl = document.getElementById('pending-callback-url');
         if (cbEl) cbEl.value = '';
-        // 隐藏新增频道弹窗，展示授权弹窗（授权完成后浏览器会跳转到结果页）
+        // 隐藏新增频道 / 重复配置弹窗，展示授权弹窗（授权完成后浏览器会跳转到结果页）
         const addEl = document.getElementById('addModal');
+        const dupEl = document.getElementById('dupModal');
         const pendingEl = document.getElementById('pendingOAuthModal');
         const showPending = () => bootstrap.Modal.getOrCreateInstance(pendingEl).show();
-        const addInst = bootstrap.Modal.getInstance(addEl);
-        if (addInst && addEl.classList.contains('show')) {
-            addEl.addEventListener('hidden.bs.modal', showPending, { once: true });
-            addInst.hide();
+        const visibleModal = [addEl, dupEl].find(el => el && el.classList.contains('show'));
+        if (visibleModal) {
+            visibleModal.addEventListener('hidden.bs.modal', showPending, { once: true });
+            bootstrap.Modal.getInstance(visibleModal).hide();
         } else {
             showPending();
         }
     } catch (e) {
+        // 显示名 / 描述 / 代理与已有频道重复：在发起授权前弹出「复用配置 / 仍然创建」窗口
+        const dups = extractDuplicateDetail(e);
+        if (dups && _REUSE_FIELD_META.some(f => (dups[f.key] || []).length)) {
+            _pendingChannelCreate = { form, secret, reuseFrom, pendingOAuth: true };
+            openReuseModal(dups, e.message, _pendingChannelCreate);
+            return;
+        }
         showToast('发起授权失败: ' + e.message, 'danger');
     } finally {
         if (btn) btn.disabled = false;
@@ -1034,6 +1054,8 @@ async function submitPendingManualCallback() {
     if (!url) { showToast('请粘贴回调 URL', 'warning'); return; }
     if (!_pendingOAuthState) { showToast('授权会话已失效，请重新发起授权', 'warning'); return; }
     const btn = document.getElementById('btn-pending-manual-submit');
+    const errBox = document.getElementById('pending-oauth-error');
+    if (errBox) { errBox.classList.add('d-none'); errBox.textContent = ''; }
     if (btn) btn.disabled = true;
     try {
         const res = await api('/api/oauth/manual-callback', {
@@ -1046,6 +1068,11 @@ async function submitPendingManualCallback() {
         }
         showToast('授权成功');
     } catch (e) {
+        // 在弹窗内保留错误信息，便于复制反馈；授权码一次性，若提示已使用需重新发起授权
+        if (errBox) {
+            errBox.textContent = '授权失败：' + (e.message || '未知错误');
+            errBox.classList.remove('d-none');
+        }
         showToast('授权失败: ' + e.message, 'danger');
     } finally {
         if (btn) btn.disabled = false;

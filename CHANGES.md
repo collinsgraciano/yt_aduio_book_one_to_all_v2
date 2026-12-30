@@ -171,3 +171,15 @@
 - `api/oauth.py` / `main.py`：新增 `POST /api/oauth/start-pending`；`/callback` 与 `/manual-callback` 返回重定向参数（created / verified / name_mismatch / note 等）；`/oauth/success` 页支持展示提示、一键用实际频道名重命名或跳转已存在频道。
 - `channels.html`：频道名可留空（按钮变为「授权并自动获取频道名」），新增授权 URL 弹窗（复制 / 手动粘贴回调 URL）；`channel_detail.html` 手动回调成功后跳转统一结果页。
 - 新增 `tests/test_oauth_channel_identity.py`（18 条纯逻辑/模拟单测）。
+
+## 频道名留空授权流程：重复配置前置校验、状态保留与历史频道 ID 回填（2026-12-30）
+
+- `channel_service.py`：抽出 `find_new_channel_duplicates` / `has_duplicate_channels` / `format_duplicate_message`（原 `_format_duplicate_message` 保留别名），`create_channel` 与预授权流程共用同一套重复配置规则（复用来源频道时忽略其描述/代理重复，显示名仍严格校验）。
+- `oauth_service.py`：
+  - `start_pending_oauth`：发起授权前先做重复配置校验，重复且未确认 `force` 时抛 `DuplicateChannelError`（携带 `duplicates` 明细）→ 前端在**授权前**弹出「复用配置 / 仍然创建」窗口，避免授权码被消费后才报错；同时校验代理地址格式（`validate_proxy_url`，支持 socks4/4a/5/5h 与 http/https），避免坏代理拖到 token 交换阶段才报 `InvalidURL`。
+  - `_complete_pending_oauth`：支持复用预授权会话里缓存的 `token`（换取成功后立即写回 `oauth_states.payload`，后续步骤失败可用同一回调 URL 重试而无需再换码）；成功后才删除 state（失败保留）；新建频道时传递 `force`。
+  - `_exchange_code_for_token`：换取 token 失败（授权码已使用/过期等）统一转为中文提示的 `ValueError`。
+- `api/oauth.py`：`start-pending` 支持 `force`，重复配置返回 409 `{message, duplicates}`；`/callback` 与 `/manual-callback` 的 400/500 均记录日志（含 state 前 8 位 / 频道名 / 具体错误）。
+- `channels.html`：留空频道路径复用重复配置弹窗（「仍然创建」带着 `force=true` 继续发起授权）；授权弹窗内新增常驻错误提示条；文案适配留空频道名与手动粘贴回调 URL。
+- 新增 `scripts/backfill_youtube_channel_ids.py`：为迁移 007 之前已授权的历史频道调用 YouTube API 回填 `channels.youtube_channel_id`（已在线上回填 71 个频道，全部唯一）；补录后按 YouTube 频道 ID 的精确去重对历史频道同样生效。
+- `tests/test_oauth_channel_identity.py`：新增 6 条测试（重复配置拦截/force 放行/代理格式校验/缓存 token 复用/state 成功才删除），全套 218 条通过。

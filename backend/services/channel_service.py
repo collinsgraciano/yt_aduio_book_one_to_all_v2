@@ -252,7 +252,7 @@ def _find_duplicate_channels(display_name: str = "", proxy: str = "", descriptio
     return duplicates
 
 
-def _format_duplicate_message(duplicates: dict) -> str:
+def format_duplicate_message(duplicates: dict) -> str:
     parts: list[str] = []
     proxy_names = [c["channel_name"] for c in duplicates.get("proxy") or []]
     desc_names = [c["channel_name"] for c in duplicates.get("description") or []]
@@ -264,6 +264,42 @@ def _format_duplicate_message(duplicates: dict) -> str:
     if display_names:
         parts.append(f"显示名与频道「{'、'.join(display_names)}」重复，不允许重复")
     return "；".join(parts) or "存在重复频道"
+
+
+# 兼容旧名称（旧测试 / 外部引用）
+_format_duplicate_message = format_duplicate_message
+
+
+def _filter_reuse_source_duplicates(duplicates: dict, reuse_source_name: str) -> dict:
+    """复用来源频道时，忽略与该来源频道本身的描述 / 代理重复（显示名仍严格校验）。"""
+    if not reuse_source_name:
+        return duplicates
+    filtered: dict[str, list[dict]] = {key: list(duplicates.get(key) or []) for key, _ in _DUP_FIELDS}
+    for key, _label in _DUP_FIELDS:
+        if key == "display_name":
+            continue
+        filtered[key] = [c for c in filtered[key] if c["channel_name"] != reuse_source_name]
+    return filtered
+
+
+def find_new_channel_duplicates(display_name: str = "", description: str = "", proxy: str = "",
+                                exclude_channel: str | None = None,
+                                reuse_from_channel: str = "") -> dict:
+    """计算「按给定字段新建频道」会命中的重复配置（只读，不写库）。
+
+    与 create_channel 的重复校验规则完全一致，供预授权（频道名留空）在发起授权前
+    提前发现重复，避免授权码被消费后才报错。
+    """
+    duplicates = _find_duplicate_channels(
+        display_name=display_name, description=description, proxy=proxy,
+        exclude_channel=exclude_channel,
+    )
+    return _filter_reuse_source_duplicates(duplicates, (reuse_from_channel or "").strip())
+
+
+def has_duplicate_channels(duplicates: dict | None) -> bool:
+    """duplicates 中是否存在任意重复字段。"""
+    return any((duplicates or {}).get(key) for key, _ in _DUP_FIELDS)
 
 
 def create_channel(channel_name: str, display_name: str = "", description: str = "",
@@ -296,21 +332,12 @@ def create_channel(channel_name: str, display_name: str = "", description: str =
 
     assert_channel_name_available(channel_name)
 
-    duplicates = _find_duplicate_channels(
+    duplicates = find_new_channel_duplicates(
         display_name=display_name, description=description, proxy=proxy,
-        exclude_channel=channel_name,
+        exclude_channel=channel_name, reuse_from_channel=reuse_source_name,
     )
-    if reuse_source_name:
-        # 已确认复用来源频道：描述 / 代理沿用来源频道，来源频道本身的重复不再拦截；
-        # 显示名不复用，仍按重复规则校验（与来源频道或其他频道重复都需 force 确认）
-        for key, _label in _DUP_FIELDS:
-            if key == "display_name":
-                continue
-            duplicates[key] = [
-                c for c in duplicates[key] if c["channel_name"] != reuse_source_name
-            ]
-    if not force and any(duplicates[key] for key, _ in _DUP_FIELDS):
-        raise DuplicateChannelError(_format_duplicate_message(duplicates), duplicates)
+    if not force and has_duplicate_channels(duplicates):
+        raise DuplicateChannelError(format_duplicate_message(duplicates), duplicates)
 
     # 复用来源频道时，若本次未上传新的 client_secret 则自动沿用来源频道的
     if oauth_client_secret is None and reuse_source:
@@ -529,7 +556,7 @@ def update_channel(channel_name: str, display_name: str = None, description: str
             )["proxy"]
             if proxy_dups and not force:
                 duplicates = {"proxy": proxy_dups, "description": [], "display_name": []}
-                raise DuplicateChannelError(_format_duplicate_message(duplicates), duplicates)
+                raise DuplicateChannelError(format_duplicate_message(duplicates), duplicates)
         updates["proxy"] = proxy_val or None
     if group_name is not None:
         updates["group_name"] = group_name
