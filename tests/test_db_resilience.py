@@ -48,6 +48,10 @@ def test_ensure_libpq_keepalives_handles_empty():
     assert pipeline_db.ensure_libpq_keepalives(None) == ""
 
 
+def test_pool_timeout_at_least_30_seconds():
+    assert pipeline_db._POOL_TIMEOUT >= 30
+
+
 def test_transient_connection_error_classification():
     # 连接级故障（无 sqlstate / 08xxx / 服务端关闭）可重试
     assert pipeline_db._is_transient_connection_error(
@@ -64,6 +68,16 @@ def test_transient_connection_error_classification():
         _operr("canceling statement due to statement timeout", sqlstate="57014")
     )
     assert not pipeline_db._is_transient_connection_error(ValueError("not a db error"))
+
+
+def test_pool_timeout_exception_is_retryable():
+    try:
+        from psycopg_pool import PoolTimeout
+    except ImportError:
+        pytest.skip("psycopg_pool 未安装")
+    assert pipeline_db._is_transient_connection_error(
+        PoolTimeout("couldn't get a connection after 45.00 sec")
+    )
 
 
 class _FakeConn:
@@ -91,6 +105,8 @@ class _FakePool:
 def test_run_db_operation_retries_once_on_connection_drop(monkeypatch):
     pool = _FakePool()
     monkeypatch.setattr(pipeline_db, "_get_pool", lambda: pool)
+    sleeps = []
+    monkeypatch.setattr(pipeline_db.time, "sleep", lambda s: sleeps.append(s))
     attempts = {"n": 0}
 
     def _op(conn):
@@ -103,6 +119,7 @@ def test_run_db_operation_retries_once_on_connection_drop(monkeypatch):
 
     assert pipeline_db._run_db_operation("postgresql://x", _op) == "ok"
     assert attempts["n"] == 2
+    assert sleeps == [2.0]
     # 第一次失败后应主动关闭坏连接，第二次换用新连接
     assert len(pool.conns) == 2
     assert pool.conns[0].closed is True
@@ -124,9 +141,11 @@ def test_run_db_operation_does_not_retry_non_transient_error(monkeypatch):
     assert pool.conns[0].closed is False
 
 
-def test_run_db_operation_gives_up_after_single_retry(monkeypatch):
+def test_run_db_operation_gives_up_after_three_attempts_with_backoff(monkeypatch):
     pool = _FakePool()
     monkeypatch.setattr(pipeline_db, "_get_pool", lambda: pool)
+    sleeps = []
+    monkeypatch.setattr(pipeline_db.time, "sleep", lambda s: sleeps.append(s))
     attempts = {"n": 0}
 
     def _op(conn):
@@ -135,7 +154,35 @@ def test_run_db_operation_gives_up_after_single_retry(monkeypatch):
 
     with pytest.raises(psycopg.OperationalError):
         pipeline_db._run_db_operation("postgresql://x", _op)
-    assert attempts["n"] == 2
+    assert attempts["n"] == 3
+    # 两次重试之间分别退避 2s、5s
+    assert sleeps == [2.0, 5.0]
+
+
+def test_run_db_operation_retries_pool_timeout(monkeypatch):
+    try:
+        from psycopg_pool import PoolTimeout
+    except ImportError:
+        pytest.skip("psycopg_pool 未安装")
+    sleeps = []
+    monkeypatch.setattr(pipeline_db.time, "sleep", lambda s: sleeps.append(s))
+
+    class _TimeoutPool:
+        def __init__(self):
+            self.calls = 0
+
+        @contextmanager
+        def connection(self):
+            self.calls += 1
+            if self.calls < 3:
+                raise PoolTimeout("couldn't get a connection after 45.00 sec")
+            yield _FakeConn()
+
+    pool = _TimeoutPool()
+    monkeypatch.setattr(pipeline_db, "_get_pool", lambda: pool)
+    assert pipeline_db._run_db_operation("postgresql://x", lambda conn: "ok") == "ok"
+    assert pool.calls == 3
+    assert sleeps == [2.0, 5.0]
 
 
 def test_save_split_processing_state_raises_infra_error(monkeypatch):

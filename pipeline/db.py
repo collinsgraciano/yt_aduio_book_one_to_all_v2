@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import time
 import datetime as dt_module
 
 from psycopg import InterfaceError, OperationalError, connect, sql
@@ -39,7 +40,13 @@ from .runtime import log, make_json_compatible, parse_category_filter, runtime_c
 _pool = None
 _POOL_MIN = 1
 _POOL_MAX = 3
-_POOL_TIMEOUT = 10
+# 取连接的等待超时。原 10 秒过短：PostgreSQL 重启/容器重建通常需要 20~40 秒，
+# 10 秒内拿不到连接就会把正在执行的流水线任务直接打失败，因此放宽到 45 秒。
+_POOL_TIMEOUT = 45
+
+# 连接级故障的兜底重试：最多 3 次尝试（首次 + 2 次重试），退避间隔按序取用。
+_DB_OPERATION_MAX_ATTEMPTS = 3
+_DB_RETRY_BACKOFF_SECONDS = (2.0, 5.0)
 
 # libpq TCP keepalive 参数：Worker 经公网/NAT 直连 VPS PostgreSQL 时，
 # 空闲长连接可能被中间网络静默丢弃，启用 keepalive 后可在约 30~60 秒内发现失效连接，
@@ -84,8 +91,20 @@ def ensure_libpq_keepalives(dsn):
     return f"{text} {' '.join(extras)}"
 
 
+def _is_pool_timeout_error(exc):
+    """是否为 psycopg_pool 取连接超时（PoolTimeout）。"""
+    try:
+        from psycopg_pool import PoolTimeout
+    except Exception:
+        return exc.__class__.__name__ == "PoolTimeout"
+    return isinstance(exc, PoolTimeout)
+
+
 def _is_transient_connection_error(exc):
-    """判断异常是否为连接级故障（网络断开/服务端终止连接/连接已关闭），值得换连接重试一次。"""
+    """判断异常是否为连接级故障（网络断开/服务端终止连接/连接已关闭/取连接超时），值得换连接重试。"""
+    # 取连接超时说明数据库短暂不可用（如重启中），属于可重试的基础设施瞬断。
+    if _is_pool_timeout_error(exc):
+        return True
     if not isinstance(exc, (OperationalError, InterfaceError)):
         return False
     sqlstate = getattr(exc, "sqlstate", None)
@@ -97,12 +116,12 @@ def _is_transient_connection_error(exc):
 
 
 def _run_db_operation(dsn, operation):
-    """取出连接执行 operation(conn)，连接级故障时丢弃旧连接并重试一次。
+    """取出连接执行 operation(conn)，连接级故障时丢弃旧连接并退避重试（最多 3 次尝试）。
 
     重试时重新从连接池取连接（失效连接在归还时会被连接池丢弃/校验拦截）；
-    若未启用连接池则每次新建直连。
+    若未启用连接池则每次新建直连。非连接类错误（约束冲突、SQL 错误、语句超时等）不重试。
     """
-    for attempt in range(2):
+    for attempt in range(_DB_OPERATION_MAX_ATTEMPTS):
         try:
             pool = _get_pool()
             if pool is not None:
@@ -120,10 +139,18 @@ def _run_db_operation(dsn, operation):
             with connect(dsn, autocommit=True, row_factory=dict_row) as conn:
                 return operation(conn)
         except Exception as exc:
-            if attempt == 0 and _is_transient_connection_error(exc):
-                log.warning("PostgreSQL 连接级故障，已丢弃旧连接并重试一次: %s", exc)
-                continue
-            raise
+            is_last = attempt >= _DB_OPERATION_MAX_ATTEMPTS - 1
+            if is_last or not _is_transient_connection_error(exc):
+                raise
+            delay = _DB_RETRY_BACKOFF_SECONDS[min(attempt, len(_DB_RETRY_BACKOFF_SECONDS) - 1)]
+            log.warning(
+                "PostgreSQL 连接级故障，已丢弃旧连接，%.1f 秒后重试（第 %d/%d 次尝试）: %s",
+                delay,
+                attempt + 2,
+                _DB_OPERATION_MAX_ATTEMPTS,
+                exc,
+            )
+            time.sleep(delay)
 
 
 def _get_pool():
