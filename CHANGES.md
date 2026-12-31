@@ -213,3 +213,11 @@
 - 事故：2026-12-31 10:51~10:52（GMT+8）VPS 部署重建容器，PostgreSQL 停约 49 秒；任务 1209（琥珀书厅/李白传）恰在保存断点状态时撞上，旧代码连接池取连接超时仅 10s 且不重试 `PoolTimeout`，直接报「写入数据库断点状态失败 ... couldn't get a connection after 10.00 sec」，AI 封面/SEO 成果白费、任务失败。
 - `pipeline/db.py`：`_POOL_TIMEOUT` 10 → 45 秒；`_is_transient_connection_error` 将 `psycopg_pool.PoolTimeout` 视为可重试的基础设施瞬断；`_run_db_operation` 由「重试 1 次」改为最多 3 次尝试，退避 2s / 5s；连接池继续保留 `check=ConnectionPool.check_connection` 取出探活。
 - `tests/test_db_resilience.py`：补 `PoolTimeout` 可重试、3 次尝试 + 退避序列、超时阈值 ≥30s 等断言（12 条通过）。
+
+## 新增频道「描述」支持点击选择上次填写内容（2026-12-31）
+
+- `backend/templates/channels.html`：
+  - 新增频道弹窗的描述字段右上角新增「上次填写」下拉按钮（`#btn-desc-history` / `#ch-desc-history-menu`），点击展开候选列表，点击某条即填入描述框并自动触发原有复用配置检测（`onAddConfigChange`）。
+  - 历史记录存 `localStorage` 键 `channel_desc_history`：最多保留 10 条、去重、最新在前；描述失焦变更、提交创建（含留空频道名走 OAuth 预授权）与创建成功时记录，选用的候选自动置顶。
+  - 候选除本机历史记录外，还合并已有频道的描述（去重、当前输入不重复列出，最多 20 条，历史项标注「上次填写」、频道描述标注「已有频道」）。
+  - 新增 `_loadDescHistory` / `_saveDescHistory` / `_renderDescHistoryMenu` / `pickDescCandidate`；下拉在 `show.bs.dropdown` 时刷新候选。

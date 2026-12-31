@@ -68,7 +68,17 @@
                 </div>
                 <div class="mb-3"><label class="form-label">显示名</label><input class="form-control" id="ch-display" placeholder="可选（复用配置时不沿用来源显示名，留空则默认同频道名）" onchange="onAddConfigChange()"></div>
                 <div class="mb-3"><label class="form-label">分组</label><input class="form-control" id="ch-group" placeholder="可选，如: A组" list="group-list"><datalist id="group-list"></datalist></div>
-                <div class="mb-3"><label class="form-label">描述</label><textarea class="form-control" id="ch-desc" rows="2" onchange="onAddConfigChange()"></textarea></div>
+                <div class="mb-3">
+                    <div class="d-flex justify-content-between align-items-center mb-1">
+                        <label class="form-label mb-0">描述</label>
+                        <div class="dropdown">
+                            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" id="btn-desc-history" data-bs-toggle="dropdown" data-bs-auto-close="true" aria-expanded="false" title="点击选择上次填写的描述"><i class="bi bi-clock-history"></i> 上次填写</button>
+                            <ul class="dropdown-menu dropdown-menu-end shadow-sm" id="ch-desc-history-menu" style="max-width:440px;max-height:320px;overflow-y:auto;"></ul>
+                        </div>
+                    </div>
+                    <textarea class="form-control" id="ch-desc" rows="2" onchange="_saveDescHistory(this.value);onAddConfigChange()"></textarea>
+                    <div class="form-text">点击右侧「上次填写」可选择最近填写过的描述（记录保存在本浏览器）；选择已有频道的描述时会按原有规则提示复用其配置。</div>
+                </div>
                 <div class="mb-3"><label class="form-label">代理地址</label><div class="input-group"><input class="form-control" id="ch-proxy" placeholder="如: socks5://127.0.0.1:1080（留空则直连）" onchange="onAddConfigChange()"><button class="btn btn-outline-info" type="button" onclick="testProxyNew()">测试</button></div><div class="form-text">该频道的所有网络操作（OAuth授权、Token刷新、YouTube上传等）都将通过此代理 <span id="new-proxy-test-result"></span></div></div>
                 <div class="mb-3"><label class="form-label">OAuth client_secret.json</label><input class="form-control" type="file" id="ch-secret" accept=".json" onchange="onSecretFileChange()"><div class="form-text" id="secret-reuse-hint">若复用已有频道配置且此处不选择文件，将自动沿用来源频道的 OAuth client_secret。</div></div>
                 <div class="form-text">填写已存在的显示名 / 描述 / 代理时，会自动弹出对应频道的其余配置供一键复用（频道名、显示名除外）。</div>
@@ -872,6 +882,88 @@ function _hideDupAndShowAdd() {
     }
 }
 
+// ===== 新增频道「描述」：上次填写记录（localStorage，最近 N 条，最新在前）=====
+const _DESC_HISTORY_KEY = 'channel_desc_history';
+const _DESC_HISTORY_MAX = 10;
+const _DESC_MENU_MAX = 20;
+let _descCandidates = [];   // 当前下拉候选 [{ text, source }]
+
+function _loadDescHistory() {
+    try {
+        const arr = JSON.parse(localStorage.getItem(_DESC_HISTORY_KEY) || '[]');
+        if (!Array.isArray(arr)) return [];
+        const seen = new Set();
+        const out = [];
+        for (const v of arr) {
+            const t = String(v == null ? '' : v).trim();
+            if (!t || seen.has(t)) continue;
+            seen.add(t);
+            out.push(t);
+            if (out.length >= _DESC_HISTORY_MAX) break;
+        }
+        return out;
+    } catch (e) { return []; }
+}
+
+function _saveDescHistory(text) {
+    const t = String(text == null ? '' : text).trim();
+    if (!t) return;
+    const hist = _loadDescHistory().filter(x => x !== t);
+    hist.unshift(t);
+    try { localStorage.setItem(_DESC_HISTORY_KEY, JSON.stringify(hist.slice(0, _DESC_HISTORY_MAX))); } catch (e) {}
+}
+
+// 渲染「上次填写」下拉菜单：本浏览器最近填写的描述在前，已有频道的描述（去重后）补充在后
+function _renderDescHistoryMenu() {
+    const menu = document.getElementById('ch-desc-history-menu');
+    if (!menu) return;
+    const descEl = document.getElementById('ch-desc');
+    const cur = (descEl ? descEl.value : '').trim();
+    const items = [];
+    const seen = new Set();
+    for (const t of _loadDescHistory()) {
+        if (t === cur || seen.has(t)) continue;
+        seen.add(t);
+        items.push({ text: t, source: '上次填写' });
+    }
+    for (const ch of (_allChannels || [])) {
+        const t = String(ch.description || '').trim();
+        if (!t || t === cur || seen.has(t)) continue;
+        seen.add(t);
+        items.push({ text: t, source: ch.channel_name });
+        if (items.length >= _DESC_MENU_MAX) break;
+    }
+    _descCandidates = items;
+    if (!items.length) {
+        menu.innerHTML = '<li><span class="dropdown-item-text small text-muted">暂无上次填写的描述</span></li>';
+        return;
+    }
+    menu.innerHTML = items.map((it, idx) => {
+        const badge = it.source === '上次填写'
+            ? '<span class="badge bg-primary-subtle text-primary border border-primary-subtle fw-normal ms-1 flex-shrink-0">上次填写</span>'
+            : `<span class="badge bg-light text-dark border fw-normal ms-1 flex-shrink-0" title="已有频道 ${_escHtml(it.source)}">已有频道</span>`;
+        return `<li><button type="button" class="dropdown-item small py-2" onclick="pickDescCandidate(${idx})">
+            <span class="d-flex align-items-start gap-1">
+                <span class="flex-grow-1" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:normal;word-break:break-all;">${_escHtml(it.text)}</span>
+                ${badge}
+            </span>
+        </button></li>`;
+    }).join('');
+}
+
+// 点击候选项：填入描述框并触发复用配置检测
+function pickDescCandidate(idx) {
+    const it = _descCandidates[idx];
+    if (!it) return;
+    const el = document.getElementById('ch-desc');
+    if (!el) return;
+    el.value = it.text;
+    _saveDescHistory(it.text);   // 刚选用的内容排到「上次填写」最前
+    el.dispatchEvent(new Event('change', { bubbles: true }));   // 触发 onAddConfigChange（匹配已有频道时弹出复用窗口）
+    const dd = bootstrap.Dropdown.getInstance(document.getElementById('btn-desc-history'));
+    if (dd) dd.hide();
+}
+
 // 新增频道表单里显示名 / 描述 / 代理变更时，实时对比已有频道，匹配到即弹出复用窗口
 function onAddConfigChange() {
     const dupEl = document.getElementById('dupModal');
@@ -925,6 +1017,7 @@ async function forceCreateChannel() {
 async function submitCreateChannel(force) {
     const form = _readNewChannelForm();
     if (!form) return;
+    _saveDescHistory(form.description);   // 记录本次填写的描述，供下次「上次填写」调用
     let secret = null;
     const fileInput = document.getElementById('ch-secret');
     if (fileInput.files[0]) {
@@ -1068,6 +1161,7 @@ async function doCreateChannel(form, force, secret = null, reuseFrom = '') {
     const payload = { ...form, oauth_client_secret: secret, force: !!force };
     if (reuseFrom) payload.reuse_from_channel = reuseFrom;
     const res = await api('/api/channels', { method: 'POST', body: JSON.stringify(payload) });
+    _saveDescHistory(form.description);   // 创建成功后再次记录（确保「上次填写」以最新创建的内容为准）
     const t = res && res.auto_scheduled_task;
     showToast(t ? `频道创建成功，已自动创建定时任务 #${t.schedule_id}（首次在 ${t.random_start}–${t.random_end} 内随机错峰，之后约 24 小时一次）` : '频道创建成功');
     _reuseSource = '';
@@ -1269,6 +1363,8 @@ document.getElementById('addModal').addEventListener('show.bs.modal', () => {
     setChannelNameError('');
     loadChannels();
 });
+// 「上次填写」下拉：展开前刷新候选（上次填写记录 + 已有频道描述）
+document.getElementById('btn-desc-history').addEventListener('show.bs.dropdown', _renderDescHistoryMenu);
 document.getElementById('addModal').addEventListener('hidden.bs.modal', () => {
     setChannelNameError('');
 });
