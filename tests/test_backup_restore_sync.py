@@ -256,3 +256,14 @@ def test_restore_reports_when_rollback_fails(monkeypatch, tmp_path):
     assert "pre_restore_test.sql.gz" in msg
     assert "rollback boom" in msg
     assert len(calls["restore"]) == 2
+
+
+def test_cold_restore_writes_relay_public_host_for_new_vps():
+    """冷恢复必须把中继 Actions Secrets 用的公网地址改成本机，否则会写旧 VPS IP 进 fork。"""
+    script = (ROOT / "scripts" / "disaster_recovery" / "cold_restore.sh").read_text(encoding="utf-8")
+    assert 'set_env_kv RELAY_PUBLIC_HOST "$PUBLIC_IP" ".env"' in script
+    assert 'set_env_kv RELAY_PUBLIC_URL "http://${PUBLIC_IP}:38080" ".env"' in script
+    # compose 必须用 ${VAR:-默认} 读取 .env，脚本写入的键才会生效
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "RELAY_PUBLIC_HOST=${RELAY_PUBLIC_HOST:-" in compose
+    assert "RELAY_PUBLIC_URL=${RELAY_PUBLIC_URL:-" in compose

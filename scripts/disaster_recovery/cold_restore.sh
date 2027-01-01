@@ -320,8 +320,13 @@ ok "数据库与配置恢复完成"
 
 # restore 会用备份里的旧 .env 覆盖项目 .env，这里重新写入新站点 BASE_URL
 set_env_kv BASE_URL "$BASE_URL" ".env"
+# 中继面板「一键写入 Actions Secrets」用的公网地址：docker-compose.yml 里
+# RELAY_PUBLIC_HOST/RELAY_PUBLIC_URL 的默认值写死为旧机 202.93.4.34（relay 代码同样兜底该 IP），
+# 新机必须显式覆盖，否则会把旧 VPS 的地址写进各 fork 的 POSTGRES_DSN / VPS_RELAY_URL
+set_env_kv RELAY_PUBLIC_HOST "$PUBLIC_IP" ".env"
+set_env_kv RELAY_PUBLIC_URL "http://${PUBLIC_IP}:38080" ".env"
 chmod 600 .env
-ok "BASE_URL 已设置为 ${BASE_URL}"
+ok "BASE_URL 已设置为 ${BASE_URL}；中继公网地址 RELAY_PUBLIC_HOST=${PUBLIC_IP} RELAY_PUBLIC_URL=http://${PUBLIC_IP}:38080"
 
 # 备份里的 docker-compose.yml 若与仓库版本不同，恢复为仓库版本，避免后续 git pull 冲突
 # （新版 ops.py 已默认保留仓库 compose，不覆盖；此处保留兜底）
@@ -389,6 +394,14 @@ if [ "$SKIP_DEPLOY" = false ]; then
         warn "  .venv/bin/python supabase_backup/restore.py restore ${BACKUP_ID} --config-only --force && docker restart ${RELAY_CONTAINER}"
     fi
 
+    # 中继面板「一键写入 Actions Secrets」用的公网地址必须是本机，否则会写旧 VPS 地址进 fork
+    RELAY_PUBLIC_ENV="$(docker exec "$RELAY_CONTAINER" printenv RELAY_PUBLIC_HOST 2>/dev/null | tr -d '\r' || true)"
+    if [ "$RELAY_PUBLIC_ENV" = "$PUBLIC_IP" ]; then
+        ok "中继 Actions Secrets 公网地址 RELAY_PUBLIC_HOST=${RELAY_PUBLIC_ENV}"
+    else
+        warn "中继 RELAY_PUBLIC_HOST=${RELAY_PUBLIC_ENV:-<未设置>} 与当前公网 IP ${PUBLIC_IP} 不一致；面板「一键写入 Secrets」会把这个地址写进 fork，请修正 .env 的 RELAY_PUBLIC_HOST/RELAY_PUBLIC_URL 后执行: docker compose up -d --no-deps vps-relay"
+    fi
+
     if [ -f backups/b2_schedule.json ]; then
         ok "定时备份配置已恢复（backups/b2_schedule.json）"
     else
@@ -433,4 +446,6 @@ echo "     ${BASE_URL}/api/oauth/callback"
 echo "  2. 浏览器登录 Web（密码为 .env 中 APP_PASSWORD）与中继面板（.env 中 RELAY_WEB_PASSWORD）"
 echo "  3. 到 Web「数据备份」页手动备份一次，确认新链路可用"
 echo "  4. 确认三个 HF Worker 在线（HF Space 的 RELAY_API_KEY 与 .env 一致）"
+echo "  5. 若启用了 GitHub Actions 溢出扩容：各 fork 仓库的 Actions Secrets（POSTGRES_DSN/VPS_RELAY_URL/RELAY_API_KEY）"
+echo "     存在 GitHub 侧、不在 B2 备份内，请到中继面板对每个账号点一次「配置Secrets」重新写入（会使用本机地址 ${PUBLIC_IP}）"
 echo ""

@@ -9,7 +9,7 @@
 - 新 VPS root 允许密码 SSH 登录（脚本经 `127.0.0.1` 自连执行 `docker exec` 还原）
 - 磁盘剩余 ≥ 3 GB；端口 `59386`、`38080` 可访问（`5432` 不建议公网开放）
 
-**不会由冷恢复自动拿回的**：`output_data` 卷音频输出（不在 B2 备份内，含断点续跑中间产物）、`/root/.config/rclone`；`data/music`、`data/deepfilter` 会由部署脚本自动重新下载。定时备份计划 `backups/b2_schedule.json` 自 2026-12-23 起纳入 B2 备份；恢复更早的旧备份时会回落到默认关闭，需在网页重新开启。恢复 2026-12-30 之前（缺少 migration 007）的备份时，`channels.youtube_channel_id` 列会由迁移补出但历史数据不会自动回填，验收段会检测空值并提示重跑 `scripts/backfill_youtube_channel_ids.py`。
+**不会由冷恢复自动拿回的**：`output_data` 卷音频输出（不在 B2 备份内，含断点续跑中间产物）、`/root/.config/rclone`、各 fork 仓库的 GitHub Actions Secrets（`POSTGRES_DSN`/`VPS_RELAY_URL`/`RELAY_API_KEY`，需在中继面板逐账号点「配置Secrets」重写）；`data/music`、`data/deepfilter` 会由部署脚本自动重新下载。定时备份计划 `backups/b2_schedule.json` 自 2026-12-23 起纳入 B2 备份；恢复更早的旧备份时会回落到默认关闭，需在网页重新开启。恢复 2026-12-30 之前（缺少 migration 007）的备份时，`channels.youtube_channel_id` 列会由迁移补出但历史数据不会自动回填，验收段会检测空值并提示重跑 `scripts/backfill_youtube_channel_ids.py`。
 
 ## 用法
 
@@ -41,8 +41,8 @@ bash scripts/disaster_recovery/cold_restore.sh \
 4. 取最新备份目录，仅下载 `.env`（避免 304MB dump 重复下载）并校验关键键存在（硬性：`POSTGRES_PASSWORD` / `SECRET_KEY` / `APP_PASSWORD` / `RELAY_API_KEY` / `RELAY_WEB_PASSWORD`；`BASE_URL` / `WORKER_URLS` / `COOKIE_SECURE` 缺失仅告警，由脚本重写 BASE_URL 或默认值/`relay_config.json` 兜底）
 5. `docker compose up -d postgres` 等待就绪
 6. `restore.py restore <id> --force`：校验 SHA256 → 生成空库快照 → 单事务导入 → 逐表行数核对 → 还原 `.env`（必填键缺失时用现值补齐）、`b2_schedule.json`、`relay_config.json`（`docker-compose.yml` 以仓库版本为准，不一致不覆盖）；若恢复后自动迁移失败会回滚到恢复前快照并报错中止
-7. 重写 `BASE_URL` 为新站点地址；`docker-compose.yml` 若与仓库不同切回仓库版本；执行 `scripts/deploy/git-server-deploy.sh`（Web 启动时自动执行未应用的数据库迁移；启动迁移失败会导致部署失败）
-8. 把 `global_settings.VPS_HOST/VPS_PASS` 更新为新机；验收 Web 健康、中继（带 `X-Relay-Key`）、`relay_config.json` 加载、定时备份配置与表行数；若存在 `pending_resume` 续跑状态或 `youtube_channel_id` 未回填频道会提示（`output_data` 未备份，需人工确认）
+7. 重写 `BASE_URL` 为新站点地址，并写入 `RELAY_PUBLIC_HOST=<新IP>`、`RELAY_PUBLIC_URL=http://<新IP>:38080`（compose 默认值写死为旧机 `202.93.4.34`，不覆盖会导致中继面板「一键写入 Actions Secrets」把旧 VPS 地址写进 fork）；`docker-compose.yml` 若与仓库不同切回仓库版本；执行 `scripts/deploy/git-server-deploy.sh`（Web 启动时自动执行未应用的数据库迁移；启动迁移失败会导致部署失败）
+8. 把 `global_settings.VPS_HOST/VPS_PASS` 更新为新机；验收 Web 健康、中继（带 `X-Relay-Key`）、`relay_config.json` 加载、中继 `RELAY_PUBLIC_HOST` 是否等于本机公网 IP、定时备份配置与表行数；若存在 `pending_resume` 续跑状态或 `youtube_channel_id` 未回填频道会提示（`output_data` 未备份，需人工确认）
 
 ## 恢复后手动确认
 
@@ -52,6 +52,7 @@ bash scripts/disaster_recovery/cold_restore.sh \
 4. 确认三个 HF Space 在线（其 `RELAY_API_KEY` Secret 应与 `.env` 一致）
 5. 若提示存在 `pending_resume` 续跑状态：`output_data` 卷不在 B2 备份内，请先到 Web 核对/清理对应断点状态再重新执行任务
 6. 若提示 `youtube_channel_id` 未回填：按提示在 Web 容器内重跑 `scripts/backfill_youtube_channel_ids.py`（或等 Web 端手动备份一次后再观察）
+7. 若启用了 GitHub Actions 溢出扩容（`relay_config.json` 含 `gh_accounts`）：各 fork 仓库的 Actions Secrets（`POSTGRES_DSN`/`VPS_RELAY_URL`/`RELAY_API_KEY`）存在 GitHub 侧、不在 B2 备份内，需到中继面板对每个账号点一次「配置Secrets」重新写入（使用本机公网地址）；若备份早于该功能（`relay_config.json` 为 v4），还需在面板重新开启扩容并重新添加账号
 
 ## 其他方式
 

@@ -221,3 +221,23 @@
   - 历史记录存 `localStorage` 键 `channel_desc_history`：最多保留 10 条、去重、最新在前；描述失焦变更、提交创建（含留空频道名走 OAuth 预授权）与创建成功时记录，选用的候选自动置顶。
   - 候选除本机历史记录外，还合并已有频道的描述（去重、当前输入不重复列出，最多 20 条，历史项标注「上次填写」、频道描述标注「已有频道」）。
   - 新增 `_loadDescHistory` / `_saveDescHistory` / `_renderDescHistoryMenu` / `pickDescCandidate`；下拉在 `show.bs.dropdown` 时刷新候选。
+
+## 冷恢复补写中继公网地址（RELAY_PUBLIC_HOST/URL）（2027-01-01）
+
+- 背景：中继接入 GitHub Actions 溢出扩容后，面板「一键写入 Actions Secrets」用 `RELAY_PUBLIC_HOST`/`RELAY_PUBLIC_URL` 拼 `POSTGRES_DSN` 与 `VPS_RELAY_URL`；`docker-compose.yml` 的默认值与中继代码 `_GH_DEFAULT_PUBLIC_HOST` 均写死旧机 `202.93.4.34`，而 `cold_restore.sh` 原本只重写 `BASE_URL`，新 VPS 冷恢复后会把旧机地址写进各 fork 的 Actions Secrets。
+- `scripts/disaster_recovery/cold_restore.sh`：
+  - 还原后除 `BASE_URL` 外补写 `RELAY_PUBLIC_HOST=<新公网 IP>`、`RELAY_PUBLIC_URL=http://<新公网 IP>:38080` 到 `.env`（compose 以 `${VAR:-默认}` 读取，写入即生效）。
+  - 验收段新增：对比中继容器内 `RELAY_PUBLIC_HOST` 与当前公网 IP，不一致则告警并给出修正后重建中继容器的命令。
+  - 结尾「仍需手动确认」新增第 5 条：各 fork 的 Actions Secrets 在 GitHub 侧、不在 B2 备份内，新机需在中继面板逐账号点「配置Secrets」。
+- 文档：`scripts/disaster_recovery/README.md` 更新「不会由冷恢复自动拿回的」清单、步骤 7/8 与「恢复后手动确认」第 7 条（GH Secrets 重写；备份早于该功能时 `relay_config.json` 为 v4 需重新开启扩容并添加账号）。
+- 测试：`tests/test_backup_restore_sync.py` 新增 `test_cold_restore_writes_relay_public_host_for_new_vps`（断言脚本写入两键且 compose 以 `${VAR:-默认}` 读取），该文件 15 passed。
+
+## 冷恢复补写中继公网地址（RELAY_PUBLIC_HOST/URL）（2027-01-01）
+
+- 背景：中继接入 GitHub Actions 溢出扩容后，面板「一键写入 Actions Secrets」用 `RELAY_PUBLIC_HOST`/`RELAY_PUBLIC_URL` 拼 `POSTGRES_DSN` 与 `VPS_RELAY_URL`；`docker-compose.yml` 的默认值与中继代码 `_GH_DEFAULT_PUBLIC_HOST` 均写死旧机 `202.93.4.34`，而 `cold_restore.sh` 原本只重写 `BASE_URL`，新 VPS 冷恢复后会把旧机地址写进各 fork 的 Actions Secrets。
+- `scripts/disaster_recovery/cold_restore.sh`：
+  - 还原后除 `BASE_URL` 外补写 `RELAY_PUBLIC_HOST=<新公网 IP>`、`RELAY_PUBLIC_URL=http://<新公网 IP>:38080` 到 `.env`（compose 以 `${VAR:-默认}` 读取，写入即生效）。
+  - 验收段新增：对比中继容器内 `RELAY_PUBLIC_HOST` 与当前公网 IP，不一致则告警并给出修正后重建中继容器的命令。
+  - 结尾「仍需手动确认」新增第 5 条：各 fork 的 Actions Secrets 在 GitHub 侧、不在 B2 备份内，新机需在中继面板逐账号点「配置Secrets」。
+- 文档：`scripts/disaster_recovery/README.md` 更新「不会由冷恢复自动拿回的」清单、步骤 7/8 与「恢复后手动确认」第 7 条（GH Secrets 重写；备份早于该功能时 `relay_config.json` 为 v4 需重新开启扩容并添加账号）。
+- 测试：`tests/test_backup_restore_sync.py` 新增 `test_cold_restore_writes_relay_public_host_for_new_vps`（断言脚本写入两键且 compose 以 `${VAR:-默认}` 读取），该文件 15 passed。
