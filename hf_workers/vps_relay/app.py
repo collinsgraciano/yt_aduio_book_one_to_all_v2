@@ -3783,8 +3783,8 @@ async function ghTest(id){
     if(d.ok){
       const u = d.user || {}; const rp = d.repo || {}; const wf = d.workflow || {};
       var missTxt = (d.secrets && d.secrets.readable && (d.secrets.missing || []).length)
-        ? ('\n\n⚠️ 缺少 Secrets: ' + d.secrets.missing.join('、') + '（可点“配置Secrets”自动补齐）')
-        : ((d.secrets && d.secrets.readable) ? '\n\nSecrets 已齐全' : '\n\n（Token 未开通 Secrets 读取权限，无法检查 Secrets）');
+        ? ('\\n\\n⚠️ 缺少 Secrets: ' + d.secrets.missing.join('、') + '（可点“配置Secrets”自动补齐）')
+        : ((d.secrets && d.secrets.readable) ? '\\n\\nSecrets 已齐全' : '\\n\\n（Token 未开通 Secrets 读取权限，无法检查 Secrets）');
       alert('✅ 连接成功；账号: ' + (u.login || '') + '；仓库: ' + (rp.full_name || '') + '（fork=' + rp.fork + '）；工作流: ' + (wf.name || '') + ' [' + (wf.state || '') + ']' + missTxt);
     } else {
       const errs = d.errors || [d.error || '未知错误'];
@@ -3800,9 +3800,9 @@ async function ghTestProxy(id){
     const r = await fetch(API + '/gh-accounts/' + id + '/test-proxy', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
     const d = await r.json();
     if(d.ok){
-      alert('✅ 代理连通\n方式: ' + (d.mode === 'proxy' ? '代理 ' + (d.proxy_masked || '') : '直连（未配置代理）') + '\n出口 IP: ' + (d.egress_ip || '-') + '\n耗时: ' + (d.latency_ms != null ? d.latency_ms + ' ms' : '-') + '\nGitHub API: HTTP ' + d.github_code + (d.github_login ? '，账号 ' + d.github_login : ''));
+      alert('✅ 代理连通\\n方式: ' + (d.mode === 'proxy' ? '代理 ' + (d.proxy_masked || '') : '直连（未配置代理）') + '\\n出口 IP: ' + (d.egress_ip || '-') + '\\n耗时: ' + (d.latency_ms != null ? d.latency_ms + ' ms' : '-') + '\\nGitHub API: HTTP ' + d.github_code + (d.github_login ? '，账号 ' + d.github_login : ''));
     } else {
-      alert('❌ 代理测试失败（' + (d.proxy_masked || '直连') + '）:\n' + (d.errors || [d.error || '未知错误']).join('\n'));
+      alert('❌ 代理测试失败（' + (d.proxy_masked || '直连') + '）:\\n' + (d.errors || [d.error || '未知错误']).join('\\n'));
     }
   }catch(e){ alert('❌ 请求失败: ' + e.message); }
   finally{ if(btn){ btn.disabled = false; btn.textContent = '测试代理'; } }
@@ -3836,10 +3836,10 @@ async function ghSetupSecrets(id){
     const d = await r.json();
     if(d.ok){
       const v = d.values || {};
-      alert('✅ 已写入并校验：' + (d.present || []).join('、') + '\n\nPOSTGRES_DSN: ' + (v.POSTGRES_DSN || '') + '\nVPS_RELAY_URL: ' + (v.VPS_RELAY_URL || '') + '\nRELAY_API_KEY: ' + (v.RELAY_API_KEY || ''));
+      alert('✅ 已写入并校验：' + (d.present || []).join('、') + '\\n\\nPOSTGRES_DSN: ' + (v.POSTGRES_DSN || '') + '\\nVPS_RELAY_URL: ' + (v.VPS_RELAY_URL || '') + '\\nRELAY_API_KEY: ' + (v.RELAY_API_KEY || ''));
     } else {
       const fails = (d.results || []).filter(function(x){ return !x.ok; }).map(function(x){ return x.name + ': ' + (x.error || x.code); });
-      alert('❌ ' + (d.error || ('写入失败：' + fails.join('；') + ((d.missing || []).length ? '\n缺失: ' + d.missing.join('、') : ''))));
+      alert('❌ ' + (d.error || ('写入失败：' + fails.join('；') + ((d.missing || []).length ? '\\n缺失: ' + d.missing.join('、') : ''))));
     }
     loadStatus();
   }catch(e){ alert('❌ 请求失败: ' + e.message); }
