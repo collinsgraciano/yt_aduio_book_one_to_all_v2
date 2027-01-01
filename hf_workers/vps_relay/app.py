@@ -2033,6 +2033,65 @@ def _gh_effective_active(account: dict) -> int:
         return max(api_active, len(recent))
 
 
+
+def _gh_mask_proxy_for_msg(proxy: str) -> str:
+    return _mask_proxy(proxy) or "直连"
+
+
+def _gh_check_proxy(proxy: str, token: str = "", timeout: int = 10) -> dict:
+    """测试代理（或直连）连通性：出口 IP/耗时 + GitHub API 可达性。"""
+    p = str(proxy or "").strip()
+    proxies = {"http": p, "https": p} if p else None
+    ua = {"User-Agent": "audiobook-relay-proxy-check"}
+    out = {
+        "ok": False,
+        "mode": "proxy" if p else "direct",
+        "proxy_masked": _gh_mask_proxy_for_msg(p),
+        "egress_ip": "",
+        "latency_ms": None,
+        "github_code": 0,
+        "github_login": "",
+        "errors": [],
+    }
+    t0 = time.time()
+    try:
+        r = requests.get("https://api.ipify.org?format=json", proxies=proxies, headers=ua, timeout=timeout)
+        out["latency_ms"] = int((time.time() - t0) * 1000)
+        if r.status_code == 200:
+            try:
+                out["egress_ip"] = str(r.json().get("ip") or "")
+            except Exception:
+                out["egress_ip"] = (r.text or "").strip()[:64]
+        else:
+            out["errors"].append(f"出口 IP 探测返回 HTTP {r.status_code}")
+    except Exception as e:
+        out["errors"].append(f"代理不可用: {type(e).__name__}: {str(e)[:120]}")
+        return out
+
+    headers = dict(ua)
+    path = "/rate_limit"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["Accept"] = "application/vnd.github+json"
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
+        path = "/user"
+    try:
+        rg = requests.get(f"{_GH_API}{path}", headers=headers, proxies=proxies, timeout=timeout + 5)
+        out["github_code"] = rg.status_code
+        if rg.status_code == 200:
+            if token:
+                try:
+                    out["github_login"] = str((rg.json() or {}).get("login") or "")
+                except Exception:
+                    out["github_login"] = ""
+        else:
+            out["errors"].append(f"GitHub API 返回 HTTP {rg.status_code}")
+    except Exception as e:
+        out["errors"].append(f"GitHub API 不可达: {type(e).__name__}: {str(e)[:120]}")
+
+    out["ok"] = (not out["errors"]) and bool(out["egress_ip"]) and out["github_code"] == 200
+    return out
+
 def _gh_account_backoff_remaining(acc_id: str) -> float:
     st = _gh_state_for(acc_id)
     with _gh_state_lock:
@@ -2426,6 +2485,29 @@ def api_gh_account_setup_secrets(account_id):
             "RELAY_API_KEY": _mask_secret(values["RELAY_API_KEY"]),
         },
     })
+
+
+@app.route("/api/gh-accounts/<account_id>/test-proxy", methods=["POST"])
+def api_gh_account_test_proxy(account_id):
+    """测试该账号配置的代理（或直连）连通性：出口 IP/延迟 + 经该代理访问 GitHub API。"""
+    acc = next((a for a in _gh_accounts_raw() if str(a.get("id")) == account_id), None)
+    if not acc:
+        return jsonify({"ok": False, "error": "账号不存在"}), 404
+    out = _gh_check_proxy(acc.get("proxy", ""), acc.get("token", ""))
+    out["account"] = acc.get("name") or acc.get("owner")
+    return jsonify(out)
+
+
+@app.route("/api/gh-proxy-check", methods=["POST"])
+def api_gh_proxy_check():
+    """测试表单中尚未保存的代理字符串（不带 token，只验证代理本身是否通）。"""
+    data = request.get_json(silent=True) or {}
+    proxy = str(data.get("proxy") or "").strip()
+    if proxy and "***" in proxy:
+        return jsonify({"ok": False, "error": "代理含掩码 ***，请填写完整代理地址（或保存后用账号行的“测试代理”）"}), 400
+    if proxy and not re.match(r"^(socks5h?|socks4a?|https?)://", proxy, re.I):
+        return jsonify({"ok": False, "error": "代理需以 socks5h:// / socks5:// / http:// / https:// 开头"}), 400
+    return jsonify(_gh_check_proxy(proxy, ""))
 
 
 @app.route("/api/gh-accounts/<account_id>/dispatch", methods=["POST"])
@@ -3158,7 +3240,7 @@ th{background:#252836;color:#8b8dff}
 .cfg-row textarea{min-height:60px;resize:vertical;font-family:monospace}
 .cfg-row .hint{font-size:11px;color:#666;min-width:240px;padding-top:2px}
 /* Toggle switch */
-.toggle{position:relative;width:44px;height:22px;background:#333;border-radius:11px;cursor:pointer;flex-shrink:0;transition:background .3s}
+.toggle{display:inline-block;vertical-align:middle;position:relative;width:44px;height:22px;background:#333;border-radius:11px;cursor:pointer;flex-shrink:0;transition:background .3s;margin-left:6px}
 .toggle.on{background:#16a34a}
 .toggle::after{content:'';position:absolute;top:2px;left:2px;width:18px;height:18px;background:#fff;border-radius:50%;transition:left .3s}
 .toggle.on::after{left:24px}
@@ -3198,8 +3280,8 @@ th{background:#252836;color:#8b8dff}
     仅当全部 HF Worker 槽位满载且待处理任务数超过阈值时，中继才会用 GitHub 账号池补足并发；<b>每个账号可单独配置 Token 与代理</b>，可随时启停 / 编辑 / 删除。
     使用前请让备用 GitHub 账号 fork 主仓库（包含 <code>gh-worker.yml</code>），并在该 fork 的 Settings → Secrets 中配置 <code>POSTGRES_DSN</code> / <code>VPS_RELAY_URL</code> / <code>RELAY_API_KEY</code>。
   </div>
-  <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:10px;font-size:13px">
-    <span>启用 GitHub 扩容 <span class="toggle" id="cfg-gh-enabled" onclick="toggleSwitch(this)"></span></span>
+  <div style="display:flex;flex-wrap:wrap;gap:16px 22px;align-items:center;margin-bottom:10px;font-size:13px">
+    <span style="display:inline-flex;align-items:center;gap:8px;white-space:nowrap;line-height:22px">启用 GitHub 扩容<span class="toggle" id="cfg-gh-enabled" onclick="toggleSwitch(this)"></span></span>
     <span>排队阈值 <input type="number" id="cfg-gh-threshold" min="0" max="1000" style="width:64px;background:#0f1117;color:#eee;border:1px solid #2a2d39;border-radius:4px;padding:4px 6px"> 个</span>
     <span>全局最大并发 <input type="number" id="cfg-gh-max" min="0" max="20" style="width:64px;background:#0f1117;color:#eee;border:1px solid #2a2d39;border-radius:4px;padding:4px 6px"> 个</span>
     <span>状态轮询 <input type="number" id="cfg-gh-poll" min="10" max="300" style="width:64px;background:#0f1117;color:#eee;border:1px solid #2a2d39;border-radius:4px;padding:4px 6px"> 秒</span>
@@ -3218,7 +3300,7 @@ th{background:#252836;color:#8b8dff}
     <div class="cfg-row"><label>工作流文件</label><input id="gh-f-workflow" value="gh-worker.yml"></div>
     <div class="cfg-row"><label>分支 ref</label><input id="gh-f-ref" value="main"></div>
     <div class="cfg-row"><label>Token（PAT）</label><input id="gh-f-token" type="password" placeholder="ghp_... 或 github_pat_..."></div>
-    <div class="cfg-row"><label>独立代理（可留空 = 直连）</label><input id="gh-f-proxy" placeholder="socks5h://user:pass@ip:port 或 http://ip:port"></div>
+    <div class="cfg-row"><label>独立代理（可留空 = 直连）</label><input id="gh-f-proxy" placeholder="socks5h://user:pass@ip:port 或 http://ip:port"><button type="button" onclick="ghTestFormProxy()" style="margin-left:8px">测试代理</button><span id="gh-proxy-msg" style="font-size:12px;color:#9ca3af;margin-left:8px"></span></div>
     <div class="cfg-row"><label>该账号最大并发数</label><input id="gh-f-max" type="number" min="1" max="10" value="1"></div>
     <div class="cfg-row"><label>备注</label><input id="gh-f-note"></div>
     <div style="margin-top:10px">
@@ -3599,6 +3681,7 @@ function renderGh(gh){
           <button onclick="ghToggle('${a.id}')">${a.enabled ? '停用' : '启用'}</button>
           <button onclick="openGhForm('${a.id}')">编辑</button>
           <button onclick="ghTest('${a.id}')">测试</button>
+          <button onclick="ghTestProxy('${a.id}')">测试代理</button>
           <button onclick="ghSetupSecrets('${a.id}')">配置Secrets</button>
           <button onclick="ghDispatch('${a.id}')">手动派发</button>
           <button class="danger" onclick="ghDelete('${a.id}')">删除</button>
@@ -3641,6 +3724,7 @@ function openGhForm(id){
   document.getElementById('gh-f-max').value = acc.max_concurrent || 1;
   document.getElementById('gh-f-note').value = acc.note || '';
   document.getElementById('gh-form-msg').textContent = '';
+  var pm = document.getElementById('gh-proxy-msg'); if(pm) pm.textContent = '';
   document.getElementById('gh-form').style.display = 'block';
 }
 function closeGhForm(){
@@ -3708,6 +3792,42 @@ async function ghTest(id){
     }
     loadStatus();
   }catch(e){ alert('❌ 请求失败: ' + e.message); }
+}
+async function ghTestProxy(id){
+  var btn = event && event.target;
+  if(btn){ btn.disabled = true; btn.textContent = '测试中…'; }
+  try{
+    const r = await fetch(API + '/gh-accounts/' + id + '/test-proxy', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const d = await r.json();
+    if(d.ok){
+      alert('✅ 代理连通\n方式: ' + (d.mode === 'proxy' ? '代理 ' + (d.proxy_masked || '') : '直连（未配置代理）') + '\n出口 IP: ' + (d.egress_ip || '-') + '\n耗时: ' + (d.latency_ms != null ? d.latency_ms + ' ms' : '-') + '\nGitHub API: HTTP ' + d.github_code + (d.github_login ? '，账号 ' + d.github_login : ''));
+    } else {
+      alert('❌ 代理测试失败（' + (d.proxy_masked || '直连') + '）:\n' + (d.errors || [d.error || '未知错误']).join('\n'));
+    }
+  }catch(e){ alert('❌ 请求失败: ' + e.message); }
+  finally{ if(btn){ btn.disabled = false; btn.textContent = '测试代理'; } }
+}
+async function ghTestFormProxy(){
+  const raw = document.getElementById('gh-f-proxy').value.trim();
+  const msg = document.getElementById('gh-proxy-msg');
+  msg.style.color = '#9ca3af'; msg.textContent = '测试中…';
+  try{
+    var url, body;
+    if(ghEditingId && (raw === '' || raw.indexOf('***') >= 0)){
+      url = API + '/gh-accounts/' + ghEditingId + '/test-proxy'; body = {};
+    } else {
+      url = API + '/gh-proxy-check'; body = { proxy: raw };
+    }
+    const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    const d = await r.json();
+    if(d.ok){
+      msg.style.color = '#4ade80';
+      msg.textContent = '✅ ' + (d.mode === 'proxy' ? '代理通' : '直连通') + ' · 出口 ' + (d.egress_ip || '-') + ' · ' + (d.latency_ms != null ? d.latency_ms + 'ms' : '-');
+    } else {
+      msg.style.color = '#f87171';
+      msg.textContent = '❌ ' + (d.error || (d.errors || []).join('；') || '不通');
+    }
+  }catch(e){ msg.style.color = '#f87171'; msg.textContent = '❌ ' + e.message; }
 }
 async function ghSetupSecrets(id){
   if(!confirm('将用该账号 Token 自动向仓库写入 POSTGRES_DSN / VPS_RELAY_URL / RELAY_API_KEY 三个 Secrets（需 Token 具备 Secrets: Read and write）。继续？')) return;

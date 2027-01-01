@@ -195,3 +195,62 @@ def test_setup_secrets_endpoint_encrypts_and_verifies(relay):
     assert decrypted["RELAY_API_KEY"] == "k" * 64
     assert data["values"]["RELAY_API_KEY"] != "k" * 64  # 返回值已脱敏
     assert "pw123" not in data["values"]["POSTGRES_DSN"]
+
+
+def test_proxy_check_success_and_failure(relay, monkeypatch):
+    class _Resp:
+        def __init__(self, code, payload):
+            self.status_code = code
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, **kw):
+        if "ipify" in url:
+            return _Resp(200, {"ip": "203.0.113.9"})
+        return _Resp(200, {"login": "altuser1"})
+
+    monkeypatch.setattr(relay.requests, "get", fake_get)
+    out = relay._gh_check_proxy("socks5h://u:p@1.2.3.4:1080", "ghp_x")
+    assert out["ok"] is True
+    assert out["mode"] == "proxy"
+    assert out["egress_ip"] == "203.0.113.9"
+    assert "p@1.2.3.4" not in out["proxy_masked"] and "1.2.3.4:1080" in out["proxy_masked"]
+    assert out["github_login"] == "altuser1"
+    assert out["latency_ms"] is not None
+
+    def boom(url, **kw):
+        raise RuntimeError("proxy refused")
+
+    monkeypatch.setattr(relay.requests, "get", boom)
+    bad = relay._gh_check_proxy("socks5h://u:p@1.2.3.4:1080", "")
+    assert bad["ok"] is False and bad["errors"] and "proxy refused" in bad["errors"][0]
+
+    direct = relay._gh_check_proxy("", "")
+    assert direct["ok"] is False and direct["mode"] == "direct"
+
+
+def test_proxy_check_routes(relay, monkeypatch):
+    monkeypatch.setattr(relay, "_gh_check_proxy", lambda proxy, token="", timeout=10: {
+        "ok": True, "mode": "proxy" if proxy else "direct", "proxy_masked": relay._mask_proxy(proxy),
+        "egress_ip": "203.0.113.9", "latency_ms": 12, "github_code": 200, "github_login": "", "errors": [],
+    })
+    client = relay.app.test_client()
+    H = {"X-Relay-Key": "k" * 64}
+    r = client.post("/api/gh-proxy-check", headers=H, json={"proxy": "socks5h://u:p@1.2.3.4:1080"})
+    assert r.status_code == 200 and r.get_json()["ok"] is True
+    r = client.post("/api/gh-proxy-check", headers=H, json={"proxy": "socks5h://***@1.2.3.4:1080"})
+    assert r.get_json()["ok"] is False and "掩码" in r.get_json()["error"]
+    r = client.post("/api/gh-proxy-check", headers=H, json={"proxy": "ftp://1.2.3.4"})
+    assert r.get_json()["ok"] is False
+
+    saved = relay._gh_accounts_raw()
+    relay._set_cfg("gh_accounts", [_acc(relay, id="px1")])
+    try:
+        r = client.post("/api/gh-accounts/px1/test-proxy", headers=H, json={})
+        d = r.get_json()
+        assert d["ok"] is True and d["account"] == "acc1"
+    finally:
+        relay._set_cfg("gh_accounts", saved)
