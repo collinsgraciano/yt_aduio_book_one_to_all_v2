@@ -2290,7 +2290,27 @@ def api_gh_account_test(account_id):
     if code == 200 and isinstance(data, dict):
         out["workflow"] = {"name": data.get("name"), "path": data.get("path"), "state": data.get("state")}
     else:
-        out["errors"].append(f"工作流 {workflow} 未找到或 Actions 未启用: {err or 'HTTP ' + str(code)}")
+        # 区分两种 404：fork 未启用 Actions（工作流列表为空） vs 文件不存在（fork 太旧需 Sync）
+        wcode, wdata, _werr = _gh_http(
+            acc, "GET", f"/repos/{owner}/{repo}/actions/workflows?per_page=100", timeout=20
+        )
+        if code == 404 and wcode == 200 and isinstance(wdata, dict):
+            registered = [str(w.get("path") or w.get("name") or "") for w in (wdata.get("workflows") or [])]
+            total = int(wdata.get("total_count") or len(registered))
+            if total == 0:
+                out["errors"].append(
+                    "该仓库尚未启用 GitHub Actions（fork 默认禁用）：请用该账号打开 "
+                    f"https://github.com/{owner}/{repo}/actions 点“I understand my workflows, go ahead and enable them”后重试"
+                )
+            elif not any(wf in rp for rp in registered for wf in (workflow,)):
+                out["errors"].append(
+                    f"工作流文件 {workflow} 不在该仓库默认分支（fork 早于该文件）：请到 "
+                    f"https://github.com/{owner}/{repo} 点 Sync fork → Update branch 后重试"
+                )
+            else:
+                out["errors"].append(f"工作流 {workflow} 获取失败: {err or 'HTTP ' + str(code)}")
+        else:
+            out["errors"].append(f"工作流 {workflow} 未找到或 Actions 未启用: {err or 'HTTP ' + str(code)}")
 
     out["ok"] = not out["errors"]
     st = _gh_state_for(account_id)
