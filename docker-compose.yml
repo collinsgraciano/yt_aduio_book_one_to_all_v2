@@ -102,6 +102,9 @@ services:
       - CLEANUP_INTERVAL=600
       - AUTO_START_SCHEDULER=1
       - RELAY_CONFIG_FILE=/data/relay_config.json
+      # 自动写入 fork Secrets 时使用的公网地址（容器内 POSTGRES_DSN 指向 postgres 主机，需替换）
+      - RELAY_PUBLIC_HOST=${RELAY_PUBLIC_HOST:-202.93.4.34}
+      - RELAY_PUBLIC_URL=${RELAY_PUBLIC_URL:-http://202.93.4.34:38080}
     volumes:
       - relay-data:/data
     ports:

@@ -143,3 +143,55 @@ def test_dispatch_failure_marks_backoff(relay):
     st = relay._gh_state["accounts"]["ccc3"]
     assert "422" in st["last_error"] and "dispatch" in st["last_error"].lower() or "422" in st["last_error"]
     assert relay._gh_account_backoff_remaining("ccc3") > 0
+
+
+def test_secret_values_and_dsn_masking(relay):
+    relay.POSTGRES_DSN = "postgresql://audiobook_app:pw123@postgres:5432/audiobook"
+    vals = relay._gh_secret_values()
+    assert vals["POSTGRES_DSN"] == "postgresql://audiobook_app:pw123@202.93.4.34:5432/audiobook"
+    assert vals["VPS_RELAY_URL"] == "http://202.93.4.34:38080"
+    assert vals["RELAY_API_KEY"] == "k" * 64
+    masked = relay._gh_mask_dsn(vals["POSTGRES_DSN"])
+    assert "pw123" not in masked and "202.93.4.34:5432" in masked
+
+
+def test_setup_secrets_endpoint_encrypts_and_verifies(relay):
+    from nacl import public as nacl_public
+    import base64 as b64
+
+    priv = nacl_public.PrivateKey.generate()
+    pub_b64 = b64.b64encode(bytes(priv.public_key)).decode()
+    calls = []
+    decrypted = {}
+
+    def fake_http(account, method, path, body=None, timeout=12):
+        calls.append((method, path))
+        if method == "GET" and path.endswith("/secrets/public-key"):
+            return 200, {"key": pub_b64, "key_id": "42"}, ""
+        if method == "PUT" and "/actions/secrets/" in path:
+            name = path.rsplit("/", 1)[1]
+            enc = b64.b64decode(body["encrypted_value"])
+            decrypted[name] = nacl_public.SealedBox(priv).decrypt(enc).decode()
+            return 201, None, ""
+        if method == "GET" and path.endswith("/secrets?per_page=100"):
+            return 200, {"secrets": [{"name": n} for n in ("POSTGRES_DSN", "VPS_RELAY_URL", "RELAY_API_KEY")]}, ""
+        return 404, None, "not found"
+
+    saved_http = relay._gh_http
+    saved_accs = relay._gh_accounts_raw()
+    relay._gh_http = fake_http
+    relay._set_cfg("gh_accounts", [_acc(relay, id="sec1")])
+    try:
+        client = relay.app.test_client()
+        resp = client.post("/api/gh-accounts/sec1/setup-secrets", headers={"X-Relay-Key": "k" * 64}, json={})
+        data = resp.get_json()
+    finally:
+        relay._gh_http = saved_http
+        relay._set_cfg("gh_accounts", saved_accs)
+
+    assert resp.status_code == 200
+    assert data["ok"] is True
+    assert sorted(decrypted) == ["POSTGRES_DSN", "RELAY_API_KEY", "VPS_RELAY_URL"]
+    assert decrypted["RELAY_API_KEY"] == "k" * 64
+    assert data["values"]["RELAY_API_KEY"] != "k" * 64  # 返回值已脱敏
+    assert "pw123" not in data["values"]["POSTGRES_DSN"]

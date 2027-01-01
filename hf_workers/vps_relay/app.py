@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import hmac
+import base64
 import json
 import time
 import uuid
@@ -1858,6 +1859,38 @@ def _gh_save_accounts(accounts: list[dict]) -> None:
     _save_runtime_config()
 
 
+# 自动写入 fork 仓库的三个 Actions Secret（值由中继自身配置推导，不回显明文）
+_GH_SECRET_NAMES = ("POSTGRES_DSN", "VPS_RELAY_URL", "RELAY_API_KEY")
+_GH_DEFAULT_PUBLIC_HOST = "202.93.4.34"
+
+
+def _gh_secret_values() -> dict:
+    """生成要写入 fork 的 Secret 值：数据库 DSN 把容器内主机名 postgres 换成公网地址。"""
+    host = (os.environ.get("RELAY_PUBLIC_HOST") or _GH_DEFAULT_PUBLIC_HOST).strip()
+    dsn = str(POSTGRES_DSN or "")
+    if "@postgres:" in dsn:
+        dsn = dsn.replace("@postgres:", f"@{host}:", 1)
+    relay_url = (os.environ.get("RELAY_PUBLIC_URL") or "").strip() or f"http://{host}:{WEB_PORT}"
+    return {
+        "POSTGRES_DSN": dsn,
+        "VPS_RELAY_URL": relay_url,
+        "RELAY_API_KEY": str(get_relay_api_key() or ""),
+    }
+
+
+def _gh_mask_dsn(dsn: str) -> str:
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(dsn)
+        if parts.password:
+            host = parts.hostname or ""
+            port = f":{parts.port}" if parts.port else ""
+            return urlunsplit((parts.scheme, f"{parts.username}:***@{host}{port}", parts.path, parts.query, parts.fragment))
+    except Exception:
+        pass
+    return "***"
+
+
 def _gh_repo_meta(account: dict) -> tuple[str, str, str]:
     owner = str(account.get("owner") or "").strip()
     repo = str(account.get("repo") or "").strip()
@@ -2312,6 +2345,22 @@ def api_gh_account_test(account_id):
         else:
             out["errors"].append(f"工作流 {workflow} 未找到或 Actions 未启用: {err or 'HTTP ' + str(code)}")
 
+    scode, sdata, serr = _gh_http(acc, "GET", f"/repos/{owner}/{repo}/actions/secrets?per_page=100", timeout=20)
+    if scode == 200 and isinstance(sdata, dict):
+        names = sorted(str(x.get("name")) for x in (sdata.get("secrets") or []))
+        out["secrets"] = {
+            "readable": True,
+            "present": names,
+            "missing": [n for n in _GH_SECRET_NAMES if n not in names],
+        }
+    else:
+        out["secrets"] = {
+            "readable": False,
+            "error": serr or f"HTTP {scode}",
+            "present": [],
+            "missing": list(_GH_SECRET_NAMES),
+        }
+
     out["ok"] = not out["errors"]
     st = _gh_state_for(account_id)
     with _gh_state_lock:
@@ -2320,6 +2369,63 @@ def api_gh_account_test(account_id):
         else:
             st["last_error"] = "; ".join(out["errors"])[:300]
     return jsonify(out)
+
+
+@app.route("/api/gh-accounts/<account_id>/setup-secrets", methods=["POST"])
+def api_gh_account_setup_secrets(account_id):
+    """用该账号 Token 自动写入 POSTGRES_DSN / VPS_RELAY_URL / RELAY_API_KEY（需 Secrets: Read and write）。"""
+    acc = next((a for a in _gh_accounts_raw() if str(a.get("id")) == account_id), None)
+    if not acc:
+        return jsonify({"ok": False, "error": "账号不存在"}), 404
+    owner, repo, _workflow = _gh_repo_meta(acc)
+    if not owner or not repo:
+        return jsonify({"ok": False, "error": "账号缺少 owner/repo"}), 400
+    values = _gh_secret_values()
+    missing_cfg = [k for k, v in values.items() if not v]
+    if missing_cfg:
+        return jsonify({"ok": False, "error": "中继自身缺少配置，无法生成: " + ", ".join(missing_cfg)}), 500
+    try:
+        from nacl import public as nacl_public
+    except Exception:
+        return jsonify({"ok": False, "error": "中继容器缺少 PyNaCl 依赖，无法加密 Secret"}), 500
+
+    code, keyinfo, err = _gh_http(acc, "GET", f"/repos/{owner}/{repo}/actions/secrets/public-key", timeout=20)
+    if code != 200 or not isinstance(keyinfo, dict) or not keyinfo.get("key"):
+        return jsonify({
+            "ok": False,
+            "error": f"获取仓库公钥失败（Token 需具备 Secrets: Read and write）: {err or 'HTTP ' + str(code)}",
+        }), 502
+    box = nacl_public.SealedBox(nacl_public.PublicKey(base64.b64decode(keyinfo["key"])))
+    results = []
+    for name in _GH_SECRET_NAMES:
+        enc = base64.b64encode(box.encrypt(values[name].encode())).decode()
+        pcode, _pdata, perr = _gh_http(
+            acc, "PUT", f"/repos/{owner}/{repo}/actions/secrets/{name}",
+            {"encrypted_value": enc, "key_id": keyinfo.get("key_id")}, timeout=20,
+        )
+        ok = pcode in (201, 204)
+        results.append({
+            "name": name, "ok": ok, "code": pcode,
+            "error": "" if ok else (perr or f"HTTP {pcode}"),
+        })
+    lcode, lst, _lerr = _gh_http(acc, "GET", f"/repos/{owner}/{repo}/actions/secrets?per_page=100", timeout=20)
+    present = sorted(str(x.get("name")) for x in (lst or {}).get("secrets", [])) if lcode == 200 and isinstance(lst, dict) else []
+    ok = all(r["ok"] for r in results) and all(n in present for n in _GH_SECRET_NAMES)
+    logger.info(
+        "[GH] 账号 %s 自动配置 Secrets: %s",
+        acc.get("name") or owner, [(r["name"], r["code"]) for r in results],
+    )
+    return jsonify({
+        "ok": ok,
+        "results": results,
+        "present": present,
+        "missing": [n for n in _GH_SECRET_NAMES if n not in present],
+        "values": {
+            "POSTGRES_DSN": _gh_mask_dsn(values["POSTGRES_DSN"]),
+            "VPS_RELAY_URL": values["VPS_RELAY_URL"],
+            "RELAY_API_KEY": _mask_secret(values["RELAY_API_KEY"]),
+        },
+    })
 
 
 @app.route("/api/gh-accounts/<account_id>/dispatch", methods=["POST"])
@@ -3493,6 +3599,7 @@ function renderGh(gh){
           <button onclick="ghToggle('${a.id}')">${a.enabled ? '停用' : '启用'}</button>
           <button onclick="openGhForm('${a.id}')">编辑</button>
           <button onclick="ghTest('${a.id}')">测试</button>
+          <button onclick="ghSetupSecrets('${a.id}')">配置Secrets</button>
           <button onclick="ghDispatch('${a.id}')">手动派发</button>
           <button class="danger" onclick="ghDelete('${a.id}')">删除</button>
         </td></tr>`;
@@ -3591,10 +3698,28 @@ async function ghTest(id){
     const d = await r.json();
     if(d.ok){
       const u = d.user || {}; const rp = d.repo || {}; const wf = d.workflow || {};
-      alert('✅ 连接成功；账号: ' + (u.login || '') + '；仓库: ' + (rp.full_name || '') + '（fork=' + rp.fork + '）；工作流: ' + (wf.name || '') + ' [' + (wf.state || '') + ']');
+      var missTxt = (d.secrets && d.secrets.readable && (d.secrets.missing || []).length)
+        ? ('\n\n⚠️ 缺少 Secrets: ' + d.secrets.missing.join('、') + '（可点“配置Secrets”自动补齐）')
+        : ((d.secrets && d.secrets.readable) ? '\n\nSecrets 已齐全' : '\n\n（Token 未开通 Secrets 读取权限，无法检查 Secrets）');
+      alert('✅ 连接成功；账号: ' + (u.login || '') + '；仓库: ' + (rp.full_name || '') + '（fork=' + rp.fork + '）；工作流: ' + (wf.name || '') + ' [' + (wf.state || '') + ']' + missTxt);
     } else {
       const errs = d.errors || [d.error || '未知错误'];
       alert('❌ 测试失败：' + errs.join('；'));
+    }
+    loadStatus();
+  }catch(e){ alert('❌ 请求失败: ' + e.message); }
+}
+async function ghSetupSecrets(id){
+  if(!confirm('将用该账号 Token 自动向仓库写入 POSTGRES_DSN / VPS_RELAY_URL / RELAY_API_KEY 三个 Secrets（需 Token 具备 Secrets: Read and write）。继续？')) return;
+  try{
+    const r = await fetch(API + '/gh-accounts/' + id + '/setup-secrets', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const d = await r.json();
+    if(d.ok){
+      const v = d.values || {};
+      alert('✅ 已写入并校验：' + (d.present || []).join('、') + '\n\nPOSTGRES_DSN: ' + (v.POSTGRES_DSN || '') + '\nVPS_RELAY_URL: ' + (v.VPS_RELAY_URL || '') + '\nRELAY_API_KEY: ' + (v.RELAY_API_KEY || ''));
+    } else {
+      const fails = (d.results || []).filter(function(x){ return !x.ok; }).map(function(x){ return x.name + ': ' + (x.error || x.code); });
+      alert('❌ ' + (d.error || ('写入失败：' + fails.join('；') + ((d.missing || []).length ? '\n缺失: ' + d.missing.join('、') : ''))));
     }
     loadStatus();
   }catch(e){ alert('❌ 请求失败: ' + e.message); }

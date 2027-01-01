@@ -116,6 +116,17 @@ RETURNING job_id;
 5. 点「测试」验证 Token/仓库/工作流联通性 → 启用该账号 → 打开「启用 GitHub 扩容」并保存扩容设置。
 6. 随时可「停用 / 编辑 / 删除」账号；删除后中继立即停止向其派发。
 
+
+### 自动写入 fork 的 Secrets（面板按钮「配置Secrets」）
+
+中继面板账号行的「配置Secrets」按钮会调用 `POST /api/gh-accounts/<id>/setup-secrets`：
+用该账号自己的 Token 取 fork 仓库公钥（libsodium sealed box 加密）→ 依次写入 `POSTGRES_DSN`、`VPS_RELAY_URL`、`RELAY_API_KEY` → 回读列表校验。
+
+- Token 要求：fine-grained PAT 需 `Repository permissions → Secrets: Read and write`（GitHub 文档明确创建/更新仓库 Secret 需 Secrets write）。
+- 写入值由中继自身环境推导：`POSTGRES_DSN` 取容器内 `POSTGRES_DSN` 并把主机 `postgres` 换成 `RELAY_PUBLIC_HOST`（默认 `202.93.4.34`）；`VPS_RELAY_URL` 取 `RELAY_PUBLIC_URL`（默认 `http://202.93.4.34:38080`）；`RELAY_API_KEY` 取 `get_relay_api_key()`。
+- 接口返回值对 Secret 明文做脱敏（DSN 密码、RELAY_API_KEY 只留首尾字符）。
+- `账号测试` 接口同时会列出 Secrets 缺失情况（Token 未开 Secrets 读取权限时显示为"无法检查"）。
+
 ### 安全说明
 
 - 账号 token 与代理密码只保存在 VPS 持久卷 `relay_config.json`（容器内 `/data`）中；面板和接口返回一律脱敏（`ghp_***last4`、`socks5h://***@host:port`）。
