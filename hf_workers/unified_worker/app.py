@@ -390,6 +390,37 @@ def _record_result(job_id: int, status: str, result: dict, error_message: str = 
     return rowcount
 
 
+def _requeue_job(job_id: int, result: dict, error_message: str) -> str:
+    """基础设施瞬态失败：把任务退回 pending（retry_count+1），达到上限才置 failed。返回最终状态（空串=被栅栏丢弃）。"""
+    max_retries = max(1, int(os.environ.get("JOB_MAX_RETRIES", "3") or 3))
+    with _get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """UPDATE public.hf_jobs
+                      SET retry_count = COALESCE(retry_count, 0) + 1,
+                          status = CASE WHEN COALESCE(retry_count, 0) + 1 >= %s THEN 'failed' ELSE 'pending' END,
+                          worker_id = NULL,
+                          claimed_at = NULL,
+                          heartbeat_at = NULL,
+                          finished_at = CASE WHEN COALESCE(retry_count, 0) + 1 >= %s THEN now() ELSE NULL END,
+                          result = %s,
+                          error_message = %s
+                    WHERE job_id = %s
+                      AND status = 'processing'
+                      AND worker_id = %s
+                   RETURNING status""",
+                (
+                    max_retries, max_retries,
+                    Jsonb(result) if result else None,
+                    error_message[:4000] if error_message else "",
+                    job_id, WORKER_ID,
+                ),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return row[0] if row else ""
+
+
 def _heartbeat_loop():
     """定期为正在处理的流水线任务续约 heartbeat_at，避免被中继误判为超时。"""
     while True:
@@ -485,8 +516,48 @@ _config_lock = threading.Lock()
 _CONFIG_CACHE_TTL = 60.0
 
 
+def _pipeline_config_snapshot_path(channel: str) -> str:
+    """渠道配置快照文件路径（用于中继短时不可用时兜底）。"""
+    key = hashlib.sha1(f"{VPS_RELAY_URL}|{channel}".encode("utf-8")).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"pipeline_config_snapshot_{key}.json")
+
+
+def _save_pipeline_config_snapshot(channel: str, config: dict) -> None:
+    path = _pipeline_config_snapshot_path(channel)
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(config, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("[配置] 写入配置快照失败: %s", e)
+
+
+def _load_pipeline_config_snapshot(channel: str) -> dict | None:
+    """读取上次成功拉取的配置快照（优先内存缓存，其次磁盘）。"""
+    with _config_lock:
+        cached = _cached_pipeline_config
+        if cached and cached.get("_channel") == channel:
+            return dict(cached)
+    path = _pipeline_config_snapshot_path(channel)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("_channel") == channel:
+            return data
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _fetch_pipeline_config(channel: str) -> dict:
-    """从 VPS 中继拉取流水线配置。"""
+    """从 VPS 中继拉取流水线配置。
+
+    可靠性设计（中继重启 / 短时不可用时不再带着残缺默认配置开跑）：
+      1. 单次请求失败按 PIPELINE_CONFIG_FETCH_ATTEMPTS 重试（退避 1s/2s）；
+      2. 全部失败时回退到「上次成功配置快照」（标注 _config_stale / CONFIG_DEGRADED，可继续跑但禁做破坏性动作）；
+      3. 连快照都没有时返回带 _config_degraded 标记的最小配置，调用方据此把任务回队重试而不是带着默认值执行。
+    """
     global _cached_pipeline_config, _cached_pipeline_config_ts
     import time as _time
     with _config_lock:
@@ -498,24 +569,71 @@ def _fetch_pipeline_config(channel: str) -> dict:
             return dict(_cached_pipeline_config)
 
     if not VPS_RELAY_URL:
-        return {"POSTGRES_DSN": POSTGRES_DSN, "OUTPUT_ROOT": OUTPUT_ROOT, "YOUTUBE_CHANNEL_NAME": channel}
+        return {
+            "POSTGRES_DSN": POSTGRES_DSN,
+            "OUTPUT_ROOT": OUTPUT_ROOT,
+            "MUSIC_DIR": MUSIC_DIR,
+            "YOUTUBE_CHANNEL_NAME": channel,
+        }
 
-    try:
-        resp = requests.get(f"{VPS_RELAY_URL}/api/pipeline-config", params={"channel": channel}, timeout=15, headers=_relay_headers())
-        resp.raise_for_status()
-        config = resp.json()
-        config["POSTGRES_DSN"] = POSTGRES_DSN
-        config["OUTPUT_ROOT"] = OUTPUT_ROOT
-        config["MUSIC_DIR"] = MUSIC_DIR
-        config["_channel"] = channel
-        with _config_lock:
-            _cached_pipeline_config = config
-            _cached_pipeline_config_ts = _time.monotonic()
-        logger.info("[配置] 流水线配置拉取成功: channel=%s", channel)
-        return dict(config)
-    except Exception as e:
-        logger.error("[配置] 流水线配置拉取失败: %s", e)
-        return {"POSTGRES_DSN": POSTGRES_DSN, "OUTPUT_ROOT": OUTPUT_ROOT, "YOUTUBE_CHANNEL_NAME": channel}
+    attempts = max(1, int(os.environ.get("PIPELINE_CONFIG_FETCH_ATTEMPTS", "3") or 3))
+    backoff_s = max(0.0, float(os.environ.get("PIPELINE_CONFIG_FETCH_BACKOFF_S", "1.0") or 1.0))
+    last_err: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.get(
+                f"{VPS_RELAY_URL}/api/pipeline-config",
+                params={"channel": channel},
+                timeout=10,
+                headers=_relay_headers(),
+            )
+            resp.raise_for_status()
+            config = resp.json()
+            config["POSTGRES_DSN"] = POSTGRES_DSN
+            config["OUTPUT_ROOT"] = OUTPUT_ROOT
+            config["MUSIC_DIR"] = MUSIC_DIR
+            config["_channel"] = channel
+            config["_fetched_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with _config_lock:
+                _cached_pipeline_config = config
+                _cached_pipeline_config_ts = _time.monotonic()
+            _save_pipeline_config_snapshot(channel, config)
+            logger.info("[配置] 流水线配置拉取成功: channel=%s (第 %d 次尝试)", channel, attempt)
+            return dict(config)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if attempt < attempts:
+                wait_s = backoff_s * attempt
+                logger.warning(
+                    "[配置] 流水线配置拉取失败(第 %d/%d 次)，%.1fs 后重试: %s",
+                    attempt, attempts, wait_s, e,
+                )
+                if wait_s > 0:
+                    _time.sleep(wait_s)
+
+    logger.error("[配置] 流水线配置拉取失败（已重试 %d 次）: %s", attempts, last_err)
+    snapshot = _load_pipeline_config_snapshot(channel)
+    if snapshot:
+        snapshot["_config_stale"] = True
+        snapshot["CONFIG_DEGRADED"] = True
+        logger.warning(
+            "[配置] 使用上次成功配置快照继续执行（channel=%s, 快照时间=%s）；已标记 CONFIG_DEGRADED，禁止破坏性动作",
+            channel, snapshot.get("_fetched_at", "unknown"),
+        )
+        return snapshot
+    logger.error(
+        "[配置] 无可用配置快照（channel=%s）：本次任务按基础设施瞬态失败回队重试，不使用残缺默认配置",
+        channel,
+    )
+    return {
+        "POSTGRES_DSN": POSTGRES_DSN,
+        "OUTPUT_ROOT": OUTPUT_ROOT,
+        "MUSIC_DIR": MUSIC_DIR,
+        "YOUTUBE_CHANNEL_NAME": channel,
+        "_channel": channel,
+        "_config_degraded": True,
+        "CONFIG_DEGRADED": True,
+    }
 
 
 def _fetch_test_config(channel: str = "") -> dict:
@@ -781,6 +899,13 @@ def _pipeline_process_one_job(job: dict) -> tuple[str, dict, str]:
     # 2. 拉取配置
     _pipeline_current_progress = f"拉取配置: {book_name}"
     config = _fetch_pipeline_config(channel)
+    if config.get("_config_degraded"):
+        err = "流水线配置拉取失败且无本地快照（基础设施暂不可用），任务回队等待重试"
+        logger.error("[配置] %s job=%s channel=%s", err, job_id, channel)
+        return "requeued", {
+            "book_id": book_id, "book_name": book_name, "success": False,
+            "error": err, "infra": True,
+        }, err
     config["YOUTUBE_CHANNEL_NAME"] = channel
     # PROJECT_FLAG：使用 VPS 中继下发的频道配置值，为空时回退为频道名（与本机 pipeline 一致）
     config.setdefault("PROJECT_FLAG", channel)
@@ -808,8 +933,14 @@ def _pipeline_process_one_job(job: dict) -> tuple[str, dict, str]:
     _pipeline_current_progress = f"初始化 pipeline: {book_name}"
     try:
         _ensure_pipeline_importable()
-        from pipeline.config import apply_runtime_config
+        from pipeline.config import apply_runtime_config, validate_runtime_config
         apply_runtime_config(config)
+        try:
+            validate_runtime_config()
+        except ValueError as ve:
+            err = f"流水线配置校验失败（配置不完整，任务未开始执行）: {ve}"
+            logger.error(err)
+            return "failed", {"book_id": book_id, "book_name": book_name, "success": False, "error": err}, err
     except Exception as e:
         err = f"pipeline 初始化失败: {e}\n{traceback.format_exc()}"
         logger.error(err)
@@ -933,16 +1064,27 @@ def _pipeline_process_job_wrapper(job: dict):
             if error_message:
                 result.setdefault("error", error_message[:4000])
 
-        try:
-            written = _record_result(job_id, status, result, error_message)
-            if not written:
-                logger.warning("[完成] 结果被栅栏丢弃（任务已不归属本 Worker 或状态已变更）: job=%s status=%s", job_id, status)
-        except Exception as e:
-            logger.error("写回结果失败: %s", e)
+        if status == "requeued":
+            # 基础设施瞬态失败（配置拉取失败且无快照）：回队重试，不进业绩统计、不回调中继
+            try:
+                final_status = _requeue_job(job_id, result, error_message)
+                logger.warning(
+                    "[完成] 任务因基础设施瞬态失败回队: job=%s 新状态=%s（retry_count+1，上限见 JOB_MAX_RETRIES）",
+                    job_id, final_status or "栅栏丢弃",
+                )
+            except Exception as e:
+                logger.error("回队写库失败（将由中继心跳超时兜底）: %s", e)
+        else:
+            try:
+                written = _record_result(job_id, status, result, error_message)
+                if not written:
+                    logger.warning("[完成] 结果被栅栏丢弃（任务已不归属本 Worker 或状态已变更）: job=%s status=%s", job_id, status)
+            except Exception as e:
+                logger.error("写回结果失败: %s", e)
 
-        # 回调中继：中继侧同样带栅栏写库（仅作 DB 写失败时的兜底）+ 更新 Worker 统计 + PROJECT_FLAG 安全网
-        _notify_vps(job_id, status, result, error_message, duration)
-        _update_worker_stats("pipeline", status == "done", duration)
+            # 回调中继：中继侧同样带栅栏写库（仅作 DB 写失败时的兜底）+ 更新 Worker 统计 + PROJECT_FLAG 安全网
+            _notify_vps(job_id, status, result, error_message, duration)
+            _update_worker_stats("pipeline", status == "done", duration)
 
         if book_dir:
             _cleanup_book_dir(book_dir)

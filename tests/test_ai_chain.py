@@ -381,13 +381,23 @@ def test_image_chain_all_entries_unknown_returns_failure_without_raising(monkeyp
 
 
 def test_image_empty_chain_falls_back_to_legacy_default(monkeypatch):
-    """未配置生图链时沿用旧字段（兼容旧部署），模型为空则回落默认 gpt-image-2.6。"""
-    _configure(monkeypatch, providers=TWO_PROVIDERS, image_chain="")
+    """未配置生图链但旧字段有 key 时沿用旧字段（兼容旧部署），模型为空则回落默认 gpt-image-2.6。"""
+    _configure(monkeypatch, providers=TWO_PROVIDERS, image_chain="", AI_API_KEY="sk-legacy")
     entries, problems = ai_providers.resolve_entries("image")
     assert problems == []
     assert [(e.provider, e.model, e.legacy) for e in entries] == [
         ("default", "gpt-image-2.6", True)
     ]
+
+
+def test_legacy_without_api_key_reports_no_channel(monkeypatch):
+    """旧字段 AI_API_KEY 为空且未配置链时，明确判定“没有可用通道”，不再产出必然 401 的默认链。"""
+    _configure(monkeypatch, providers=TWO_PROVIDERS, text_chain="", image_chain="", AI_API_KEY="")
+    entries, problems = ai_providers.resolve_entries("text")
+    assert entries == []
+    assert problems and "AI_API_KEY" in problems[0]
+    entries2, problems2 = ai_providers.resolve_entries("image")
+    assert entries2 == [] and problems2
 
 
 # ---------------------------------------------------------------------------

@@ -48,7 +48,7 @@ from .audio import (
 )
 
 # MIN_BOOK_DURATION_SECONDS — 从 config 读取（原文件行 1172 硬编码 30*60）
-MIN_BOOK_DURATION_SECONDS = int(getattr(cfg, "MIN_BOOK_DURATION_SECONDS", 1800) or 1800)
+MIN_BOOK_DURATION_SECONDS = int(getattr(cfg, "MIN_BOOK_DURATION_SECONDS", 1200) or 1200)
 
 
 class SplitStatePersistenceError(RuntimeError):

@@ -327,3 +327,10 @@ def test_dispatch_skips_accounts_without_secrets(relay, monkeypatch):
     assert acc_after["secrets_ready"] is False
 
     relay._set_cfg("gh_accounts", saved)
+
+
+def test_relay_callback_ignores_non_terminal_status(relay):
+    """Worker 把任务回队（requeued）后回调中继：中继不得把非终态写成 hf_jobs.status。"""
+    H = {"X-Relay-Key": "k" * 64}
+    r = relay.app.test_client().post("/api/callback", headers=H, json={"job_id": 1, "status": "requeued", "worker_id": "w1"})
+    assert r.status_code == 200 and r.get_json().get("ignored") is True

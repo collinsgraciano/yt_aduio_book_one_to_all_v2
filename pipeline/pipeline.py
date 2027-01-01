@@ -1627,7 +1627,14 @@ def reconcile_split_part_upload_states(result, state, split_plan, book_name, cat
 # 跳过长音频 & 最终化（原文件行 7852-7877 / 2870-2971 / 8012-8044）
 # ---------------------------------------------------------------------------
 def skip_and_delete_short_book(book_record, result, book_name):
-    min_duration = int(getattr(cfg, "MIN_BOOK_DURATION_SECONDS", 1800) or 1800)
+    if bool(getattr(cfg, "CONFIG_DEGRADED", False)):
+        # 配置为降级/快照状态时，时长阈值等参数可能与线上不一致，禁止据此删除书籍
+        result.error = (
+            "配置处于降级/缓存快照状态（CONFIG_DEGRADED），禁止执行“时长不足跳过并删除书籍”操作；请稍后重试"
+        )
+        log.error("[%s] %s", book_name, result.error)
+        return result
+    min_duration = int(getattr(cfg, "MIN_BOOK_DURATION_SECONDS", 1200) or 1200)
     duration_text = format_seconds_hhmmss(getattr(result, "estimated_total_duration_seconds", 0))
     short_reason = (
         f"预估总时长 {duration_text} 小于 {format_seconds_hhmmss(min_duration)}，"

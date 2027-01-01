@@ -1521,6 +1521,10 @@ def result_callback():
 
     if not job_id:
         return jsonify({"ok": False, "error": "缺少 job_id"}), 400
+    if status not in ("done", "failed"):
+        # Worker 已直接把任务回队（pending），状态由 Worker 写库为权威，这里不做终态写入
+        logger.info("[回调] job=%s status=%s 非终态，忽略", job_id, status)
+        return jsonify({"ok": True, "ignored": True})
 
     try:
         # 更新 hf_jobs —— 栅栏写：仅当任务仍处于 processing 且归属该 Worker 时才写。

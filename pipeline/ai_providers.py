@@ -326,6 +326,11 @@ def resolve_entries(kind: str, cfg_module=None) -> tuple[list[ChainEntry], list[
     base_url = str(getattr(cfg_module, "AI_API_BASE_URL", "") or "").strip().rstrip("/")
     base_url = base_url or DEFAULT_LEGACY_BASE_URL
     api_key = str(getattr(cfg_module, "AI_API_KEY", "") or "").strip()
+    if not api_key:
+        # 旧字段无 key 时构造出的 legacy 链（指向默认 base_url）只会得到 401，直接判定为不可用更直观
+        return [], [
+            f"AI_API_KEY 为空且 {chain_key} 未配置：没有可用的 AI 通道（请配置 AI_PROVIDERS + {chain_key}）"
+        ]
     if kind == "image":
         raw_models = [getattr(cfg_module, "AI_IMAGE_MODEL", "") or DEFAULT_LEGACY_IMAGE_MODEL]
     else:
