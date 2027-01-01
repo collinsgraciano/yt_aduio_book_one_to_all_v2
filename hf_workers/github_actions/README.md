@@ -72,3 +72,17 @@ RETURNING job_id;
 5. **磁盘**：实测 `ubuntu-latest` 空闲 84 GB（文档标注 14 GB SSD 为最低规格），2 章解读类短书无压力。
 6. **公开日志**：公开仓库的 Actions 日志任何人可见，已做脱敏，但整合前仍需审计一遍 pipeline 输出。
 7. **续跑**：进程被杀会丢失本地中间文件，依赖 DB `book_processing_states` 续跑（会重做部分下载/降噪）。
+
+## 实测结果（2027-01-01，test_RandomFun 频道）
+
+| 项目 | 结果 |
+|---|---|
+| dry-run 工作流 run `53081045322` | 成功，全流程 53 秒（含 checkout / apt / pip / BGM 163 MB 下载） |
+| 真实任务 job `#1426`（书籍 `30014030`《白夜行（解读）》，2 章） | **done**，认领→完成 **55 秒**；runner 全程 1 分 43 秒 |
+| 产出 | 上传成功 `https://youtu.be/TGboRDuatfU`（定时公开 `2027-01-02T03:23:43Z`，31.12 MB，单分片） |
+| 书状态 | `books.status = 彩窗书馆,test_RandomFun`（test 频道标记已写入） |
+| 隔离性 | 线上 `tg_cache_pipeline` 队列无任何变化；POC 记录在独立 `job_type` 下 |
+| 日志脱敏 | 成功运行日志全文扫描，无代理密码 / DB 密码 / RELAY_API_KEY 泄露 |
+| 首次踩坑 | `pipeline` 包 import 时固定使用 `/data/output/.deepfilter`，Actions runner 默认不可写 → 已在脚本中自动 `sudo` 建目录并下载二进制解决 |
+
+注：`hf_worker_stats` 中每次任务会记 2 次（Worker 侧 + 中继回调侧各 1 次），这是现有 HF Worker 同样存在的统计口径，与 Actions 无关。
