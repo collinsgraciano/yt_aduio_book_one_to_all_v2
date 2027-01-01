@@ -2148,6 +2148,54 @@ def _gh_dispatch_run(account: dict, job_id: str = "0", job_type: str = "tg_cache
     return False, msg
 
 
+
+def _gh_persist_secrets_ready(acc_id: str, ready) -> None:
+    accounts = _gh_accounts_raw()
+    changed = False
+    for a in accounts:
+        if str(a.get("id")) == acc_id and a.get("secrets_ready") != ready:
+            a["secrets_ready"] = ready
+            changed = True
+    if changed:
+        _gh_save_accounts(accounts)
+
+
+def _gh_account_secrets_ok(acc: dict) -> bool:
+    """派发闸门：Secrets 未确认齐全的账号不接单。
+
+    True 直接放行；False 直接拒绝；None（尚未检查）做一次只读探测（300s 节流），
+    探测结果会回写账号配置；无 Secrets 读权限时放行（无法判断，不阻塞已有账号）。
+    """
+    ready = acc.get("secrets_ready")
+    if ready is True:
+        return True
+    if ready is False:
+        return False
+    acc_id = str(acc.get("id") or "")
+    st = _gh_state_for(acc_id)
+    now = time.time()
+    with _gh_state_lock:
+        last_ts = float(st.get("secrets_checked_ts", 0.0) or 0.0)
+        if now - last_ts < 300:
+            cached = st.get("secrets_checked")
+            return cached is not False
+        st["secrets_checked_ts"] = now
+    probe = _gh_probe_secrets_readonly(acc)
+    with _gh_state_lock:
+        st["secrets_checked"] = probe
+    if probe is True:
+        _gh_persist_secrets_ready(acc_id, True)
+        return True
+    if probe is False:
+        _gh_persist_secrets_ready(acc_id, False)
+        logger.warning(
+            "[调度][GH] 账号 %s Secrets 不齐全，跳过派发（请在面板点“配置Secrets”）",
+            acc.get("name") or acc.get("owner"),
+        )
+        return False
+    return True
+
+
 def _gh_dispatch_for_backlog(pending: int) -> int:
     """HF 满载且排队超过阈值时，用 GitHub 账号池补足溢出并发。返回本次派发数。"""
     if not _cfg("gh_enabled", False):
@@ -2157,6 +2205,8 @@ def _gh_dispatch_for_backlog(pending: int) -> int:
     if max_conc <= 0 or pending <= threshold:
         return 0
     accounts = [a for a in _gh_accounts_raw() if a.get("enabled", True)]
+    # Secrets 未确认齐全的账号不接单（新账号默认停用，且保存时会自动写入 Secrets）
+    accounts = [a for a in accounts if _gh_account_secrets_ok(a)]
     if not accounts:
         return 0
     _gh_poll_all()
@@ -2244,7 +2294,8 @@ def _gh_build_account(data: dict, existing: dict | None, is_create: bool) -> tup
             enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
         enabled = bool(enabled)
     else:
-        enabled = bool(base.get("enabled", True))
+        # 新建账号默认停用：Secrets 未确认前不应接单，避免派发出去必然失败
+        enabled = bool(base.get("enabled", False if is_create else True))
 
     note = str(data.get("note", base.get("note", "")) or "").strip()[:200]
     acc = {
@@ -2259,6 +2310,8 @@ def _gh_build_account(data: dict, existing: dict | None, is_create: bool) -> tup
         "max_concurrent": max_conc,
         "enabled": enabled,
         "note": note,
+        # True=Secrets 已确认齐全 / False=缺失或写入失败 / None=尚未检查
+        "secrets_ready": base.get("secrets_ready"),
     }
     return acc, ""
 
@@ -2317,10 +2370,20 @@ def api_gh_accounts():
     if err:
         return jsonify({"ok": False, "error": err}), 400
     accounts = _gh_accounts_raw()
+    secrets_res = None
+    if data.get("auto_secrets", True):
+        secrets_res = _gh_setup_secrets_for(acc)
+        acc["secrets_ready"] = bool(secrets_res.get("ok"))
+        if not secrets_res.get("ok") and acc.get("enabled"):
+            acc["enabled"] = False
+            secrets_res["forced_disabled"] = True
     accounts.append(acc)
     _gh_save_accounts(accounts)
-    logger.info("[GH] 新增账号: %s (%s/%s)", acc["name"], acc["owner"], acc["repo"])
-    return jsonify({"ok": True, "account": _gh_account_public(acc)})
+    logger.info(
+        "[GH] 新增账号: %s (%s/%s), enabled=%s, secrets_ready=%s",
+        acc["name"], acc["owner"], acc["repo"], acc["enabled"], acc.get("secrets_ready"),
+    )
+    return jsonify({"ok": True, "account": _gh_account_public(acc), "secrets": secrets_res})
 
 
 @app.route("/api/gh-accounts/<account_id>", methods=["POST", "PUT", "DELETE"])
@@ -2341,12 +2404,22 @@ def api_gh_account_detail(account_id):
     acc, err = _gh_build_account(data, accounts[idx], is_create=False)
     if err:
         return jsonify({"ok": False, "error": err}), 400
+    secrets_res = None
+    if data.get("auto_secrets", True):
+        secrets_res = _gh_setup_secrets_for(acc)
+        acc["secrets_ready"] = bool(secrets_res.get("ok"))
+        if not secrets_res.get("ok") and acc.get("enabled"):
+            acc["enabled"] = False
+            secrets_res["forced_disabled"] = True
     accounts[idx] = acc
     _gh_save_accounts(accounts)
     with _gh_state_lock:
         _gh_state["accounts"].pop(account_id, None)
-    logger.info("[GH] 更新账号: %s (%s/%s), enabled=%s", acc["name"], acc["owner"], acc["repo"], acc["enabled"])
-    return jsonify({"ok": True, "account": _gh_account_public(acc)})
+    logger.info(
+        "[GH] 更新账号: %s (%s/%s), enabled=%s, secrets_ready=%s",
+        acc["name"], acc["owner"], acc["repo"], acc["enabled"], acc.get("secrets_ready"),
+    )
+    return jsonify({"ok": True, "account": _gh_account_public(acc), "secrets": secrets_res})
 
 
 @app.route("/api/gh-accounts/<account_id>/test", methods=["POST"])
@@ -2420,6 +2493,15 @@ def api_gh_account_test(account_id):
             "missing": list(_GH_SECRET_NAMES),
         }
 
+    if out.get("secrets", {}).get("readable"):
+        accounts = _gh_accounts_raw()
+        for a in accounts:
+            if str(a.get("id")) == account_id:
+                a["secrets_ready"] = not out["secrets"].get("missing")
+                _gh_save_accounts(accounts)
+                out["account_secrets_ready"] = a["secrets_ready"]
+                break
+
     out["ok"] = not out["errors"]
     st = _gh_state_for(account_id)
     with _gh_state_lock:
@@ -2430,30 +2512,26 @@ def api_gh_account_test(account_id):
     return jsonify(out)
 
 
-@app.route("/api/gh-accounts/<account_id>/setup-secrets", methods=["POST"])
-def api_gh_account_setup_secrets(account_id):
-    """用该账号 Token 自动写入 POSTGRES_DSN / VPS_RELAY_URL / RELAY_API_KEY（需 Secrets: Read and write）。"""
-    acc = next((a for a in _gh_accounts_raw() if str(a.get("id")) == account_id), None)
-    if not acc:
-        return jsonify({"ok": False, "error": "账号不存在"}), 404
+def _gh_setup_secrets_for(acc: dict) -> dict:
+    """用该账号 Token 把 POSTGRES_DSN / VPS_RELAY_URL / RELAY_API_KEY 写入其 fork 仓库（需 Secrets: Read and write）。"""
     owner, repo, _workflow = _gh_repo_meta(acc)
     if not owner or not repo:
-        return jsonify({"ok": False, "error": "账号缺少 owner/repo"}), 400
+        return {"ok": False, "error": "账号缺少 owner/repo"}
     values = _gh_secret_values()
     missing_cfg = [k for k, v in values.items() if not v]
     if missing_cfg:
-        return jsonify({"ok": False, "error": "中继自身缺少配置，无法生成: " + ", ".join(missing_cfg)}), 500
+        return {"ok": False, "error": "中继自身缺少配置，无法生成: " + ", ".join(missing_cfg)}
     try:
         from nacl import public as nacl_public
     except Exception:
-        return jsonify({"ok": False, "error": "中继容器缺少 PyNaCl 依赖，无法加密 Secret"}), 500
+        return {"ok": False, "error": "中继容器缺少 PyNaCl 依赖，无法加密 Secret"}
 
     code, keyinfo, err = _gh_http(acc, "GET", f"/repos/{owner}/{repo}/actions/secrets/public-key", timeout=20)
     if code != 200 or not isinstance(keyinfo, dict) or not keyinfo.get("key"):
-        return jsonify({
+        return {
             "ok": False,
             "error": f"获取仓库公钥失败（Token 需具备 Secrets: Read and write）: {err or 'HTTP ' + str(code)}",
-        }), 502
+        }
     box = nacl_public.SealedBox(nacl_public.PublicKey(base64.b64decode(keyinfo["key"])))
     results = []
     for name in _GH_SECRET_NAMES:
@@ -2474,7 +2552,7 @@ def api_gh_account_setup_secrets(account_id):
         "[GH] 账号 %s 自动配置 Secrets: %s",
         acc.get("name") or owner, [(r["name"], r["code"]) for r in results],
     )
-    return jsonify({
+    return {
         "ok": ok,
         "results": results,
         "present": present,
@@ -2484,7 +2562,34 @@ def api_gh_account_setup_secrets(account_id):
             "VPS_RELAY_URL": values["VPS_RELAY_URL"],
             "RELAY_API_KEY": _mask_secret(values["RELAY_API_KEY"]),
         },
-    })
+    }
+
+
+def _gh_probe_secrets_readonly(acc: dict) -> bool | None:
+    """只读探测 Secrets 是否齐全：True 齐全 / False 缺失 / None 无法判断（无 Secrets 读权限）。"""
+    owner, repo, _workflow = _gh_repo_meta(acc)
+    if not owner or not repo:
+        return None
+    code, data, _err = _gh_http(acc, "GET", f"/repos/{owner}/{repo}/actions/secrets?per_page=100", timeout=15)
+    if code != 200 or not isinstance(data, dict):
+        return None
+    names = {str(x.get("name")) for x in (data.get("secrets") or [])}
+    return all(n in names for n in _GH_SECRET_NAMES)
+
+
+@app.route("/api/gh-accounts/<account_id>/setup-secrets", methods=["POST"])
+def api_gh_account_setup_secrets(account_id):
+    """用该账号 Token 自动写入 POSTGRES_DSN / VPS_RELAY_URL / RELAY_API_KEY（需 Secrets: Read and write）。"""
+    accounts = _gh_accounts_raw()
+    idx = next((i for i, a in enumerate(accounts) if str(a.get("id")) == account_id), -1)
+    if idx < 0:
+        return jsonify({"ok": False, "error": "账号不存在"}), 404
+    acc = accounts[idx]
+    payload = _gh_setup_secrets_for(acc)
+    acc["secrets_ready"] = bool(payload.get("ok"))
+    accounts[idx] = acc
+    _gh_save_accounts(accounts)
+    return jsonify(payload)
 
 
 @app.route("/api/gh-accounts/<account_id>/test-proxy", methods=["POST"])
@@ -3302,6 +3407,7 @@ th{background:#252836;color:#8b8dff}
     <div class="cfg-row"><label>Token（PAT）</label><input id="gh-f-token" type="password" placeholder="ghp_... 或 github_pat_..."></div>
     <div class="cfg-row"><label>独立代理（可留空 = 直连）</label><input id="gh-f-proxy" placeholder="socks5h://user:pass@ip:port 或 http://ip:port"><button type="button" onclick="ghTestFormProxy()" style="margin-left:8px">测试代理</button><span id="gh-proxy-msg" style="font-size:12px;color:#9ca3af;margin-left:8px"></span></div>
     <div class="cfg-row"><label>该账号最大并发数</label><input id="gh-f-max" type="number" min="1" max="10" value="1"></div>
+    <div class="cfg-row"><label>保存后启用该账号（Secrets 配置成功后才真正接单）</label><input id="gh-f-enabled" type="checkbox" style="width:auto;transform:scale(1.2);margin-right:6px"></div>
     <div class="cfg-row"><label>备注</label><input id="gh-f-note"></div>
     <div style="margin-top:10px">
       <button class="success" onclick="saveGhAccount()">保存账号</button>
@@ -3669,6 +3775,8 @@ function renderGh(gh){
         : '';
       const note = a.note ? '<br><small style="color:#888">' + escHtml(a.note) + '</small>' : '';
       const disabled = a.enabled ? '' : '<br><small style="color:#888">已停用</small>';
+      const secState = a.secrets_ready === true ? '<br><small style="color:#4ade80">Secrets ✓</small>'
+        : (a.secrets_ready === false ? '<br><small style="color:#f87171">Secrets 未就绪</small>' : '<br><small style="color:#fbbf24">Secrets 未确认</small>');
       return `<tr>
         <td>${escHtml(a.name)}${note}</td>
         <td>${escHtml(a.owner)}/${escHtml(a.repo)}</td>
@@ -3676,7 +3784,7 @@ function renderGh(gh){
         <td style="font-size:11px">${a.proxy_masked ? escHtml(a.proxy_masked) : '直连'}</td>
         <td>${a.max_concurrent}</td>
         <td>${a.in_progress}/${a.max_concurrent}</td>
-        <td>${tokenState}${disabled}${err}</td>
+        <td>${tokenState}${secState}${disabled}${err}</td>
         <td>
           <button onclick="ghToggle('${a.id}')">${a.enabled ? '停用' : '启用'}</button>
           <button onclick="openGhForm('${a.id}')">编辑</button>
@@ -3722,6 +3830,7 @@ function openGhForm(id){
   tok.placeholder = id ? ('留空保持不变（当前 ' + (acc.token_masked || '***') + '）') : 'ghp_... 或 github_pat_...';
   document.getElementById('gh-f-proxy').value = acc.proxy_masked || '';
   document.getElementById('gh-f-max').value = acc.max_concurrent || 1;
+  document.getElementById('gh-f-enabled').checked = id ? !!acc.enabled : false;
   document.getElementById('gh-f-note').value = acc.note || '';
   document.getElementById('gh-form-msg').textContent = '';
   var pm = document.getElementById('gh-proxy-msg'); if(pm) pm.textContent = '';
@@ -3739,6 +3848,8 @@ async function saveGhAccount(){
     workflow: document.getElementById('gh-f-workflow').value.trim(),
     ref: document.getElementById('gh-f-ref').value.trim(),
     max_concurrent: parseInt(document.getElementById('gh-f-max').value, 10) || 1,
+    enabled: document.getElementById('gh-f-enabled').checked,
+    auto_secrets: true,
     note: document.getElementById('gh-f-note').value.trim(),
   };
   const tok = document.getElementById('gh-f-token').value.trim();
@@ -3753,6 +3864,17 @@ async function saveGhAccount(){
       document.getElementById('gh-form-msg').textContent = '❌ ' + (d.error || '保存失败');
       return;
     }
+    if(d.secrets){
+      if(d.secrets.ok){
+        closeGhForm();
+        loadStatus();
+        return;
+      }
+      var fails = (d.secrets.results || []).filter(function(x){ return !x.ok; }).map(function(x){ return x.name + ': ' + (x.error || x.code); });
+      var msg = '⚠️ 账号已保存，但 Secrets 自动写入失败：\\n' + (d.secrets.error || fails.join('；') || '未知错误');
+      if(d.secrets.forced_disabled) msg += '\\n\\n账号已自动保持停用（避免未配好 Secrets 就派发失败）；可在账号行点“配置Secrets”重试。';
+      alert(msg);
+    }
     closeGhForm();
     loadStatus();
   }catch(e){ document.getElementById('gh-form-msg').textContent = '❌ ' + e.message; }
@@ -3760,8 +3882,11 @@ async function saveGhAccount(){
 async function ghToggle(id){
   const a = ghAccountsCache.find(function(x){ return x.id === id; });
   if(!a) return;
+  if(!a.enabled && a.secrets_ready === false){
+    if(!confirm('该账号 Secrets 尚未就绪，启用后也不会接单（派发前会被拦截）。建议先点“配置Secrets”。仍要启用？')) return;
+  }
   try{
-    const r = await fetch(API + '/gh-accounts/' + id, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled: !a.enabled})});
+    const r = await fetch(API + '/gh-accounts/' + id, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled: !a.enabled, auto_secrets: false})});
     const d = await r.json();
     if(!d.ok) alert('操作失败: ' + (d.error || ''));
     loadStatus();

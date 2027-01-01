@@ -42,6 +42,7 @@ def _acc(mod, **kw):
         "max_concurrent": 1,
         "enabled": True,
         "note": "",
+        "secrets_ready": True,
     }
     base.update(kw)
     return base
@@ -54,7 +55,7 @@ def test_account_validation_and_masking(relay):
         None, is_create=True,
     )
     assert err == "" and acc
-    assert acc["workflow"] == "gh-worker.yml" and acc["ref"] == "main" and acc["enabled"] is True
+    assert acc["workflow"] == "gh-worker.yml" and acc["ref"] == "main" and acc["enabled"] is False
     pub = relay._gh_account_public(acc)
     assert pub["token"] == "" and pub["proxy"] == ""
     assert "***" in pub["proxy_masked"] and "pass" not in pub["proxy_masked"]
@@ -254,3 +255,75 @@ def test_proxy_check_routes(relay, monkeypatch):
         assert d["ok"] is True and d["account"] == "acc1"
     finally:
         relay._set_cfg("gh_accounts", saved)
+
+
+def test_new_account_default_disabled_and_auto_secrets_on_save(relay, monkeypatch):
+    from unittest.mock import patch
+
+    client = relay.app.test_client()
+    H = {"X-Relay-Key": "k" * 64}
+    saved_accounts = relay._gh_accounts_raw()
+
+    # 1) 创建：默认停用；保存时自动写 Secrets（成功 → secrets_ready=True，保住 enabled 请求）
+    ok_payload = {"ok": True, "results": [], "present": list(relay._GH_SECRET_NAMES), "missing": [], "values": {}}
+    with patch.object(relay, "_gh_setup_secrets_for", return_value=ok_payload) as m:
+        r = client.post("/api/gh-accounts", headers=H, json={
+            "name": "n1", "owner": "altuser2", "repo": "yt_aduio_book_one_to_all_v2", "token": "github_pat_abcdefgh12345678",
+        })
+        d = r.get_json()
+        assert d["ok"] and d["account"]["enabled"] is False
+        assert d["account"]["secrets_ready"] is True
+        assert d["secrets"]["ok"] is True and m.call_count == 1
+
+    # 2) 创建并显式启用，但 Secrets 写入失败 → 强制停用并标记 forced_disabled
+    bad_payload = {"ok": False, "error": "获取仓库公钥失败（Token 需具备 Secrets: Read and write）: not found"}
+    with patch.object(relay, "_gh_setup_secrets_for", return_value=bad_payload):
+        r = client.post("/api/gh-accounts", headers=H, json={
+            "name": "n2", "owner": "altuser3", "repo": "yt_aduio_book_one_to_all_v2", "token": "github_pat_abcdefgh12345678",
+            "enabled": True,
+        })
+        d = r.get_json()
+        assert d["ok"] is True
+        assert d["account"]["enabled"] is False
+        assert d["account"]["secrets_ready"] is False
+        assert d["secrets"].get("forced_disabled") is True
+
+    # 恢复，避免影响其它测试
+    relay._set_cfg("gh_accounts", saved_accounts)
+
+
+def test_dispatch_skips_accounts_without_secrets(relay, monkeypatch):
+    calls = []
+
+    def fake_http(account, method, path, body=None, timeout=12):
+        calls.append((account.get("name"), method, path))
+        if "secrets" in path:
+            return 200, {"secrets": [{"name": n} for n in ("POSTGRES_DSN",)]}, ""  # 缺另外两个
+        if method == "GET" and "/runs" in path:
+            return 200, {"workflow_runs": []}, ""
+        if method == "POST" and "/dispatches" in path:
+            return 204, None, ""
+        return 404, None, "nf"
+
+    monkeypatch.setattr(relay, "_gh_http", fake_http)
+    relay._gh_state["accounts"].clear()
+    relay._set_cfg("gh_enabled", True)
+    relay._set_cfg("gh_backlog_threshold", 1)
+    relay._set_cfg("gh_max_concurrent", 2)
+    saved = relay._gh_accounts_raw()
+
+    # secrets_ready=False 直接跳过
+    relay._set_cfg("gh_accounts", [_acc(relay, id="s1", name="acc_s1", secrets_ready=False)])
+    assert relay._gh_dispatch_for_backlog(10) == 0
+    assert not [c for c in calls if c[1] == "POST"]
+
+    # secrets_ready=None 且只读探测发现缺 Secrets → 跳过并回写 False
+    calls.clear()
+    relay._gh_state["accounts"].clear()
+    relay._set_cfg("gh_accounts", [_acc(relay, id="s2", name="acc_s2", secrets_ready=None)])
+    assert relay._gh_dispatch_for_backlog(10) == 0
+    assert not [c for c in calls if c[1] == "POST"]
+    acc_after = next(a for a in relay._gh_accounts_raw() if a["id"] == "s2")
+    assert acc_after["secrets_ready"] is False
+
+    relay._set_cfg("gh_accounts", saved)

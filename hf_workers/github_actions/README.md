@@ -127,6 +127,19 @@ RETURNING job_id;
 - 接口返回值对 Secret 明文做脱敏（DSN 密码、RELAY_API_KEY 只留首尾字符）。
 - `账号测试` 接口同时会列出 Secrets 缺失情况（Token 未开 Secrets 读取权限时显示为"无法检查"）。
 
+### 新增账号的默认安全行为（Save 即配置 Secrets）
+
+- **新建账号默认停用**（表单「保存后启用该账号」默认不勾选）；停用状态下不会被派发任务。
+- **保存账号时自动写入 Secrets**：创建/更新接口默认带 `auto_secrets=true`，保存后立即执行 `_gh_setup_secrets_for()`
+  （取公钥 → 加密写 `POSTGRES_DSN`/`VPS_RELAY_URL`/`RELAY_API_KEY` → 回读校验），结果随响应返回；
+  若 Secrets 写入失败且同时请求了启用，账号会被**强制保持停用**并提示。
+- **派发闸门**：账号记录带 `secrets_ready`（`true` 已确认齐全 / `false` 未就绪 / `null` 未检查）。
+  `_gh_dispatch_for_backlog` 只会向 `secrets_ready is True` 的账号派发；`null` 时做一次只读探测（300 秒节流）
+  并回写；探测确认缺失的账号被跳过并记告警日志，避免"没配 Secrets 就派发必然失败"。
+- 账号行「测试」也会在可读时更新 `secrets_ready`；面板状态列显示 `Secrets ✓ / 未就绪 / 未确认`。
+- 面板「启用/停用」切换只改 `enabled`（请求带 `auto_secrets=false`），不会触发 GitHub API 调用；
+  对 `secrets_ready=false` 的账号点启用会二次确认。
+
 ### 安全说明
 
 - 账号 token 与代理密码只保存在 VPS 持久卷 `relay_config.json`（容器内 `/data`）中；面板和接口返回一律脱敏（`ghp_***last4`、`socks5h://***@host:port`）。
