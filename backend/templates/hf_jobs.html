@@ -93,7 +93,7 @@
         <table class="table table-hover align-middle">
             <thead><tr>
                 <th style="width:32px;"><input class="form-check-input" type="checkbox" id="select-all" title="全选当前页" onchange="toggleSelectAll(this)"></th>
-                <th>Job ID</th><th>类型</th><th>书籍ID</th><th>频道</th><th>状态</th><th>Worker</th><th>创建时间</th><th>完成时间</th><th>总耗时</th><th>操作</th>
+                <th>Job ID</th><th>类型</th><th>书籍ID</th><th>频道</th><th>状态</th><th>Worker</th><th>创建时间</th><th>完成时间</th><th title="从 Worker 认领开始处理到完成，不含排队等待">总耗时</th><th>操作</th>
             </tr></thead>
             <tbody id="jobs-tbody"></tbody>
         </table>
@@ -118,7 +118,7 @@
         <li><strong>轨道B（HF外包）</strong>：投递任务到 <code>hf_jobs</code> 队列，VPS 中继调度器自动派发给 HF 流水线 Worker</li>
         <li>HF Worker 不持有任何凭证，所有 TG/YouTube API 调用均通过 VPS 中继代理</li>
         <li>HF Space 冷启动可能需要 30-60 秒</li>
-        <li><strong>总耗时</strong>：任务从创建到完成的时间（处理中任务为创建至今，实时刷新）</li>
+        <li><strong>总耗时</strong>：从 Worker 认领开始处理到任务完成的时间，不含排队等待（待处理任务显示 -，处理中任务为认领至今并实时刷新）</li>
     </ul>
 </div>
 {% endblock %}
@@ -466,7 +466,7 @@ async function loadJobs() {
                 <td><small class="text-muted">${escapeHtml((j.worker_id || '').substring(0, 16))}</small></td>
                 <td><small>${fmtTime(j.created_at)}</small></td>
                 <td><small>${fmtTime(j.finished_at)}</small></td>
-                <td><small class="job-duration" data-start="${escapeHtml(j.created_at || '')}" data-finish="${escapeHtml(j.finished_at || '')}" data-status="${escapeHtml(j.status || '')}">${fmtDuration(j.created_at, j.finished_at, j.status)}</small></td>
+                <td><small class="job-duration" data-start="${escapeHtml(j.claimed_at || '')}" data-finish="${escapeHtml(j.finished_at || '')}" data-status="${escapeHtml(j.status || '')}">${fmtDuration(j.claimed_at, j.finished_at, j.status)}</small></td>
                 <td>
                     <button class="btn btn-outline-danger btn-sm py-0 px-2" title="删除此任务"
                         onclick="event.stopPropagation(); deleteJob(${j.job_id}, '${escapeHtml(j.status || '')}')">
@@ -571,7 +571,7 @@ function buildJobDetailHtml(j) {
         ['创建时间', fmtTime(j.created_at)],
         ['认领时间', fmtTime(j.claimed_at)],
         ['完成时间', fmtTime(j.finished_at)],
-        ['总耗时', fmtDuration(j.created_at, j.finished_at, j.status)],
+        ['总耗时', fmtDuration(j.claimed_at, j.finished_at, j.status)],
     ];
     const left = '<table class="table table-sm mb-0">' + fields.map(([k, v]) =>
         `<tr><td class="text-muted" style="width:110px;white-space:nowrap">${k}</td><td>${v}</td></tr>`).join('') + '</table>';
@@ -614,7 +614,7 @@ function formatSeconds(sec) {
     return out;
 }
 
-// 任务总耗时：创建 → 完成；处理中任务为创建至今；待处理无耗时
+// 任务总耗时：认领（开始处理）→ 完成；处理中任务为认领至今；待处理无耗时
 function fmtDuration(start, end, status) {
     if (!start) return '-';
     const s = new Date(start).getTime();
