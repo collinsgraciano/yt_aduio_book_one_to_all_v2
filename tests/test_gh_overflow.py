@@ -1,0 +1,145 @@
+"""GitHub Actions 混合模式扩容逻辑单测（账号校验/脱敏与溢出派发预算）。"""
+
+import importlib.util
+import pathlib
+import tempfile
+
+import pytest
+
+RELAY_APP = pathlib.Path(__file__).resolve().parents[1] / "hf_workers" / "vps_relay" / "app.py"
+
+
+@pytest.fixture(scope="module")
+def relay():
+    import os
+
+    saved = {k: os.environ.get(k) for k in ("RELAY_CONFIG_FILE", "RELAY_API_KEY")}
+    os.environ["RELAY_CONFIG_FILE"] = str(pathlib.Path(tempfile.mkdtemp()) / "relay_cfg.json")
+    os.environ["RELAY_API_KEY"] = "k" * 64
+    try:
+        spec = importlib.util.spec_from_file_location("vps_relay_gh_overflow_test", RELAY_APP)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    yield mod
+
+
+def _acc(mod, **kw):
+    base = {
+        "id": "a" * 8,
+        "name": "acc1",
+        "owner": "altuser1",
+        "repo": "yt_aduio_book_one_to_all_v2",
+        "workflow": "gh-worker.yml",
+        "ref": "main",
+        "token": "ghp_1234567890abcdef",
+        "proxy": "socks5h://user:pass@1.2.3.4:1080",
+        "max_concurrent": 1,
+        "enabled": True,
+        "note": "",
+    }
+    base.update(kw)
+    return base
+
+
+def test_account_validation_and_masking(relay):
+    acc, err = relay._gh_build_account(
+        {"name": "acc1", "owner": "altuser1", "repo": "yt_aduio_book_one_to_all_v2",
+         "token": "ghp_1234567890abcdef", "proxy": "socks5h://user:pass@1.2.3.4:1080"},
+        None, is_create=True,
+    )
+    assert err == "" and acc
+    assert acc["workflow"] == "gh-worker.yml" and acc["ref"] == "main" and acc["enabled"] is True
+    pub = relay._gh_account_public(acc)
+    assert pub["token"] == "" and pub["proxy"] == ""
+    assert "***" in pub["proxy_masked"] and "pass" not in pub["proxy_masked"]
+    assert pub["has_token"] is True and pub["token_masked"].startswith("ghp_")
+
+    # 缺少 token / 非法用户名 / 非法代理协议
+    _, e1 = relay._gh_build_account({"owner": "u1", "repo": "r"}, None, is_create=True)
+    _, e2 = relay._gh_build_account({"owner": "bad user!", "repo": "r", "token": "t" * 20}, None, is_create=True)
+    _, e3 = relay._gh_build_account({"owner": "u1", "repo": "r", "token": "t" * 20, "proxy": "ftp://x"}, None, is_create=True)
+    assert e1 and e2 and e3
+
+
+def test_partial_update_keeps_token_and_masked_proxy(relay):
+    acc = _acc(relay)
+    upd, err = relay._gh_build_account({"enabled": False}, acc, is_create=False)
+    assert err == "" and upd["enabled"] is False
+    assert upd["token"] == acc["token"] and upd["proxy"] == acc["proxy"]
+    # 提交脱敏代理（含 ***）不覆盖原代理；显式新代理才替换
+    upd2, _ = relay._gh_build_account({"proxy": "socks5h://***@1.2.3.4:1080"}, acc, is_create=False)
+    assert upd2["proxy"] == acc["proxy"]
+    upd3, _ = relay._gh_build_account({"proxy": ""}, acc, is_create=False)
+    assert upd3["proxy"] == ""
+    upd4, _ = relay._gh_build_account({"proxy": "http://10.0.0.1:8080"}, acc, is_create=False)
+    assert upd4["proxy"] == "http://10.0.0.1:8080"
+
+
+def test_overflow_dispatch_budget_and_accounts(relay):
+    calls = []
+
+    def fake_http(account, method, path, body=None, timeout=12):
+        calls.append((account.get("name"), method, path, body))
+        if method == "GET" and "/runs" in path:
+            return 200, {"workflow_runs": []}, ""
+        if method == "POST" and "/dispatches" in path:
+            return 204, None, ""
+        return 404, {"message": "nf"}, "not found"
+
+    relay._gh_http = fake_http
+    relay._gh_state["accounts"].clear()
+    relay._set_cfg("gh_enabled", True)
+    relay._set_cfg("gh_backlog_threshold", 6)
+    relay._set_cfg("gh_max_concurrent", 4)
+    relay._set_cfg("gh_accounts", [
+        _acc(relay, id="aaa1", name="acc1", owner="u1", max_concurrent=2),
+        _acc(relay, id="bbb2", name="acc2", owner="u2", max_concurrent=2, proxy=""),
+    ])
+
+    # 未超过阈值时不派发
+    assert relay._gh_dispatch_for_backlog(6) == 0
+    assert not calls
+
+    # 超过阈值：budget = min(4, 10-6) = 4，按账号并发上限分配
+    n = relay._gh_dispatch_for_backlog(10)
+    posts = [c for c in calls if c[1] == "POST"]
+    assert n == 4 and len(posts) == 4
+    assert sorted(c[0] for c in posts) == ["acc1", "acc1", "acc2", "acc2"]
+    body = posts[0][3]
+    assert body["inputs"]["job_type"] == "tg_cache_pipeline"
+    assert body["inputs"]["job_id"] == "0" and body["inputs"]["dry_run"] == "false"
+
+    # 去重窗口内再次调用不会重复派发
+    assert relay._gh_dispatch_for_backlog(10) == 0
+
+    # 关闭扩容开关或所有账号停用时不派发
+    calls.clear()
+    relay._set_cfg("gh_enabled", False)
+    assert relay._gh_dispatch_for_backlog(20) == 0
+    relay._set_cfg("gh_enabled", True)
+    relay._set_cfg("gh_accounts", [dict(relay._gh_accounts_raw()[0], enabled=False)])
+    assert relay._gh_dispatch_for_backlog(20) == 0
+
+
+def test_dispatch_failure_marks_backoff(relay):
+    def fake_http(account, method, path, body=None, timeout=12):
+        if method == "GET":
+            return 200, {"workflow_runs": []}, ""
+        return 422, {"message": "Workflow does not have 'workflow_dispatch' trigger"}, "Workflow does not have 'workflow_dispatch' trigger"
+
+    relay._gh_http = fake_http
+    relay._gh_state["accounts"].clear()
+    relay._set_cfg("gh_enabled", True)
+    relay._set_cfg("gh_backlog_threshold", 1)
+    relay._set_cfg("gh_max_concurrent", 2)
+    relay._set_cfg("gh_accounts", [_acc(relay, id="ccc3", name="acc3")])
+    assert relay._gh_dispatch_for_backlog(5) == 0
+    st = relay._gh_state["accounts"]["ccc3"]
+    assert "422" in st["last_error"] and "dispatch" in st["last_error"].lower() or "422" in st["last_error"]
+    assert relay._gh_account_backoff_remaining("ccc3") > 0

@@ -1,7 +1,7 @@
 """GitHub Actions PoC Worker — 用 GitHub 托管 runner 认领并执行 hf_jobs 任务。
 
 设计目标（PoC，隔离线上 HF 队列）：
-  - 只认领 job_type=POC_JOB_TYPE（默认 ``tg_cache_pipeline_gh_poc``）的任务；
+  - 只认领 job_type=JOB_TYPE（默认 ``tg_cache_pipeline_gh_poc``）的任务；
     HF Space Worker 与 VPS 中继调度器只处理 ``tg_cache_pipeline``，互不干扰。
   - 复用 hf_workers/unified_worker/app.py 中已验证的流水线执行/写回/回调逻辑，
     不复制任何业务代码。
@@ -12,7 +12,7 @@
   POSTGRES_DSN      必填
   VPS_RELAY_URL     必填
   RELAY_API_KEY     必填
-  POC_JOB_TYPE      可选，默认 tg_cache_pipeline_gh_poc
+  JOB_TYPE      可选，默认 tg_cache_pipeline_gh_poc
   POC_JOB_ID        可选，指定 job_id（0/空 = 自动认领 POC 队列最早 pending）
   POC_DRY_RUN       可选，1/true = 仅做连通性自检，不认领任务
   POC_MAX_RUNTIME_MIN 可选，默认 330（在 GitHub 6 小时硬上限前主动退出并回队）
@@ -40,11 +40,18 @@ WORKER_DIR = REPO_ROOT / "hf_workers" / "unified_worker"
 os.environ.setdefault("OUTPUT_ROOT", "/tmp/output")
 os.environ.setdefault("MUSIC_DIR", "/tmp/music")
 
-POC_JOB_TYPE = (os.environ.get("POC_JOB_TYPE") or "tg_cache_pipeline_gh_poc").strip()
-RAW_JOB_ID = (os.environ.get("POC_JOB_ID") or "").strip()
-DRY_RUN = (os.environ.get("POC_DRY_RUN") or "").strip().lower() in ("1", "true", "yes", "on")
-MAX_RUNTIME_MIN = int(os.environ.get("POC_MAX_RUNTIME_MIN") or "330")
-WORKER_ID = f"gh_{uuid.uuid4().hex[:8]}"
+JOB_TYPE = (
+    os.environ.get("GH_JOB_TYPE")
+    or os.environ.get("JOB_TYPE")
+    or "tg_cache_pipeline_gh_poc"
+).strip()
+RAW_JOB_ID = (os.environ.get("GH_JOB_ID") or os.environ.get("POC_JOB_ID") or "").strip()
+DRY_RUN = (os.environ.get("GH_DRY_RUN") or os.environ.get("POC_DRY_RUN") or "").strip().lower() in ("1", "true", "yes", "on")
+MAX_RUNTIME_MIN = int(os.environ.get("GH_MAX_RUNTIME_MIN") or os.environ.get("POC_MAX_RUNTIME_MIN") or "330")
+WORKER_LABEL = re.sub(r"[^A-Za-z0-9_]", "", (os.environ.get("GH_WORKER_LABEL") or "").strip())[:12]
+WORKER_ID = (
+    f"gh_{WORKER_LABEL}_{uuid.uuid4().hex[:6]}" if WORKER_LABEL else f"gh_{uuid.uuid4().hex[:8]}"
+)
 
 URL_CRED_RE = re.compile(r"((?:socks5h?|socks4a?|https?)://[^\s/@:]+:)([^\s/@]+)(@)", re.IGNORECASE)
 _SECRET_VALUES: list[str] = []
@@ -154,7 +161,10 @@ def _ensure_music(worker) -> int:
 
 
 def _reset_stale_jobs(worker) -> list[int]:
-    """把本 PoC 队列中上次异常中断（心跳超时）的 processing 任务重新入队。"""
+    """把本队列中上次异常中断（心跳超时）的 processing 任务重新入队。"""
+    if JOB_TYPE == "tg_cache_pipeline":
+        # 生产队列由中继 _reset_stuck_jobs 统一兜底（心跳超时 15 分钟），这里不重复处理
+        return []
     with worker._get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -164,12 +174,12 @@ def _reset_stale_jobs(worker) -> list[int]:
                           claimed_at = NULL,
                           heartbeat_at = NULL,
                           retry_count = COALESCE(retry_count, 0) + 1,
-                          error_message = '[gh-poc] 上次 Actions 运行中断（心跳超时），任务已重新入队'
+                          error_message = '[gh-worker] 上次 Actions 运行中断（心跳超时），任务已重新入队'
                     WHERE job_type = %s
                       AND status = 'processing'
                       AND COALESCE(heartbeat_at, claimed_at, created_at) < now() - interval '15 minutes'
                 RETURNING job_id""",
-                (POC_JOB_TYPE,),
+                (JOB_TYPE,),
             )
             ids = [r[0] for r in cur.fetchall()]
         conn.commit()
@@ -185,30 +195,50 @@ def _claim_job(worker) -> dict | None:
                           SET status = 'processing', worker_id = %s, claimed_at = now(), heartbeat_at = now()
                         WHERE job_id = %s AND job_type = %s AND status = 'pending'
                     RETURNING job_id, book_id, channel_name, params""",
-                    (WORKER_ID, int(RAW_JOB_ID), POC_JOB_TYPE),
+                    (WORKER_ID, int(RAW_JOB_ID), JOB_TYPE),
                 )
-            else:
+                row = cur.fetchone()
+                if not row:
+                    conn.commit()
+                    return None
+                job = dict(zip([d.name for d in cur.description], row))
+                conn.commit()
+                return job
+
+            # 与 HF Worker 一致的频道公平轮转：各频道最早 pending 中 created_at 最早的频道优先，
+            # 频道内按 created_at, job_id FIFO；FOR UPDATE SKIP LOCKED 保证多 Worker 并发安全。
+            cur.execute(
+                """SELECT channel_name
+                     FROM public.hf_jobs
+                    WHERE job_type = %s AND status = 'pending'
+                    GROUP BY channel_name
+                    ORDER BY MIN(created_at), channel_name
+                    LIMIT 16""",
+                (JOB_TYPE,),
+            )
+            channels = [r[0] for r in cur.fetchall()]
+            for channel in channels:
                 cur.execute(
                     """UPDATE public.hf_jobs
                           SET status = 'processing', worker_id = %s, claimed_at = now(), heartbeat_at = now()
-                        WHERE job_id = (
-                            SELECT job_id FROM public.hf_jobs
+                        WHERE ctid IN (
+                            SELECT ctid FROM public.hf_jobs
                              WHERE job_type = %s AND status = 'pending'
+                               AND channel_name IS NOT DISTINCT FROM %s
                              ORDER BY created_at, job_id
                              LIMIT 1
                              FOR UPDATE SKIP LOCKED
                         )
                     RETURNING job_id, book_id, channel_name, params""",
-                    (WORKER_ID, POC_JOB_TYPE),
+                    (WORKER_ID, JOB_TYPE, channel),
                 )
-            row = cur.fetchone()
-            if not row:
-                conn.commit()
-                return None
-            cols = [d.name for d in cur.description]
-            job = dict(zip(cols, row))
-        conn.commit()
-    return job
+                row = cur.fetchone()
+                if row:
+                    job = dict(zip([d.name for d in cur.description], row))
+                    conn.commit()
+                    return job
+            conn.commit()
+    return None
 
 
 def _fetch_job_row(worker, job_id: int) -> dict | None:
@@ -236,10 +266,10 @@ def _release_job(worker, job: dict, reason: str) -> None:
                         WHERE job_id = %s AND status = 'processing' AND worker_id = %s""",
                     (reason[:500], job["job_id"], WORKER_ID),
                 )
-                log(f"[gh-poc] 已释放任务 job_id={job['job_id']} 并重新入队（{reason}）")
+                log(f"[gh-worker] 已释放任务 job_id={job['job_id']} 并重新入队（{reason}）")
             conn.commit()
     except Exception as e:  # noqa: BLE001
-        log(f"[gh-poc] 释放任务失败 job_id={job.get('job_id')}: {e}", "error")
+        log(f"[gh-worker] 释放任务失败 job_id={job.get('job_id')}: {e}", "error")
 
 
 def _write_summary(text: str) -> None:
@@ -255,7 +285,7 @@ def _write_summary(text: str) -> None:
 
 def _dry_run(worker) -> int:
     log("[dry-run] 开始连通性自检（不认领任务）")
-    log(f"[dry-run] worker_id={WORKER_ID} job_type={POC_JOB_TYPE} repo={REPO_ROOT}")
+    log(f"[dry-run] worker_id={WORKER_ID} job_type={JOB_TYPE} repo={REPO_ROOT}")
     log(f"[dry-run] python={sys.version.split()[0]} disk_free={shutil.disk_usage('/').free // (1024**3)}GB")
     with worker._get_conn() as conn:
         with conn.cursor() as cur:
@@ -263,7 +293,7 @@ def _dry_run(worker) -> int:
             cur.execute(
                 "SELECT COUNT(*) FILTER (WHERE status='pending'), COUNT(*) FILTER (WHERE status='processing') "
                 "FROM public.hf_jobs WHERE job_type = %s",
-                (POC_JOB_TYPE,),
+                (JOB_TYPE,),
             )
             pending, processing = cur.fetchone()
     log(f"[dry-run] DB 连接 OK，POC 队列 pending={pending} processing={processing}")
@@ -292,10 +322,10 @@ def _dry_run(worker) -> int:
 def main() -> int:
     _init_secrets()
     if not os.environ.get("POSTGRES_DSN"):
-        print("[gh-poc] 缺少环境变量 POSTGRES_DSN", file=sys.stderr)
+        print("[gh-worker] 缺少环境变量 POSTGRES_DSN", file=sys.stderr)
         return 2
     if not os.environ.get("VPS_RELAY_URL") or not os.environ.get("RELAY_API_KEY"):
-        print("[gh-poc] 缺少环境变量 VPS_RELAY_URL / RELAY_API_KEY", file=sys.stderr)
+        print("[gh-worker] 缺少环境变量 VPS_RELAY_URL / RELAY_API_KEY", file=sys.stderr)
         return 2
 
     worker = _load_worker_module()
@@ -307,30 +337,30 @@ def main() -> int:
     if DRY_RUN:
         return _dry_run(worker)
 
-    log(f"[gh-poc] 启动: worker_id={WORKER_ID} job_type={POC_JOB_TYPE} max_runtime={MAX_RUNTIME_MIN}min")
+    log(f"[gh-worker] 启动: worker_id={WORKER_ID} job_type={JOB_TYPE} max_runtime={MAX_RUNTIME_MIN}min")
     stale = _reset_stale_jobs(worker)
     if stale:
-        log(f"[gh-poc] 已将上次中断的 POC 任务重新入队: {stale}")
+        log(f"[gh-worker] 已将上次中断的 POC 任务重新入队: {stale}")
 
     music = _ensure_music(worker)
     if music <= 0:
-        log("[gh-poc] BGM 音乐池为空，流水线混音可能失败（继续尝试）", "warning")
+        log("[gh-worker] BGM 音乐池为空，流水线混音可能失败（继续尝试）", "warning")
 
     # 心跳线程：为认领到的任务续约 heartbeat_at
     threading.Thread(target=worker._heartbeat_loop, daemon=True, name="heartbeat").start()
 
     job = _claim_job(worker)
     if not job:
-        log(f"[gh-poc] 队列中无可用 POC 任务（job_type={POC_JOB_TYPE}），正常退出")
+        log(f"[gh-worker] 队列中无可用 POC 任务（job_type={JOB_TYPE}），正常退出")
         return 0
 
-    log(f"[gh-poc] 已认领任务: job_id={job['job_id']} book_id={job['book_id']} channel={job.get('channel_name')}")
+    log(f"[gh-worker] 已认领任务: job_id={job['job_id']} book_id={job['book_id']} channel={job.get('channel_name')}")
 
     current = {"job": job}
 
     def _on_signal(signum, _frame):
-        log(f"[gh-poc] 收到信号 {signum}，尝试释放任务并退出", "warning")
-        _release_job(worker, current["job"], "[gh-poc] Actions 运行被终止（超时/取消），任务已重新入队")
+        log(f"[gh-worker] 收到信号 {signum}，尝试释放任务并退出", "warning")
+        _release_job(worker, current["job"], "[gh-worker] Actions 运行被终止（超时/取消），任务已重新入队")
         os._exit(0)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -341,7 +371,7 @@ def main() -> int:
 
     def _watchdog():
         time.sleep(max(1, MAX_RUNTIME_MIN) * 60)
-        log(f"[gh-poc] 达到运行上限 {MAX_RUNTIME_MIN} 分钟，主动释放任务并退出", "error")
+        log(f"[gh-worker] 达到运行上限 {MAX_RUNTIME_MIN} 分钟，主动释放任务并退出", "error")
         os.kill(os.getpid(), signal.SIGTERM)
 
     threading.Thread(target=_watchdog, daemon=True, name="watchdog").start()
@@ -365,9 +395,9 @@ def main() -> int:
     else:
         summary_bits = {}
 
-    log(f"[gh-poc] 任务结束: job_id={job['job_id']} status={status} elapsed={elapsed}s result={summary_bits}")
+    log(f"[gh-worker] 任务结束: job_id={job['job_id']} status={status} elapsed={elapsed}s result={summary_bits}")
     if err:
-        log(f"[gh-poc] error_message={redact(err)[:1500]}")
+        log(f"[gh-worker] error_message={redact(err)[:1500]}")
 
     md = [
         f"### GH Worker PoC 结果 — job #{job['job_id']}",

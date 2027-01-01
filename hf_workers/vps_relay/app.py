@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+import re
 import hmac
 import json
 import time
@@ -54,7 +55,7 @@ YT_OAUTH_DIR = os.environ.get("YT_OAUTH_DIR", "/data/oauth_tokens")
 _CONFIG_FILE = os.environ.get("RELAY_CONFIG_FILE", "/data/relay_config.json")
 # 配置迁移版本：v2 = 移除已迁移到后端的 pipeline_* 覆盖键 + 旧默认卡死超时 1440m 迁移为 15m
 # v3 = Worker 槽位 0 语义由「跟随环境变量」改为「不限制」；v4 = 流水线/测试槽位合并为统一共享槽位池
-_CONFIG_VERSION = 4
+_CONFIG_VERSION = 5
 _DEFAULT_WORKER_SLOTS = 2
 _runtime_config_lock = threading.Lock()
 _runtime_config: dict = {
@@ -75,6 +76,14 @@ _runtime_config: dict = {
     )),
     # 注：流水线行为配置（降噪/TG缓存/强制重跑/YouTube 每日上限等）统一由后端「全局设置」
     # 与频道配置（global_settings / channel_configs）管理，中继不再保存副本，避免双份配置漂移。
+    # ── GitHub Actions 扩容（混合模式）──
+    # 仅当 HF 槽位全部满载且 pending > gh_backlog_threshold 时，向 gh_accounts 账号池派发溢出任务
+    "gh_enabled": False,
+    "gh_backlog_threshold": 6,
+    "gh_max_concurrent": 4,
+    "gh_poll_interval": 20,
+    # 账号元素：{id, name, owner, repo, workflow, ref, token, proxy, max_concurrent, enabled, note}
+    "gh_accounts": [],
 }
 
 logging.basicConfig(
@@ -1606,6 +1615,10 @@ _scheduler_runtime = {
     "trigger_count": 0,           # 总触发次数
     "error_count": 0,             # 总错误次数
     "reset_count": 0,             # 总重置超时任务次数
+    "gh_in_progress": 0,          # GitHub Actions 当前运行中数（账号池合计）
+    "gh_dispatch_count": 0,       # GitHub Actions 累计派发次数
+    "gh_last_dispatch_str": "",   # 最后一次向 GitHub 派发的时间
+    "gh_last_dispatch_account": "",  # 最后一次派发的 GitHub 账号
 }
 
 
@@ -1758,6 +1771,555 @@ def _reset_stuck_jobs():
         return 0
 
 
+# ═══════════════════════════════════════════════════════════
+# 5.5 GitHub Actions 扩容（混合模式）— 账号池 + 独立代理 + 溢出调度
+# ═══════════════════════════════════════════════════════════
+
+_GH_API = "https://api.github.com"
+_GH_WORKFLOW_DEFAULT = "gh-worker.yml"
+_GH_DISPATCH_DEDUP_WINDOW_S = 90.0   # 已派发但 GitHub API 尚未反映的 run 保护窗口
+_GH_FAIL_BACKOFF_S = 300.0           # 派发失败/限流后的账号退避
+_GH_POLL_INTERVAL_MIN = 10
+_GH_POLL_INTERVAL_MAX = 300
+
+_gh_state_lock = threading.RLock()
+_gh_state: dict = {
+    "accounts": {},          # account_id -> 运行态缓存（in_progress/runs/last_error/...）
+    "dispatch_count": 0,
+    "last_dispatch_str": "",
+    "last_dispatch_account": "",
+}
+_gh_poll_inflight = False
+
+
+def _mask_secret(value: str) -> str:
+    v = str(value or "")
+    if not v:
+        return ""
+    if len(v) <= 8:
+        return "***"
+    return f"{v[:4]}***{v[-4:]}"
+
+
+def _mask_proxy(proxy: str) -> str:
+    """脱敏代理 URL 中的账号密码部分，保留协议/主机/端口便于识别。"""
+    p = str(proxy or "").strip()
+    if not p:
+        return ""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(p)
+        if parts.username or parts.password:
+            host = parts.hostname or ""
+            port = f":{parts.port}" if parts.port else ""
+            return urlunsplit((parts.scheme, f"***@{host}{port}", parts.path, parts.query, parts.fragment))
+    except Exception:
+        pass
+    if "://" in p and "@" in p:
+        scheme, rest = p.split("://", 1)
+        return f"{scheme}://***@{rest.split('@', 1)[1]}"
+    return p
+
+
+def _gh_clamp_int(val, lo: int, hi: int, default: int) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _gh_sanitize_label(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "", str(text or "").strip())[:12]
+
+
+def _gh_account_public(acc: dict) -> dict:
+    """账号脱敏视图（绝不返回 token 与代理密码）。"""
+    out = dict(acc)
+    out["token"] = ""
+    out["has_token"] = bool(acc.get("token"))
+    out["token_masked"] = _mask_secret(acc.get("token", ""))
+    out["proxy_masked"] = _mask_proxy(acc.get("proxy", ""))
+    out["proxy"] = ""
+    out["has_proxy"] = bool(acc.get("proxy"))
+    return out
+
+
+def _gh_accounts_raw() -> list[dict]:
+    with _runtime_config_lock:
+        accounts = _runtime_config.get("gh_accounts", [])
+        if not isinstance(accounts, list):
+            return []
+        return [dict(a) for a in accounts if isinstance(a, dict)]
+
+
+def _gh_save_accounts(accounts: list[dict]) -> None:
+    _set_cfg("gh_accounts", accounts)
+    _save_runtime_config()
+
+
+def _gh_repo_meta(account: dict) -> tuple[str, str, str]:
+    owner = str(account.get("owner") or "").strip()
+    repo = str(account.get("repo") or "").strip()
+    workflow = str(account.get("workflow") or _GH_WORKFLOW_DEFAULT).strip() or _GH_WORKFLOW_DEFAULT
+    return owner, repo, workflow
+
+
+def _gh_state_for(acc_id: str) -> dict:
+    with _gh_state_lock:
+        return _gh_state["accounts"].setdefault(acc_id, {
+            "in_progress": 0,
+            "runs": [],
+            "last_error": "",
+            "last_check_ts": 0.0,
+            "last_check_str": "",
+            "token_ok": None,
+            "recent_dispatch_ts": [],
+            "backoff_until": 0.0,
+            "last_dispatch_ts": 0.0,
+        })
+
+
+def _gh_http(account: dict, method: str, path: str, body: dict | None = None, timeout: int = 12):
+    """调用 GitHub REST API（走该账号独立代理）。返回 (status_code, data, error)。"""
+    token = str(account.get("token") or "").strip()
+    if not token:
+        return 0, None, "缺少 token"
+    proxy = str(account.get("proxy") or "").strip()
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "audiobook-relay-gh-overflow",
+    }
+    url = path if path.startswith("http") else f"{_GH_API}{path}"
+    try:
+        resp = requests.request(method, url, headers=headers, json=body, proxies=proxies, timeout=timeout)
+    except Exception as e:
+        return 0, None, f"请求失败: {type(e).__name__}: {e}"
+    data = None
+    if resp.content:
+        try:
+            data = resp.json()
+        except Exception:
+            data = resp.text[:500]
+    if resp.status_code >= 400:
+        msg = ""
+        if isinstance(data, dict):
+            msg = str(data.get("message") or "")
+        return resp.status_code, data, msg or f"HTTP {resp.status_code}"
+    return resp.status_code, data, ""
+
+
+def _gh_poll_account(account: dict, force: bool = False) -> dict:
+    """刷新单个账号的活动 run 数（按 gh_poll_interval 缓存）。"""
+    acc_id = str(account.get("id") or "")
+    now = time.time()
+    interval = _gh_clamp_int(_cfg("gh_poll_interval", 20), _GH_POLL_INTERVAL_MIN, _GH_POLL_INTERVAL_MAX, 20)
+    st = _gh_state_for(acc_id)
+    with _gh_state_lock:
+        if not force and st.get("last_check_ts") and (now - st["last_check_ts"]) < interval:
+            return dict(st)
+    owner, repo, workflow = _gh_repo_meta(account)
+    out = {
+        "in_progress": 0,
+        "runs": [],
+        "last_error": "",
+        "last_check_ts": now,
+        "last_check_str": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "token_ok": None,
+    }
+    code, data, err = _gh_http(
+        account, "GET",
+        f"/repos/{owner}/{repo}/actions/workflows/{workflow}/runs?per_page=50",
+        timeout=10,
+    )
+    if code == 200 and isinstance(data, dict):
+        runs = []
+        active = 0
+        for r in data.get("workflow_runs") or []:
+            status = r.get("status") or ""
+            if status != "completed":
+                active += 1
+            runs.append({
+                "id": r.get("id"),
+                "status": status,
+                "conclusion": r.get("conclusion"),
+                "created_at": r.get("created_at"),
+                "html_url": r.get("html_url"),
+                "display_title": r.get("display_title") or "",
+            })
+        out["in_progress"] = active
+        out["runs"] = runs[:10]
+        out["token_ok"] = True
+    else:
+        out["last_error"] = err or f"HTTP {code}"
+        if code in (401, 403, 404, 422):
+            out["token_ok"] = False
+    with _gh_state_lock:
+        # 保留派发相关字段与退避时间，不被轮询覆盖
+        st.update(out)
+        return dict(st)
+
+
+def _gh_poll_all(force: bool = False) -> None:
+    """并发刷新全部启用账号的活动 run 数（带缓存与进行中保护，避免面板轮询堆积请求）。"""
+    global _gh_poll_inflight
+    accounts = [a for a in _gh_accounts_raw() if a.get("enabled", True)]
+    if not accounts:
+        return
+    with _gh_state_lock:
+        if _gh_poll_inflight and not force:
+            return
+        _gh_poll_inflight = True
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
+            list(pool.map(lambda a: _gh_poll_account_safe(a, force), accounts))
+    finally:
+        with _gh_state_lock:
+            _gh_poll_inflight = False
+
+
+def _gh_poll_account_safe(account: dict, force: bool = False) -> None:
+    try:
+        _gh_poll_account(account, force=force)
+    except Exception as e:
+        logger.debug("[GH] 轮询账号状态失败: %s", e)
+
+
+def _gh_effective_active(account: dict) -> int:
+    """账号当前占用的 GitHub 并发槽位：API 活动 run 数 vs 近期刚派发尚未反映的 run 数取大。"""
+    acc_id = str(account.get("id") or "")
+    now = time.time()
+    st = _gh_state_for(acc_id)
+    with _gh_state_lock:
+        api_active = int(st.get("in_progress", 0) or 0)
+        recent = [t for t in (st.get("recent_dispatch_ts") or []) if now - t < _GH_DISPATCH_DEDUP_WINDOW_S]
+        st["recent_dispatch_ts"] = recent
+        return max(api_active, len(recent))
+
+
+def _gh_account_backoff_remaining(acc_id: str) -> float:
+    st = _gh_state_for(acc_id)
+    with _gh_state_lock:
+        return max(0.0, float(st.get("backoff_until", 0.0) or 0.0) - time.time())
+
+
+def _gh_mark_account_backoff(acc_id: str, reason: str) -> None:
+    st = _gh_state_for(acc_id)
+    with _gh_state_lock:
+        st["backoff_until"] = time.time() + _GH_FAIL_BACKOFF_S
+        st["last_error"] = reason
+
+
+def _gh_dispatch_run(account: dict, job_id: str = "0", job_type: str = "tg_cache_pipeline") -> tuple[bool, str]:
+    """向指定账号的仓库 fork 派发一次 workflow_dispatch。"""
+    owner, repo, workflow = _gh_repo_meta(account)
+    if not owner or not repo:
+        return False, "账号缺少 owner/repo"
+    acc_id = str(account.get("id") or "")
+    label = _gh_sanitize_label(account.get("name")) or _gh_sanitize_label(owner) or "acc"
+    body = {
+        "ref": str(account.get("ref") or "main").strip() or "main",
+        "inputs": {
+            "job_id": str(job_id or "0"),
+            "dry_run": "false",
+            "job_type": str(job_type or "tg_cache_pipeline"),
+            "worker_label": label,
+        },
+    }
+    code, data, err = _gh_http(
+        account, "POST",
+        f"/repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches",
+        body=body, timeout=15,
+    )
+    now = time.time()
+    if code == 204:
+        st = _gh_state_for(acc_id)
+        with _gh_state_lock:
+            recent = [t for t in (st.get("recent_dispatch_ts") or []) if now - t < 600]
+            recent.append(now)
+            st["recent_dispatch_ts"] = recent
+            st["last_dispatch_ts"] = now
+            st["backoff_until"] = 0.0
+            st["last_error"] = ""
+            _gh_state["dispatch_count"] = int(_gh_state.get("dispatch_count", 0)) + 1
+            _gh_state["last_dispatch_str"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _gh_state["last_dispatch_account"] = str(account.get("name") or owner)
+            _scheduler_runtime["gh_dispatch_count"] = _gh_state["dispatch_count"]
+            _scheduler_runtime["gh_last_dispatch_str"] = _gh_state["last_dispatch_str"]
+            _scheduler_runtime["gh_last_dispatch_account"] = _gh_state["last_dispatch_account"]
+        return True, "dispatched"
+    msg = err or f"HTTP {code}"
+    _gh_mark_account_backoff(acc_id, f"派发失败 HTTP {code}: {msg}")
+    return False, msg
+
+
+def _gh_dispatch_for_backlog(pending: int) -> int:
+    """HF 满载且排队超过阈值时，用 GitHub 账号池补足溢出并发。返回本次派发数。"""
+    if not _cfg("gh_enabled", False):
+        return 0
+    threshold = max(0, int(_cfg("gh_backlog_threshold", 6) or 0))
+    max_conc = _gh_clamp_int(_cfg("gh_max_concurrent", 4), 0, 20, 4)
+    if max_conc <= 0 or pending <= threshold:
+        return 0
+    accounts = [a for a in _gh_accounts_raw() if a.get("enabled", True)]
+    if not accounts:
+        return 0
+    _gh_poll_all()
+    with _gh_state_lock:
+        active_total = sum(_gh_effective_active(a) for a in accounts)
+    budget = min(max_conc - active_total, pending - threshold)
+    dispatched = 0
+    for _ in range(max(0, budget)):
+        candidates = []
+        for acc in accounts:
+            acc_id = str(acc.get("id") or "")
+            if _gh_account_backoff_remaining(acc_id) > 0:
+                continue
+            cap = _gh_clamp_int(acc.get("max_concurrent", 1), 1, 10, 1)
+            used = _gh_effective_active(acc)
+            if used < cap:
+                st = _gh_state_for(acc_id)
+                with _gh_state_lock:
+                    last_ts = float(st.get("last_dispatch_ts", 0.0) or 0.0)
+                candidates.append((used / cap, last_ts, acc))
+        if not candidates:
+            break
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        chosen = candidates[0][2]
+        ok, msg = _gh_dispatch_run(chosen)
+        if ok:
+            dispatched += 1
+            logger.info(
+                "[调度][GH] 派发账号 %s (%s/%s) 执行 GitHub Actions (pending=%d, 阈值=%d, 账号并发=%d/%d, 本轮已派发=%d)",
+                chosen.get("name") or chosen.get("owner"), chosen.get("owner"), chosen.get("repo"),
+                pending, threshold, _gh_effective_active(chosen),
+                _gh_clamp_int(chosen.get("max_concurrent", 1), 1, 10, 1), dispatched,
+            )
+        else:
+            logger.warning(
+                "[调度][GH] 账号 %s 派发失败: %s",
+                chosen.get("name") or chosen.get("owner"), msg,
+            )
+    return dispatched
+
+
+def _gh_build_account(data: dict, existing: dict | None, is_create: bool) -> tuple[dict | None, str]:
+    """校验并合并账号配置；更新时 token/proxy 含 *** 或留空表示保持原值。"""
+    base = dict(existing or {})
+
+    def _s(key: str, default: str = "") -> str:
+        val = data.get(key, base.get(key, default))
+        return str(val if val is not None else "").strip()
+
+    name = _s("name")
+    owner = _s("owner")
+    repo = _s("repo")
+    workflow = _s("workflow") or _GH_WORKFLOW_DEFAULT
+    ref = _s("ref") or "main"
+    if not owner or not re.match(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$", owner):
+        return None, "GitHub 用户名（owner）不合法"
+    if not repo or not re.match(r"^[A-Za-z0-9_.-]+$", repo):
+        return None, "仓库名（repo）不合法"
+    if not re.match(r"^[A-Za-z0-9_.-]+$", workflow):
+        return None, "workflow 文件名校验失败（例如 gh-worker.yml）"
+    name = name[:40] or owner
+
+    token_in = data.get("token")
+    if token_in is None:
+        token = str(base.get("token") or "")
+    else:
+        token_in = str(token_in).strip()
+        token = str(base.get("token") or "") if (not token_in or "***" in token_in) else token_in
+    if is_create and not token:
+        return None, "必须填写 GitHub Token（PAT）"
+
+    proxy_in = data.get("proxy")
+    if proxy_in is None:
+        proxy = str(base.get("proxy") or "")
+    else:
+        proxy_in = str(proxy_in).strip()
+        proxy = str(base.get("proxy") or "") if "***" in proxy_in else proxy_in
+    if proxy and not re.match(r"^(socks5h?|socks4a?|https?)://", proxy, re.I):
+        return None, "代理需以 socks5h:// 或 http:// 等协议开头；留空表示直连"
+
+    max_conc = _gh_clamp_int(data.get("max_concurrent", base.get("max_concurrent", 1)), 1, 10, 1)
+    if "enabled" in data:
+        enabled = data.get("enabled")
+        if isinstance(enabled, str):
+            enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+        enabled = bool(enabled)
+    else:
+        enabled = bool(base.get("enabled", True))
+
+    note = str(data.get("note", base.get("note", "")) or "").strip()[:200]
+    acc = {
+        "id": str(base.get("id") or uuid.uuid4().hex[:8]),
+        "name": name,
+        "owner": owner,
+        "repo": repo,
+        "workflow": workflow,
+        "ref": ref[:80],
+        "token": token,
+        "proxy": proxy,
+        "max_concurrent": max_conc,
+        "enabled": enabled,
+        "note": note,
+    }
+    return acc, ""
+
+
+def _gh_status_payload() -> dict:
+    """面板/接口用 GitHub 扩容状态（账号已脱敏）。"""
+    accounts = _gh_accounts_raw()
+    enabled_accounts = [a for a in accounts if a.get("enabled", True)]
+    if enabled_accounts:
+        _gh_poll_all()
+    items = []
+    total_active = 0
+    for a in accounts:
+        acc_id = str(a.get("id") or "")
+        st = _gh_state_for(acc_id)
+        with _gh_state_lock:
+            st_copy = dict(st)
+        enabled = bool(a.get("enabled", True))
+        active = _gh_effective_active(a) if enabled else int(st_copy.get("in_progress", 0) or 0)
+        if enabled:
+            total_active += active
+        pub = _gh_account_public(a)
+        pub.update({
+            "in_progress": active,
+            "api_in_progress": int(st_copy.get("in_progress", 0) or 0),
+            "max_concurrent": _gh_clamp_int(a.get("max_concurrent", 1), 1, 10, 1),
+            "enabled": enabled,
+            "token_ok": st_copy.get("token_ok"),
+            "last_error": st_copy.get("last_error", ""),
+            "last_check_str": st_copy.get("last_check_str", ""),
+            "backoff_seconds": int(_gh_account_backoff_remaining(acc_id)),
+            "recent_runs": (st_copy.get("runs") or [])[:3],
+        })
+        items.append(pub)
+    _scheduler_runtime["gh_in_progress"] = total_active
+    return {
+        "enabled": bool(_cfg("gh_enabled", False)),
+        "backlog_threshold": _gh_clamp_int(_cfg("gh_backlog_threshold", 6), 0, 1000, 6),
+        "max_concurrent": _gh_clamp_int(_cfg("gh_max_concurrent", 4), 0, 20, 4),
+        "poll_interval": _gh_clamp_int(_cfg("gh_poll_interval", 20), _GH_POLL_INTERVAL_MIN, _GH_POLL_INTERVAL_MAX, 20),
+        "in_progress_total": total_active,
+        "dispatch_count": int(_gh_state.get("dispatch_count", 0)),
+        "last_dispatch_str": _gh_state.get("last_dispatch_str", ""),
+        "last_dispatch_account": _gh_state.get("last_dispatch_account", ""),
+        "accounts": items,
+    }
+
+
+@app.route("/api/gh-accounts", methods=["GET", "POST"])
+def api_gh_accounts():
+    """GitHub 扩容账号池：查询（脱敏）/ 新增。"""
+    if request.method == "GET":
+        return jsonify({"ok": True, "accounts": _gh_status_payload()["accounts"]})
+    data = request.get_json(silent=True) or {}
+    acc, err = _gh_build_account(data, None, is_create=True)
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
+    accounts = _gh_accounts_raw()
+    accounts.append(acc)
+    _gh_save_accounts(accounts)
+    logger.info("[GH] 新增账号: %s (%s/%s)", acc["name"], acc["owner"], acc["repo"])
+    return jsonify({"ok": True, "account": _gh_account_public(acc)})
+
+
+@app.route("/api/gh-accounts/<account_id>", methods=["POST", "PUT", "DELETE"])
+def api_gh_account_detail(account_id):
+    """GitHub 账号：更新（部分字段）/ 删除。"""
+    accounts = _gh_accounts_raw()
+    idx = next((i for i, a in enumerate(accounts) if str(a.get("id")) == account_id), -1)
+    if idx < 0:
+        return jsonify({"ok": False, "error": "账号不存在"}), 404
+    if request.method == "DELETE":
+        removed = accounts.pop(idx)
+        _gh_save_accounts(accounts)
+        with _gh_state_lock:
+            _gh_state["accounts"].pop(account_id, None)
+        logger.info("[GH] 删除账号: %s (%s/%s)", removed.get("name"), removed.get("owner"), removed.get("repo"))
+        return jsonify({"ok": True})
+    data = request.get_json(silent=True) or {}
+    acc, err = _gh_build_account(data, accounts[idx], is_create=False)
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
+    accounts[idx] = acc
+    _gh_save_accounts(accounts)
+    with _gh_state_lock:
+        _gh_state["accounts"].pop(account_id, None)
+    logger.info("[GH] 更新账号: %s (%s/%s), enabled=%s", acc["name"], acc["owner"], acc["repo"], acc["enabled"])
+    return jsonify({"ok": True, "account": _gh_account_public(acc)})
+
+
+@app.route("/api/gh-accounts/<account_id>/test", methods=["POST"])
+def api_gh_account_test(account_id):
+    """只读连通性测试：验证 token、仓库、workflow 是否就绪（不派发任务）。"""
+    acc = next((a for a in _gh_accounts_raw() if str(a.get("id")) == account_id), None)
+    if not acc:
+        return jsonify({"ok": False, "error": "账号不存在"}), 404
+    owner, repo, workflow = _gh_repo_meta(acc)
+    out = {"ok": False, "user": None, "repo": None, "workflow": None, "errors": []}
+
+    code, data, err = _gh_http(acc, "GET", "/user", timeout=20)
+    if code == 200 and isinstance(data, dict):
+        out["user"] = {"login": data.get("login"), "id": data.get("id")}
+    else:
+        out["errors"].append(f"token 校验失败: {err or 'HTTP ' + str(code)}")
+
+    code, data, err = _gh_http(acc, "GET", f"/repos/{owner}/{repo}", timeout=20)
+    if code == 200 and isinstance(data, dict):
+        out["repo"] = {
+            "full_name": data.get("full_name"),
+            "private": data.get("private"),
+            "fork": data.get("fork"),
+            "default_branch": data.get("default_branch"),
+            "parent": (data.get("parent") or {}).get("full_name"),
+            "actions_enabled": ((data.get("actions_permissions") or {}).get("enabled")
+                                if isinstance(data.get("actions_permissions"), dict) else None),
+        }
+    else:
+        out["errors"].append(f"仓库访问失败 {owner}/{repo}: {err or 'HTTP ' + str(code)}")
+
+    code, data, err = _gh_http(acc, "GET", f"/repos/{owner}/{repo}/actions/workflows/{workflow}", timeout=20)
+    if code == 200 and isinstance(data, dict):
+        out["workflow"] = {"name": data.get("name"), "path": data.get("path"), "state": data.get("state")}
+    else:
+        out["errors"].append(f"工作流 {workflow} 未找到或 Actions 未启用: {err or 'HTTP ' + str(code)}")
+
+    out["ok"] = not out["errors"]
+    st = _gh_state_for(account_id)
+    with _gh_state_lock:
+        if out["ok"]:
+            st["last_error"] = ""
+        else:
+            st["last_error"] = "; ".join(out["errors"])[:300]
+    return jsonify(out)
+
+
+@app.route("/api/gh-accounts/<account_id>/dispatch", methods=["POST"])
+def api_gh_account_dispatch(account_id):
+    """手动向指定账号派发一次工作流（用于验证联通性，不受 gh_enabled 限制）。"""
+    acc = next((a for a in _gh_accounts_raw() if str(a.get("id")) == account_id), None)
+    if not acc:
+        return jsonify({"ok": False, "error": "账号不存在"}), 404
+    body = request.get_json(silent=True) or {}
+    ok, msg = _gh_dispatch_run(
+        acc,
+        job_id=str(body.get("job_id") or "0"),
+        job_type=str(body.get("job_type") or "tg_cache_pipeline"),
+    )
+    if ok:
+        return jsonify({"ok": True, "message": "已派发，请到账号 Actions 页面或运行记录查看"})
+    return jsonify({"ok": False, "error": msg}), 502
+
+
+
 def _scheduler_loop():
     """调度主循环。"""
     global _last_cleanup
@@ -1830,6 +2392,13 @@ def _scheduler_loop():
                             _scheduler_runtime["last_trigger_worker"] = url
                             _scheduler_runtime["trigger_count"] += 1
                             time.sleep(1)
+
+                # ── 混合模式：HF 无空闲槽位且排队超过阈值 → GitHub Actions 账号池溢出扩容 ──
+                if not free_workers:
+                    try:
+                        _gh_dispatch_for_backlog(pending)
+                    except Exception as gh_e:
+                        logger.warning("[调度][GH] 溢出扩容异常: %s", gh_e)
 
         except Exception as e:
             logger.error("[调度] 循环异常: %s", e)
@@ -1907,6 +2476,7 @@ def api_status():
         "recent_jobs": recent_jobs,
         "scheduler_running": _cfg("scheduler_running", False),
         "scheduler_runtime": dict(_scheduler_runtime),
+        "gh": _gh_status_payload(),
     })
 
 
@@ -1915,13 +2485,14 @@ _SENSITIVE_KEYS = {"web_password"}
 
 # 布尔类型字段列表
 _BOOL_KEYS = {
-    "scheduler_random_worker",
+    "scheduler_random_worker", "gh_enabled",
 }
 
 # 整数类型字段列表
 _INT_KEYS = {
     "check_interval", "stuck_timeout_m", "cleanup_interval",
     "worker_slots",
+    "gh_backlog_threshold", "gh_max_concurrent", "gh_poll_interval",
 }
 
 # 槽位配置合法范围（0 = 不限制，1~16 = 明确上限）
@@ -1943,6 +2514,8 @@ def api_config():
     if request.method == "GET":
         with _runtime_config_lock:
             data = dict(_runtime_config)
+        # GitHub 账号池含 token/代理密码，仅通过 /api/gh-accounts 脱敏接口管理
+        data.pop("gh_accounts", None)
         # 脱敏敏感字段
         for key in _SENSITIVE_KEYS:
             val = data.get(key)
@@ -1956,6 +2529,9 @@ def api_config():
     for key, val in data.items():
         if key == "scheduler_running":
             continue  # 调度器状态不通过 config 接口修改
+        if key == "gh_accounts":
+            logger.warning("[配置] gh_accounts 请通过 /api/gh-accounts 接口管理，已忽略")
+            continue
         if key not in _runtime_config or key == "config_version":
             logger.warning("[配置] 忽略未知/只读配置键: %s", key)
             continue
@@ -1981,6 +2557,12 @@ def api_config():
                 continue
             if key in _WORKER_SLOT_KEYS:
                 ival = _clamp_slots(ival)
+            elif key == "gh_backlog_threshold":
+                ival = max(0, min(1000, ival))
+            elif key == "gh_max_concurrent":
+                ival = max(0, min(20, ival))
+            elif key == "gh_poll_interval":
+                ival = max(10, min(300, ival))
             _set_cfg(key, ival)
             continue
         # 其他字段直接写入
@@ -2485,6 +3067,43 @@ th{background:#252836;color:#8b8dff}
 </div>
 
 <div class="section">
+  <h2>🐙 GitHub Actions 扩容（混合模式）</h2>
+  <div style="font-size:12px;color:#999;margin-bottom:12px;line-height:1.7">
+    仅当全部 HF Worker 槽位满载且待处理任务数超过阈值时，中继才会用 GitHub 账号池补足并发；<b>每个账号可单独配置 Token 与代理</b>，可随时启停 / 编辑 / 删除。
+    使用前请让备用 GitHub 账号 fork 主仓库（包含 <code>gh-worker.yml</code>），并在该 fork 的 Settings → Secrets 中配置 <code>POSTGRES_DSN</code> / <code>VPS_RELAY_URL</code> / <code>RELAY_API_KEY</code>。
+  </div>
+  <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:10px;font-size:13px">
+    <span>启用 GitHub 扩容 <span class="toggle" id="cfg-gh-enabled" onclick="toggleSwitch(this)"></span></span>
+    <span>排队阈值 <input type="number" id="cfg-gh-threshold" min="0" max="1000" style="width:64px;background:#0f1117;color:#eee;border:1px solid #2a2d39;border-radius:4px;padding:4px 6px"> 个</span>
+    <span>全局最大并发 <input type="number" id="cfg-gh-max" min="0" max="20" style="width:64px;background:#0f1117;color:#eee;border:1px solid #2a2d39;border-radius:4px;padding:4px 6px"> 个</span>
+    <span>状态轮询 <input type="number" id="cfg-gh-poll" min="10" max="300" style="width:64px;background:#0f1117;color:#eee;border:1px solid #2a2d39;border-radius:4px;padding:4px 6px"> 秒</span>
+    <button class="success" onclick="saveGhCfg()">保存扩容设置</button>
+    <span class="saved-msg" id="gh-cfg-msg">✅ 已保存</span>
+  </div>
+  <div id="gh-summary" style="font-size:12px;color:#aaa;margin-bottom:8px"></div>
+  <table id="gh-accounts"><thead><tr>
+    <th>名称</th><th>账号 / 仓库</th><th>工作流</th><th>代理</th><th>并发</th><th>运行中</th><th>状态</th><th>操作</th>
+  </tr></thead><tbody></tbody></table>
+  <div style="margin-top:10px"><button class="success" onclick="openGhForm()">+ 添加 GitHub 账号</button></div>
+  <div id="gh-form" style="display:none;margin-top:12px;background:#0f1117;border:1px solid #2a2d39;border-radius:8px;padding:14px">
+    <div class="cfg-row"><label>账号名称（显示 / worker_id 标签）</label><input id="gh-f-name" placeholder="如 acc1"></div>
+    <div class="cfg-row"><label>GitHub 用户名（fork 仓库的 owner）</label><input id="gh-f-owner" placeholder="altuser1"></div>
+    <div class="cfg-row"><label>仓库名（fork 后的仓库）</label><input id="gh-f-repo" value="yt_aduio_book_one_to_all_v2"></div>
+    <div class="cfg-row"><label>工作流文件</label><input id="gh-f-workflow" value="gh-worker.yml"></div>
+    <div class="cfg-row"><label>分支 ref</label><input id="gh-f-ref" value="main"></div>
+    <div class="cfg-row"><label>Token（PAT）</label><input id="gh-f-token" type="password" placeholder="ghp_... 或 github_pat_..."></div>
+    <div class="cfg-row"><label>独立代理（可留空 = 直连）</label><input id="gh-f-proxy" placeholder="socks5h://user:pass@ip:port 或 http://ip:port"></div>
+    <div class="cfg-row"><label>该账号最大并发数</label><input id="gh-f-max" type="number" min="1" max="10" value="1"></div>
+    <div class="cfg-row"><label>备注</label><input id="gh-f-note"></div>
+    <div style="margin-top:10px">
+      <button class="success" onclick="saveGhAccount()">保存账号</button>
+      <button onclick="closeGhForm()">取消</button>
+      <span id="gh-form-msg" style="font-size:12px;color:#fbbf24;margin-left:10px"></span>
+    </div>
+  </div>
+</div>
+
+<div class="section">
   <h2>Worker 业绩统计</h2>
   <div style="margin-bottom:8px"><button class="danger" onclick="clearWorkerStats()">清空业绩统计</button></div>
   <table id="worker-stats"><thead><tr>
@@ -2682,6 +3301,7 @@ async function loadStatus(){
       <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis">${(r.error_message||'').substring(0,60)}</td>
     </tr>`).join('');
     document.querySelector('#recent-jobs tbody').innerHTML = rj;
+    renderGh(d.gh || {});
   }catch(e){console.error(e)}
 }
 async function sched(action){
@@ -2794,6 +3414,180 @@ async function saveConfig(){
       alert('保存失败: '+(d.error||'未知错误'));
     }
   }catch(e){alert('保存失败: '+e.message)}
+}
+
+// ── GitHub Actions 扩容账号池 ──
+let ghAccountsCache = [];
+let ghEditingId = null;
+function escHtml(s){
+  return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function setIfIdle(id, val){
+  const el = document.getElementById(id);
+  if(!el || el === document.activeElement) return;
+  if(el.classList.contains('toggle')){
+    if(val) el.classList.add('on'); else el.classList.remove('on');
+  } else {
+    el.value = val;
+  }
+}
+function renderGh(gh){
+  try{
+    gh = gh || {};
+    ghAccountsCache = gh.accounts || [];
+    setIfIdle('cfg-gh-enabled', !!gh.enabled);
+    setIfIdle('cfg-gh-threshold', gh.backlog_threshold ?? 6);
+    setIfIdle('cfg-gh-max', gh.max_concurrent ?? 4);
+    setIfIdle('cfg-gh-poll', gh.poll_interval ?? 20);
+    const sum = document.getElementById('gh-summary');
+    if(sum){
+      let html = '当前 GitHub 运行中 <b style="color:#60a5fa">' + (gh.in_progress_total ?? 0) + '</b> 个 · 累计派发 <b>' + (gh.dispatch_count ?? 0) + '</b> 次';
+      if(gh.last_dispatch_str){
+        html += ' · 最近派发 ' + escHtml(gh.last_dispatch_str) + '（' + escHtml(gh.last_dispatch_account || '-') + '）';
+      }
+      if(!gh.enabled){
+        html += ' · <span style="color:#fbbf24">扩容未启用</span>';
+      }
+      sum.innerHTML = html;
+    }
+    const tb = document.querySelector('#gh-accounts tbody');
+    if(!tb) return;
+    tb.innerHTML = ghAccountsCache.map(a=>{
+      const tokenState = a.token_ok === false
+        ? '<span style="color:#f87171">Token/仓库异常</span>'
+        : (a.token_ok ? '<span class="worker-ok">正常</span>' : '<span style="color:#888">未检测</span>');
+      const err = a.last_error
+        ? '<br><small style="color:#f87171" title="' + escHtml(a.last_error) + '">' + escHtml(String(a.last_error).substring(0,48)) + '</small>'
+        : '';
+      const note = a.note ? '<br><small style="color:#888">' + escHtml(a.note) + '</small>' : '';
+      const disabled = a.enabled ? '' : '<br><small style="color:#888">已停用</small>';
+      return `<tr>
+        <td>${escHtml(a.name)}${note}</td>
+        <td>${escHtml(a.owner)}/${escHtml(a.repo)}</td>
+        <td><small>${escHtml(a.workflow || '')}<br>@${escHtml(a.ref || 'main')}</small></td>
+        <td style="font-size:11px">${a.proxy_masked ? escHtml(a.proxy_masked) : '直连'}</td>
+        <td>${a.max_concurrent}</td>
+        <td>${a.in_progress}/${a.max_concurrent}</td>
+        <td>${tokenState}${disabled}${err}</td>
+        <td>
+          <button onclick="ghToggle('${a.id}')">${a.enabled ? '停用' : '启用'}</button>
+          <button onclick="openGhForm('${a.id}')">编辑</button>
+          <button onclick="ghTest('${a.id}')">测试</button>
+          <button onclick="ghDispatch('${a.id}')">手动派发</button>
+          <button class="danger" onclick="ghDelete('${a.id}')">删除</button>
+        </td></tr>`;
+    }).join('') || '<tr><td colspan="8" style="color:#666">尚未添加 GitHub 账号。请先让备用账号 fork 主仓库，再在此添加（每个账号独立 Token 与代理）。</td></tr>';
+  }catch(e){ console.error('renderGh error', e); }
+}
+async function saveGhCfg(){
+  const data = {
+    gh_enabled: document.getElementById('cfg-gh-enabled').classList.contains('on'),
+    gh_backlog_threshold: parseInt(document.getElementById('cfg-gh-threshold').value, 10) || 0,
+    gh_max_concurrent: parseInt(document.getElementById('cfg-gh-max').value, 10) || 0,
+    gh_poll_interval: parseInt(document.getElementById('cfg-gh-poll').value, 10) || 20,
+  };
+  try{
+    const r = await fetch(API + '/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data)});
+    const d = await r.json();
+    if(d.ok){
+      const msg = document.getElementById('gh-cfg-msg');
+      msg.classList.add('show');
+      setTimeout(function(){ msg.classList.remove('show'); }, 3000);
+      loadStatus();
+    } else {
+      alert('保存失败: ' + (d.error || '未知错误'));
+    }
+  }catch(e){ alert('保存失败: ' + e.message); }
+}
+function openGhForm(id){
+  ghEditingId = id || null;
+  const acc = id ? (ghAccountsCache.find(function(x){ return x.id === id; }) || {}) : {};
+  document.getElementById('gh-f-name').value = acc.name || '';
+  document.getElementById('gh-f-owner').value = acc.owner || '';
+  document.getElementById('gh-f-repo').value = acc.repo || 'yt_aduio_book_one_to_all_v2';
+  document.getElementById('gh-f-workflow').value = acc.workflow || 'gh-worker.yml';
+  document.getElementById('gh-f-ref').value = acc.ref || 'main';
+  const tok = document.getElementById('gh-f-token');
+  tok.value = '';
+  tok.placeholder = id ? ('留空保持不变（当前 ' + (acc.token_masked || '***') + '）') : 'ghp_... 或 github_pat_...';
+  document.getElementById('gh-f-proxy').value = acc.proxy_masked || '';
+  document.getElementById('gh-f-max').value = acc.max_concurrent || 1;
+  document.getElementById('gh-f-note').value = acc.note || '';
+  document.getElementById('gh-form-msg').textContent = '';
+  document.getElementById('gh-form').style.display = 'block';
+}
+function closeGhForm(){
+  ghEditingId = null;
+  document.getElementById('gh-form').style.display = 'none';
+}
+async function saveGhAccount(){
+  const body = {
+    name: document.getElementById('gh-f-name').value.trim(),
+    owner: document.getElementById('gh-f-owner').value.trim(),
+    repo: document.getElementById('gh-f-repo').value.trim(),
+    workflow: document.getElementById('gh-f-workflow').value.trim(),
+    ref: document.getElementById('gh-f-ref').value.trim(),
+    max_concurrent: parseInt(document.getElementById('gh-f-max').value, 10) || 1,
+    note: document.getElementById('gh-f-note').value.trim(),
+  };
+  const tok = document.getElementById('gh-f-token').value.trim();
+  if(tok) body.token = tok;
+  const proxy = document.getElementById('gh-f-proxy').value.trim();
+  if(!(ghEditingId && proxy.indexOf('***') >= 0)) body.proxy = proxy;
+  const url = ghEditingId ? (API + '/gh-accounts/' + ghEditingId) : (API + '/gh-accounts');
+  try{
+    const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    const d = await r.json();
+    if(!d.ok){
+      document.getElementById('gh-form-msg').textContent = '❌ ' + (d.error || '保存失败');
+      return;
+    }
+    closeGhForm();
+    loadStatus();
+  }catch(e){ document.getElementById('gh-form-msg').textContent = '❌ ' + e.message; }
+}
+async function ghToggle(id){
+  const a = ghAccountsCache.find(function(x){ return x.id === id; });
+  if(!a) return;
+  try{
+    const r = await fetch(API + '/gh-accounts/' + id, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled: !a.enabled})});
+    const d = await r.json();
+    if(!d.ok) alert('操作失败: ' + (d.error || ''));
+    loadStatus();
+  }catch(e){ alert('操作失败: ' + e.message); }
+}
+async function ghDelete(id){
+  if(!confirm('确认删除该 GitHub 账号？删除后不再向它派发任务。')) return;
+  try{
+    const r = await fetch(API + '/gh-accounts/' + id, {method:'DELETE'});
+    const d = await r.json();
+    if(!d.ok) alert('删除失败: ' + (d.error || ''));
+    loadStatus();
+  }catch(e){ alert('删除失败: ' + e.message); }
+}
+async function ghTest(id){
+  try{
+    const r = await fetch(API + '/gh-accounts/' + id + '/test', {method:'POST'});
+    const d = await r.json();
+    if(d.ok){
+      const u = d.user || {}; const rp = d.repo || {}; const wf = d.workflow || {};
+      alert('✅ 连接成功；账号: ' + (u.login || '') + '；仓库: ' + (rp.full_name || '') + '（fork=' + rp.fork + '）；工作流: ' + (wf.name || '') + ' [' + (wf.state || '') + ']');
+    } else {
+      const errs = d.errors || [d.error || '未知错误'];
+      alert('❌ 测试失败：' + errs.join('；'));
+    }
+    loadStatus();
+  }catch(e){ alert('❌ 请求失败: ' + e.message); }
+}
+async function ghDispatch(id){
+  if(!confirm('确认立即向该账号派发一次 GitHub Actions 工作流（会真实认领并处理一条队列任务）？')) return;
+  try{
+    const r = await fetch(API + '/gh-accounts/' + id + '/dispatch', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({job_id:'0', job_type:'tg_cache_pipeline'})});
+    const d = await r.json();
+    if(d.ok) alert('✅ ' + (d.message || '已派发'));
+    else alert('❌ 派发失败: ' + (d.error || ''));
+    loadStatus();
+  }catch(e){ alert('❌ 请求失败: ' + e.message); }
 }
 
 loadStatus(); setInterval(loadStatus,5000); loadConfig();

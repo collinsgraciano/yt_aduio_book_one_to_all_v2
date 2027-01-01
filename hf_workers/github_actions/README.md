@@ -86,3 +86,38 @@ RETURNING job_id;
 | 首次踩坑 | `pipeline` 包 import 时固定使用 `/data/output/.deepfilter`，Actions runner 默认不可写 → 已在脚本中自动 `sudo` 建目录并下载二进制解决 |
 
 注：`hf_worker_stats` 中每次任务会记 2 次（Worker 侧 + 中继回调侧各 1 次），这是现有 HF Worker 同样存在的统计口径，与 Actions 无关。
+
+---
+
+## 混合模式（Hybrid，生产溢出轨道）
+
+在保留 3 个 HF Space 常驻 Worker 的基础上，由 VPS 中继在「HF 槽位全部满载且排队超过阈值」时，自动向多个备用 GitHub 账号派发 Actions 任务扩容。
+
+### 调度规则（中继实现）
+
+- 配置项（中继面板 → 🐙 GitHub Actions 扩容）：
+  - `gh_enabled`：总开关（默认关闭）。
+  - `gh_backlog_threshold`：待处理任务数阈值（默认 6）。只有 `pending > 阈值` 且本轮 HF 没有空闲槽位时才考虑派发。
+  - `gh_max_concurrent`：账号池全局最大并行 run 数（默认 4）。
+  - `gh_poll_interval`：查询各账号活动 run 数的缓存间隔（默认 20 秒，10~300）。
+- 本轮最多派发 `min(全局上限 - 现有运行数, pending - 阈值)` 个 run；每个账号不超过各自的 `max_concurrent`，按占用率 + 上次派发时间轮转。
+- 派发失败的账号退避 300 秒并记录错误；成功派发后在 90 秒保护窗口内不会重复派发。
+- Actions runner 用 `poc_runner.py` 自动认领生产队列 `tg_cache_pipeline` 任务（频道公平轮转，与 HF Worker 相同），`worker_id` 形如 `gh_<账号名>_<uuid>`。
+- git 工作流 `.github/workflows/gh-worker.yml` 始终检出**上游主仓库 main 的代码**，但运行在备用账号自己的 fork 仓库里（占用该账号的 Actions 免费分钟、请求带该账号 token）。
+
+### 新增备用 GitHub 账号的步骤
+
+1. 用备用账号在 GitHub 上 **Fork** 主仓库 `collinsgraciano/yt_aduio_book_one_to_all_v2`（公开仓库 fork 免费且不需要主账号操作；fork 后确认 fork 的 Actions 已启用，且包含 `.github/workflows/gh-worker.yml`）。
+2. 在该 fork 仓库的 `Settings → Secrets and variables → Actions` 中添加三个 Secret（与主仓库相同值）：
+   `POSTGRES_DSN`、`VPS_RELAY_URL`、`RELAY_API_KEY`。
+3. 为备用账号生成 PAT（细粒度：目标仓库为 fork 仓库，权限 Actions: Read and write、Contents: Read、Metadata: Read；或经典 PAT 勾选 `repo` + `workflow`）。
+4. 打开中继面板 `http://202.93.4.34:38080`（密码见 VPS `.env` 的 `RELAY_WEB_PASSWORD`）→「🐙 GitHub Actions 扩容」→「+ 添加 GitHub 账号」：
+   填写名称、owner（备用账号用户名）、repo（fork 仓库名）、workflow（`gh-worker.yml`）、ref（`main`）、Token、**该账号独立代理**（如 `socks5h://user:pass@ip:port`，留空=直连）、该账号最大并发数（建议 1~2）。
+5. 点「测试」验证 Token/仓库/工作流联通性 → 启用该账号 → 打开「启用 GitHub 扩容」并保存扩容设置。
+6. 随时可「停用 / 编辑 / 删除」账号；删除后中继立即停止向其派发。
+
+### 安全说明
+
+- 账号 token 与代理密码只保存在 VPS 持久卷 `relay_config.json`（容器内 `/data`）中；面板和接口返回一律脱敏（`ghp_***last4`、`socks5h://***@host:port`）。
+- 公共仓库的 Actions 运行日志公开可见，`poc_runner.py` 已对代理凭据 / DB 密码 / `RELAY_API_KEY` 做日志脱敏。
+- 备用账号的 fork 仓库同样必须使用**独立 Secrets**，不要把主账号的凭据目录放进公开仓库。
