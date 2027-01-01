@@ -1,0 +1,63 @@
+name: GH Worker PoC
+
+# GitHub Actions 版 HF Worker 概念验证（PoC）。
+# 只认领 hf_jobs 里 job_type='tg_cache_pipeline_gh_poc' 的任务，不影响线上 HF 队列。
+# 用法：Actions 页面手动 Run workflow，或由 VPS 中继用工作流 API 触发。
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: '指定 hf_jobs.job_id（0 = 自动认领 POC 队列最早 pending 任务）'
+        required: false
+        default: '0'
+      dry_run:
+        description: '仅做连通性自检（不认领任务、不跑流水线）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355 # GitHub 托管 runner 硬上限 6h，预留 5 分钟收尾
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: hf_workers/unified_worker/requirements.txt
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libsndfile1 libpq5
+
+      - name: Install Python dependencies
+        run: pip install -q -r hf_workers/unified_worker/requirements.txt
+
+      - name: Restore BGM music pool cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/music
+          key: bgm-music-pool-v1
+
+      - name: Run GH PoC worker
+        env:
+          POSTGRES_DSN: ${{ secrets.POSTGRES_DSN }}
+          VPS_RELAY_URL: ${{ secrets.VPS_RELAY_URL }}
+          RELAY_API_KEY: ${{ secrets.RELAY_API_KEY }}
+          POC_JOB_TYPE: tg_cache_pipeline_gh_poc
+          POC_JOB_ID: ${{ inputs.job_id }}
+          POC_DRY_RUN: ${{ inputs.dry_run }}
+          POC_MAX_RUNTIME_MIN: '330'
+          OUTPUT_ROOT: /tmp/output
+          MUSIC_DIR: /tmp/music
+          PYTHONUNBUFFERED: '1'
+        run: python hf_workers/github_actions/poc_runner.py
