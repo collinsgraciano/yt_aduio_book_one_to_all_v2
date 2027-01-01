@@ -65,8 +65,10 @@ RETURNING job_id;
    被 GitHub 强杀时，下一次运行启动时会自动把心跳超时（>15 分钟）的 POC 任务重新入队。
 2. **无常驻地址**：中继无法 ``/health`` 探测或 ``/process`` 触发，现阶段靠手动/API 触发；
    后续整合时需在中继加 GitHub 调度分支（用 Actions API 查 `in_progress` run 数当槽位）。
-3. **每次冷启动**：checkout + apt + pip 约 2~4 分钟；`/tmp/music` 已用 `actions/cache` 缓存，
-   首次仍需下载 171 MB BGM 包。
-4. **磁盘 14 GB**：长书中间产物需留意空间；短书（2 章解读）验证无压力。
-5. **公开日志**：公开仓库的 Actions 日志任何人可见，已做脱敏，但整合前仍需审计一遍 pipeline 输出。
-6. **续跑**：进程被杀会丢失本地中间文件，依赖 DB `book_processing_states` 续跑（会重做部分下载/降噪）。
+3. **DeepFilter 前置**：`pipeline` 包 import 时会固定读取 `/data/output/.deepfilter`，Actions runner 上该目录
+   默认不可写。`poc_runner.py` 会在认领任务前自动 `sudo` 建目录并下载 `deep-filter-0.5.6` 二进制到该路径。
+4. **每次冷启动**：实测首次 dry-run 总耗时约 53 秒（含 checkout、apt、pip、BGM 包 163 MB 下载）；
+   `/tmp/music` 已用 `actions/cache` 缓存，后续可更快。
+5. **磁盘**：实测 `ubuntu-latest` 空闲 84 GB（文档标注 14 GB SSD 为最低规格），2 章解读类短书无压力。
+6. **公开日志**：公开仓库的 Actions 日志任何人可见，已做脱敏，但整合前仍需审计一遍 pipeline 输出。
+7. **续跑**：进程被杀会丢失本地中间文件，依赖 DB `book_processing_states` 续跑（会重做部分下载/降噪）。

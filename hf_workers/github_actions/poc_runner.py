@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -95,6 +96,47 @@ def _install_redaction() -> None:
         fmt = getattr(getattr(h, "formatter", None), "_fmt", None) or "%(asctime)s [%(levelname)s] %(message)s"
         datefmt = getattr(getattr(h, "formatter", None), "datefmt", None) or "%Y-%m-%d %H:%M:%S"
         h.setFormatter(RedactingFormatter(fmt, datefmt))
+
+
+DEEPFILTER_BIN = "deep-filter-0.5.6-x86_64-unknown-linux-musl"
+DEEPFILTER_URL = (
+    "https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/" + DEEPFILTER_BIN
+)
+# pipeline/deepfilter.py 在 import 时固定使用 cfg 默认 OUTPUT_ROOT=/data/output，
+# 且 pipeline 包 __init__ 会在 apply_runtime_config 之前就 import deepfilter，
+# 所以 Actions runner 上必须先让 /data/output/.deepfilter 可写并放好二进制。
+DEEPFILTER_DIR = "/data/output/.deepfilter"
+
+
+def _ensure_deepfilter() -> None:
+    target = os.path.join(DEEPFILTER_DIR, DEEPFILTER_BIN)
+    try:
+        os.makedirs(DEEPFILTER_DIR, exist_ok=True)
+    except PermissionError:
+        subprocess.run(["sudo", "-n", "mkdir", "-p", DEEPFILTER_DIR], check=False)
+        user = os.environ.get("USER") or ""
+        if user:
+            subprocess.run(["sudo", "-n", "chown", "-R", f"{user}:{user}", "/data"], check=False)
+    try:
+        os.makedirs(DEEPFILTER_DIR, exist_ok=True)
+    except Exception as e:  # noqa: BLE001
+        log(f"[DeepFilter] 无法创建目录 {DEEPFILTER_DIR}: {e}", "warning")
+        return
+    if os.path.exists(target) and os.path.getsize(target) > 1000:
+        os.chmod(target, 0o755)
+        return
+    tmp = target + ".part"
+    log(f"[DeepFilter] 下载二进制 → {target}")
+    try:
+        subprocess.run(
+            ["curl", "-fsSL", "--retry", "3", "-m", "180", "-o", tmp, DEEPFILTER_URL],
+            check=True,
+        )
+        os.replace(tmp, target)
+        os.chmod(target, 0o755)
+        log("[DeepFilter] 二进制就绪")
+    except Exception as e:  # noqa: BLE001
+        log(f"[DeepFilter] 预下载失败（后续由 pipeline 自行尝试）: {e}", "warning")
 
 
 def _ensure_music(worker) -> int:
@@ -260,6 +302,7 @@ def main() -> int:
     worker.WORKER_ID = WORKER_ID
     worker._ensure_pipeline_importable = lambda: None  # pipeline 通过仓库根目录 sys.path 导入
     _install_redaction()
+    _ensure_deepfilter()
 
     if DRY_RUN:
         return _dry_run(worker)
