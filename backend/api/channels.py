@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import time
+from datetime import datetime
 import requests as _requests
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from ..models.channel import ChannelCreate, ChannelUpdate
@@ -107,16 +111,54 @@ def batch_delete_channels(body: BatchChannelNamesRequest):
 
 
 @router.get("/export")
-def export_channels():
-    """一键导出全部频道（含运行配置 / OAuth 密钥 / 凭证 / 运行时设置），用于备份与恢复。"""
-    return channel_service.export_all_channels()
+def export_channels(format: str = Query("zip", description="备份格式：zip（含每个频道独立授权文件）或 json")):
+    """一键导出全部频道（含运行配置 / OAuth client_secret / 凭证 / 运行时设置）。
+
+    默认返回 ZIP：channels.json + 每个频道独立的 client_secret.json / token.json / config.json 等文件；
+    format=json 返回旧版单个 JSON 文件（内容与 channels.json 一致）。
+    """
+    payload = channel_service.export_all_channels()
+    if str(format).lower() == "json":
+        return JSONResponse(payload)
+    data = channel_service.build_channels_backup_zip(payload)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="channels_backup_{stamp}.zip"',
+            "X-Channel-Count": str(payload.get("count", len(payload.get("channels") or []))),
+        },
+    )
 
 
 @router.post("/import")
-def import_channels(body: dict):
-    """一键导入恢复频道（按频道名去重：已存在或文件内重复的频道自动跳过，不覆盖现有频道）。"""
+async def import_channels(request: Request):
+    """一键导入恢复频道（支持 ZIP 备份包与 JSON 备份）。
+
+    按频道名去重：已存在或文件内重复的频道自动跳过，不覆盖现有频道。
+    请求体可为：ZIP 二进制（Content-Type: application/zip）、JSON 备份对象，
+    或 {"zip_base64": "..."}（前端上传 ZIP 时使用）。
+    """
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="导入内容为空")
     try:
-        result = channel_service.import_channels(body)
+        if raw[:4] == b"PK\x03\x04":
+            result = channel_service.import_channels_zip(raw)
+        else:
+            try:
+                body = json.loads(raw.decode("utf-8-sig"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise HTTPException(status_code=400, detail="文件不是合法的 JSON 或 ZIP 备份包")
+            if isinstance(body, dict) and body.get("zip_base64"):
+                try:
+                    zip_bytes = base64.b64decode(str(body["zip_base64"]))
+                except Exception:
+                    raise HTTPException(status_code=400, detail="zip_base64 不是合法的 Base64 编码")
+                result = channel_service.import_channels_zip(zip_bytes)
+            else:
+                result = channel_service.import_channels(body)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"ok": True, **result}

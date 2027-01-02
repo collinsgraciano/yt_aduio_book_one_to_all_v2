@@ -2,6 +2,8 @@
 
 覆盖：
   - 频道导出结构（频道 + 配置 + OAuth 密钥 + 凭证 + 运行时设置）
+  - 频道导出 ZIP 包（channels.json + 每频道独立 client_secret.json / token.json / config.json 等）
+  - 频道导入 ZIP 包（以 channels.json 为主并从独立授权文件补全、无 channels.json 的文件夹备份包）
   - 频道导入去重：已存在同名频道跳过、文件内重复跳过、非法频道名失败、新频道恢复
   - 频道恢复时剔除全局配置 Key、补齐频道名/项目标记/代理、无凭证不标记已授权
   - 全局设置导出结构
@@ -10,6 +12,9 @@
 
 from __future__ import annotations
 
+import io
+import json
+import zipfile
 from contextlib import contextmanager
 
 import pytest
@@ -71,6 +76,187 @@ def _export_rows(sql_text: str):
     if "FROM public.channel_runtime_settings" in sql_text:
         return [{"channel_name": "ch_a", "setting_key": "podcast_longform_show_playlist_id", "setting_value": "PL1"}]
     return []
+
+
+# ---------------------------------------------------------------------------
+# 频道导出 ZIP 包（独立授权文件）
+# ---------------------------------------------------------------------------
+
+def _sample_export_payload():
+    return {
+        "format": channel_service.CHANNELS_BACKUP_FORMAT,
+        "version": channel_service.CHANNELS_BACKUP_VERSION,
+        "exported_at": "2027-01-01T00:00:00+00:00",
+        "count": 3,
+        "channels": [
+            {
+                "channel_name": "ch_a",
+                "display_name": "频道A",
+                "description": "a@example.com",
+                "group_name": "G1",
+                "proxy": "socks5://1.2.3.4:1080",
+                "is_active": True,
+                "oauth_status": "authorized",
+                "last_auth_at": "2027-01-01T00:00:00+00:00",
+                "youtube_channel_id": "UC1",
+                "oauth_client_secret": {"installed": {"client_id": "cid-a", "client_secret": "cs-a"}},
+                "config": {"PROJECT_FLAG": "ch_a", "MAX_PROCESS_COUNT": 1},
+                "credentials": {"refresh_token": "rt-a", "token": "tok-a"},
+                "runtime_settings": {"podcast_longform_show_playlist_id": "PL1"},
+            },
+            {
+                "channel_name": "ch:b?c",  # 含文件系统非法字符，目录名应被清洗
+                "display_name": "频道B",
+                "description": "",
+                "group_name": "",
+                "proxy": "",
+                "is_active": True,
+                "oauth_status": "pending",
+                "last_auth_at": None,
+                "youtube_channel_id": "",
+                "oauth_client_secret": None,
+                "config": {},
+                "credentials": None,
+                "runtime_settings": {},
+            },
+            {
+                "channel_name": "ch_a",  # 重复名：目录名需避免冲突
+                "display_name": "频道A2",
+                "oauth_client_secret": {"web": {"client_id": "cid-a2"}},
+                "config": {},
+                "credentials": None,
+                "runtime_settings": {},
+            },
+        ],
+    }
+
+
+def test_build_channels_backup_zip_contains_channel_files():
+    payload = _sample_export_payload()
+
+    raw = channel_service.build_channels_backup_zip(payload)
+    zf = zipfile.ZipFile(io.BytesIO(raw))
+    names = set(zf.namelist())
+
+    assert "README.txt" in names
+    assert "channels.json" in names
+    assert json.loads(zf.read("channels.json").decode("utf-8"))["channels"][0]["channel_name"] == "ch_a"
+
+    assert "channels/ch_a/channel.json" in names
+    assert "channels/ch_a/client_secret.json" in names
+    assert "channels/ch_a/token.json" in names
+    assert "channels/ch_a/config.json" in names
+    assert "channels/ch_a/runtime_settings.json" in names
+    # client_secret.json / token.json 为独立合法 JSON 文件，内容与导出数据一致
+    assert json.loads(zf.read("channels/ch_a/client_secret.json")) == {"installed": {"client_id": "cid-a", "client_secret": "cs-a"}}
+    assert json.loads(zf.read("channels/ch_a/token.json")) == {"refresh_token": "rt-a", "token": "tok-a"}
+    assert json.loads(zf.read("channels/ch_a/config.json")) == {"PROJECT_FLAG": "ch_a", "MAX_PROCESS_COUNT": 1}
+    assert json.loads(zf.read("channels/ch_a/runtime_settings.json")) == {"podcast_longform_show_playlist_id": "PL1"}
+    meta = json.loads(zf.read("channels/ch_a/channel.json"))
+    assert meta["description"] == "a@example.com"
+    assert "oauth_client_secret" not in meta and "credentials" not in meta
+
+    # 非法字符清洗 + 同名目录去重
+    assert "channels/ch_b_c/channel.json" in names
+    assert not any("?" in n or ":" in n for n in names)
+    assert "channels/ch_a_2/client_secret.json" in names
+    assert "channels/ch_a_2/token.json" not in names  # ch_a 重复项无凭证
+    # 无凭证/无密钥的频道不生成授权文件
+    assert "channels/ch_b_c/client_secret.json" not in names
+    assert "channels/ch_b_c/token.json" not in names
+    # ZIP 可被重新读取用于导入
+    assert zf.testzip() is None
+
+
+def test_import_channels_zip_prefers_channels_json_and_fills_from_files(monkeypatch):
+    """ZIP 内 channels.json 缺少密钥/凭证时，用频道文件夹中的 client_secret.json / token.json 补全。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("channels.json", json.dumps({
+            "format": channel_service.CHANNELS_BACKUP_FORMAT,
+            "version": 1,
+            "channels": [
+                {"channel_name": "ch_a", "config": {}, "oauth_client_secret": None, "credentials": None},
+            ],
+        }))
+        zf.writestr("channels/ch_a/channel.json", json.dumps({"channel_name": "ch_a", "description": "a@example.com"}))
+        zf.writestr("channels/ch_a/client_secret.json", json.dumps({"installed": {"client_id": "cid-file"}}))
+        zf.writestr("channels/ch_a/token.json", json.dumps({"refresh_token": "rt-file"}))
+        zf.writestr("channels/ch_a/config.json", json.dumps({"MAX_PROCESS_COUNT": 2}))
+
+    restored = []
+
+    monkeypatch.setattr(channel_service, "find_channel_name_conflict", lambda *a, **k: None)
+    monkeypatch.setattr(channel_service, "_restore_channel", lambda name, item: restored.append((name, item)))
+
+    res = channel_service.import_channels_zip(buf.getvalue())
+
+    assert res["source"] == "zip"
+    assert res["imported"] == 1
+    name, item = restored[0]
+    assert name == "ch_a"
+    assert item["oauth_client_secret"] == {"installed": {"client_id": "cid-file"}}
+    assert item["credentials"] == {"refresh_token": "rt-file"}
+    assert item["config"] == {"MAX_PROCESS_COUNT": 2}
+    assert item["description"] == "a@example.com"
+
+
+def test_import_channels_zip_without_channels_json_uses_channel_dirs(monkeypatch):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("channels/ch_new/channel.json", json.dumps({
+            "channel_name": "ch_new", "display_name": "新频道", "description": "new@example.com",
+            "proxy": "socks5://5.6.7.8:1080", "is_active": True, "oauth_status": "authorized",
+        }))
+        zf.writestr("channels/ch_new/client_secret.json", json.dumps({"installed": {"client_id": "cid-new"}}))
+        zf.writestr("channels/ch_new/token.json", json.dumps({"refresh_token": "rt-new"}))
+        zf.writestr("channels/ch_new/config.json", json.dumps({"PROJECT_FLAG": "ch_new"}))
+        zf.writestr("channels/ch_new/runtime_settings.json", json.dumps({"podcast_longform_show_playlist_id": "PL2"}))
+
+    restored = []
+    monkeypatch.setattr(channel_service, "find_channel_name_conflict", lambda *a, **k: None)
+    monkeypatch.setattr(channel_service, "_restore_channel", lambda name, item: restored.append((name, item)))
+
+    res = channel_service.import_channels_zip(buf.getvalue())
+
+    assert res["imported"] == 1
+    name, item = restored[0]
+    assert name == "ch_new"
+    assert item["display_name"] == "新频道"
+    assert item["oauth_status"] == "authorized"
+    assert item["oauth_client_secret"] == {"installed": {"client_id": "cid-new"}}
+    assert item["credentials"] == {"refresh_token": "rt-new"}
+    assert item["config"] == {"PROJECT_FLAG": "ch_new"}
+    assert item["runtime_settings"] == {"podcast_longform_show_playlist_id": "PL2"}
+
+
+def test_import_channels_zip_skips_existing_and_handles_bad_archives(monkeypatch):
+    payload = _sample_export_payload()
+    raw = channel_service.build_channels_backup_zip(payload)
+
+    monkeypatch.setattr(
+        channel_service, "find_channel_name_conflict",
+        lambda name, exclude_channel=None: name if name == "ch_a" else None,
+    )
+    restored = []
+    monkeypatch.setattr(channel_service, "_restore_channel", lambda name, item: restored.append(name))
+
+    res = channel_service.import_channels_zip(raw)
+    # ch_a 已存在跳过 + 重复 ch_a 文件内跳过；ch:b?c 新增
+    assert res["imported"] == 1
+    assert "ch:b?c" in restored
+    assert res["skipped_existing"] == 1
+    assert res["skipped_duplicate"] == 1
+
+    with pytest.raises(ValueError):
+        channel_service.import_channels_zip(b"")
+    with pytest.raises(ValueError):
+        channel_service.import_channels_zip(b"not a zip")
+    empty_buf = io.BytesIO()
+    with zipfile.ZipFile(empty_buf, "w") as zf:
+        zf.writestr("README.txt", "nothing here")
+    with pytest.raises(ValueError):
+        channel_service.import_channels_zip(empty_buf.getvalue())
 
 
 # ---------------------------------------------------------------------------

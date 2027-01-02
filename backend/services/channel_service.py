@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
+import re
+import zipfile
 from datetime import datetime, timezone
 from typing import Optional
 from psycopg.types.json import Jsonb
@@ -845,6 +848,206 @@ def export_all_channels() -> dict:
         "count": len(items),
         "channels": items,
     }
+
+
+CHANNELS_BACKUP_README = """频道备份包说明（audiobook channels backup）
+================================================
+
+1. channels.json
+   完整频道清单（频道信息 + 运行配置 + OAuth client_secret + OAuth 凭证 + 运行时设置），
+   与本 ZIP 均可直接在「频道管理 → 导入恢复」中导入。
+
+2. channels/<频道名>/client_secret.json
+   该频道的 Google OAuth 客户端密钥文件（即 Google Cloud 下载的 client_secret.json 原始内容）。
+
+3. channels/<频道名>/token.json
+   该频道的 OAuth 授权令牌文件（含 refresh_token，可直接作为 token.json 使用）。
+
+4. channels/<频道名>/config.json
+   该频道的运行配置（频道级配置项）。
+
+5. channels/<频道名>/runtime_settings.json
+   该频道的运行时设置（频道级）。
+
+6. channels/<频道名>/channel.json
+   频道元数据（显示名、描述/邮箱、分组、代理、授权状态、YouTube 频道 ID 等）。
+
+导入恢复时会按频道名去重：已存在或包内重复的频道自动跳过，不覆盖现有频道。
+"""
+
+_SAFE_DIR_RE = re.compile(r'[<>:"|?*\\/\x00-\x1f]')
+
+
+def _safe_channel_dir(channel_name: str, used: set) -> str:
+    """把频道名转换为 ZIP 内安全的目录名（保留中文/字母数字，替换文件系统非法字符并避免重名）。"""
+    base = _SAFE_DIR_RE.sub("_", str(channel_name or "").strip()).strip(". ")
+    if not base:
+        base = "channel"
+    name = base
+    idx = 2
+    while name.lower() in used:
+        name = f"{base}_{idx}"
+        idx += 1
+    used.add(name.lower())
+    return name
+
+
+def _json_bytes(data) -> bytes:
+    return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def build_channels_backup_zip(payload: dict | None = None) -> bytes:
+    """生成频道完整备份 ZIP（channels.json + 每个频道独立授权/配置文件）。
+
+    供「频道管理 → 导出全部」下载，便于线下直接取用 client_secret.json / token.json，
+    同时整个 ZIP 可直接导回系统恢复。
+    """
+    if payload is None:
+        payload = export_all_channels()
+
+    buf = io.BytesIO()
+    used_dirs: set[str] = set()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("README.txt", CHANNELS_BACKUP_README)
+        zf.writestr("channels.json", _json_bytes(payload))
+        for item in payload.get("channels") or []:
+            if not isinstance(item, dict):
+                continue
+            ch_name = str(item.get("channel_name") or "").strip()
+            if not ch_name:
+                continue
+            folder = f"channels/{_safe_channel_dir(ch_name, used_dirs)}"
+            meta = {
+                k: item.get(k)
+                for k in (
+                    "channel_name", "display_name", "description", "group_name", "proxy",
+                    "is_active", "oauth_status", "last_auth_at", "youtube_channel_id",
+                )
+            }
+            zf.writestr(f"{folder}/channel.json", _json_bytes(meta))
+            secret = item.get("oauth_client_secret")
+            if isinstance(secret, dict) and secret:
+                zf.writestr(f"{folder}/client_secret.json", _json_bytes(secret))
+            creds = item.get("credentials")
+            if isinstance(creds, dict) and creds:
+                zf.writestr(f"{folder}/token.json", _json_bytes(creds))
+            config = item.get("config")
+            zf.writestr(f"{folder}/config.json", _json_bytes(config if isinstance(config, dict) else {}))
+            runtime = item.get("runtime_settings")
+            if isinstance(runtime, dict) and runtime:
+                zf.writestr(f"{folder}/runtime_settings.json", _json_bytes(runtime))
+    return buf.getvalue()
+
+
+def _read_zip_json(zf: zipfile.ZipFile, member: str):
+    """读取 ZIP 内 JSON 成员（不存在或非法返回 None，不抛异常）。"""
+    try:
+        raw = zf.read(member)
+    except KeyError:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def import_channels_zip(data: bytes) -> dict:
+    """从频道备份 ZIP 导入恢复。
+
+    以 channels.json 为主数据源；若频道文件夹中存在独立的 client_secret.json / token.json /
+    config.json / runtime_settings.json 且主数据缺失对应字段，则从这些文件补全。
+    也兼容没有 channels.json、只有 channels/<频道名>/... 文件的备份包。
+    """
+    if not data:
+        raise ValueError("导入文件为空")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise ValueError("ZIP 文件损坏或不是合法的 ZIP 备份包")
+
+    with zf:
+        names = zf.namelist()
+
+        base_payload = None
+        for candidate in names:
+            norm = candidate.replace("\\", "/")
+            if norm == "channels.json" or norm.endswith("/channels.json"):
+                loaded = _read_zip_json(zf, candidate)
+                if isinstance(loaded, list):
+                    base_payload = {"channels": loaded}
+                elif isinstance(loaded, dict) and isinstance(loaded.get("channels"), list):
+                    base_payload = loaded
+                if base_payload is not None:
+                    break
+
+        items: list = list(base_payload.get("channels")) if base_payload else []
+        payload: dict = dict(base_payload) if base_payload else {
+            "format": CHANNELS_BACKUP_FORMAT,
+            "version": CHANNELS_BACKUP_VERSION,
+            "channels": items,
+        }
+
+        # 收集 channels/<频道文件夹>/<文件> 成员
+        folders: dict[str, dict[str, str]] = {}
+        for candidate in names:
+            norm = candidate.replace("\\", "/")
+            m = re.search(r"(?:^|/)channels/([^/]+)/([^/]+)$", norm)
+            if not m:
+                continue
+            folder, fname = m.group(1), m.group(2)
+            folders.setdefault(folder, {})[fname.lower()] = candidate
+
+        by_name: dict[str, dict] = {}
+        for item in items:
+            if isinstance(item, dict):
+                key = str(item.get("channel_name") or "").strip().lower()
+                if key and key not in by_name:
+                    by_name[key] = item
+
+        for folder, files in folders.items():
+            meta = _read_zip_json(zf, files["channel.json"]) if "channel.json" in files else None
+            folder_name = meta.get("channel_name") if isinstance(meta, dict) else None
+            folder_name = str(folder_name or folder).strip()
+            key = folder_name.lower()
+            item = by_name.get(key)
+            if item is None:
+                item = {"channel_name": folder_name}
+                if isinstance(meta, dict):
+                    item.update({k: v for k, v in meta.items() if k != "channel_name"})
+                items.append(item)
+                by_name[key] = item
+            elif isinstance(meta, dict):
+                # 以 channels.json 为主，仅补全其中缺失/为空的元数据字段
+                for mk, mv in meta.items():
+                    if mk == "channel_name":
+                        continue
+                    if mk not in item or item.get(mk) in (None, ""):
+                        item[mk] = mv
+
+            if not item.get("oauth_client_secret") and "client_secret.json" in files:
+                sec = _read_zip_json(zf, files["client_secret.json"])
+                if isinstance(sec, dict) and sec:
+                    item["oauth_client_secret"] = sec
+            if not item.get("credentials") and "token.json" in files:
+                tok = _read_zip_json(zf, files["token.json"])
+                if isinstance(tok, dict) and tok:
+                    item["credentials"] = tok
+            if not item.get("config") and "config.json" in files:
+                cfg = _read_zip_json(zf, files["config.json"])
+                if isinstance(cfg, dict):
+                    item["config"] = cfg
+            if not item.get("runtime_settings") and "runtime_settings.json" in files:
+                rt = _read_zip_json(zf, files["runtime_settings.json"])
+                if isinstance(rt, dict):
+                    item["runtime_settings"] = rt
+
+        if not items:
+            raise ValueError("ZIP 备份包中未找到频道数据（缺少 channels.json 与 channels/ 目录）")
+
+        payload["channels"] = items
+        result = import_channels(payload)
+        result["source"] = "zip"
+        return result
 
 
 def _restore_channel(channel_name: str, item: dict) -> None:
