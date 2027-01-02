@@ -6,6 +6,9 @@
 <div class="d-flex justify-content-between align-items-center mb-4">
     <h3><i class="bi bi-youtube"></i> 频道管理</h3>
     <div>
+        <button class="btn btn-outline-success" onclick="exportAllChannels()" title="一键导出全部频道（含配置 / OAuth 密钥 / 凭证）为 JSON 备份文件"><i class="bi bi-download"></i> 导出全部</button>
+        <button class="btn btn-outline-primary" onclick="triggerChannelsImport()" title="一键从备份文件导入恢复频道（同名频道自动跳过）"><i class="bi bi-upload"></i> 导入恢复</button>
+        <input type="file" id="channels-import-file" accept=".json,application/json" class="d-none" onchange="onChannelsImportFileChange(this)">
         <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#addModal"><i class="bi bi-plus-lg"></i> 新增频道</button>
         <button class="btn btn-outline-info" onclick="loadDefaults()"><i class="bi bi-gear"></i> 默认配置</button>
     </div>
@@ -1368,6 +1371,77 @@ document.getElementById('btn-desc-history').addEventListener('show.bs.dropdown',
 document.getElementById('addModal').addEventListener('hidden.bs.modal', () => {
     setChannelNameError('');
 });
+
+// ═══════════════════════════════════════════
+// 一键导出 / 导入恢复（全部频道）
+// ═══════════════════════════════════════════
+
+function _backupFileStamp() {
+    const d = new Date();
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function _downloadJsonFile(filename, data) {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+async function exportAllChannels() {
+    try {
+        const data = await api('/api/channels/export');
+        if (!data || !Array.isArray(data.channels)) throw new Error('导出数据格式异常');
+        _downloadJsonFile(`channels_backup_${_backupFileStamp()}.json`, data);
+        showToast(`已导出全部 ${data.count ?? data.channels.length} 个频道`);
+    } catch (e) {
+        showToast('导出失败: ' + e.message, 'danger');
+    }
+}
+
+function triggerChannelsImport() {
+    const input = document.getElementById('channels-import-file');
+    if (!input) return;
+    input.value = '';
+    input.click();
+}
+
+async function onChannelsImportFileChange(input) {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    try {
+        const text = await file.text();
+        let payload;
+        try { payload = JSON.parse(text); } catch (e) { throw new Error('文件不是合法的 JSON'); }
+        const list = Array.isArray(payload) ? payload : (payload && Array.isArray(payload.channels) ? payload.channels : null);
+        if (!list) throw new Error('文件格式不正确：缺少 channels 列表');
+        if (list.length === 0) { showToast('备份文件中没有频道数据', 'warning'); return; }
+        const exportedAt = payload && payload.exported_at ? `\n备份导出时间：${payload.exported_at}` : '';
+        if (!confirm(`确认从备份文件「${file.name}」导入恢复 ${list.length} 个频道？${exportedAt}\n\n去重规则：频道名已存在或文件内重复的频道将自动跳过（不会覆盖现有频道）。`)) return;
+        const res = await api('/api/channels/import', { method: 'POST', body: JSON.stringify(payload) });
+        let msg = `<i class="bi bi-upload"></i> 导入完成：新增 <strong>${res.imported}</strong> 个频道`;
+        if (res.skipped_existing) msg += `，已存在跳过 ${res.skipped_existing} 个`;
+        if (res.skipped_duplicate) msg += `，文件内重复跳过 ${res.skipped_duplicate} 个`;
+        if (res.failed) msg += `，失败 ${res.failed} 个`;
+        const detailParts = [];
+        if (res.skipped_existing_names && res.skipped_existing_names.length) detailParts.push(`已存在跳过：${_escHtml(res.skipped_existing_names.join('、'))}`);
+        if (res.skipped_duplicate_names && res.skipped_duplicate_names.length) detailParts.push(`文件内重复跳过：${_escHtml(res.skipped_duplicate_names.join('、'))}`);
+        if (res.failed_items && res.failed_items.length) detailParts.push(`失败：${_escHtml(res.failed_items.map(f => `${f.channel_name}（${f.error}）`).join('；'))}`);
+        setChannelBatchResult(msg + (detailParts.length ? `<div class="mt-1">${detailParts.join('<br>')}</div>` : ''), res.failed ? 'warning' : 'success');
+        showToast(`导入完成：新增 ${res.imported} 个${res.skipped ? `，跳过 ${res.skipped} 个` : ''}${res.failed ? `，失败 ${res.failed} 个` : ''}`);
+        loadChannels();
+    } catch (e) {
+        showToast('导入失败: ' + e.message, 'danger');
+    } finally {
+        input.value = '';
+    }
+}
 
 loadChannels().then(() => {
     // 从频道详情页「新建频道」跳转 /channels?new=1：自动打开新增频道弹窗

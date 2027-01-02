@@ -56,6 +56,29 @@ def save_global_settings_batch(body: BatchSettingUpdate):
     return {"message": f"已保存 {result['saved']} 项设置", **result}
 
 
+@router.get("/global-settings/export")
+def export_global_settings():
+    """一键导出全部全局设置配置（含密钥明文，请妥善保管导出文件）。"""
+    return config_service.export_global_settings()
+
+
+@router.post("/global-settings/import")
+def import_global_settings(body: dict):
+    """一键导入恢复全局设置配置（按配置项 key 去重，已存在项用文件值覆盖）。"""
+    try:
+        result = config_service.import_global_settings(body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {
+        "ok": True,
+        "message": (
+            f"已导入 {result['imported']} 项配置"
+            f"（新增 {result['created']}，更新 {result['updated']}，未变化 {result['unchanged']}）"
+        ),
+        **result,
+    }
+
+
 @router.get("/dashboard-stats")
 def get_dashboard_stats():
     """获取仪表盘统计数据。"""

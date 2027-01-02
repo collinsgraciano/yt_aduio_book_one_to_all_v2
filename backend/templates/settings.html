@@ -14,6 +14,9 @@
 <div class="d-flex justify-content-between align-items-center mb-4">
     <h3><i class="bi bi-gear"></i> 全局设置</h3>
     <div class="d-flex align-items-center gap-2">
+        <button class="btn btn-sm btn-outline-success" type="button" onclick="exportGlobalSettings()" title="一键导出全部全局设置配置为 JSON 备份文件"><i class="bi bi-download"></i> 导出配置</button>
+        <button class="btn btn-sm btn-outline-primary" type="button" onclick="triggerSettingsImport()" title="一键从备份文件导入恢复全局设置（按配置项 key 去重覆盖）"><i class="bi bi-upload"></i> 导入恢复</button>
+        <input type="file" id="settings-import-file" accept=".json,application/json" class="d-none" onchange="onSettingsImportFileChange(this)">
         <button class="btn btn-sm btn-outline-secondary" type="button" onclick="resetCategoryOrder()" title="清除自定义分类排序，恢复默认顺序">
             <i class="bi bi-arrow-counterclockwise"></i> 默认排序
         </button>
@@ -823,6 +826,67 @@ async function saveAiChannels() {
         await loadSettings();
     } catch (e) {
         showToast('保存通道配置失败: ' + e.message, 'danger');
+    }
+}
+
+// ═══════════════════════════════════════════
+// 一键导出 / 导入恢复（全部全局设置）
+// ═══════════════════════════════════════════
+
+function _settingsBackupStamp() {
+    const d = new Date();
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+async function exportGlobalSettings() {
+    try {
+        const data = await api('/api/config/global-settings/export');
+        if (!data || !Array.isArray(data.settings)) throw new Error('导出数据格式异常');
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `global_settings_backup_${_settingsBackupStamp()}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        showToast(`已导出全部 ${data.count ?? data.settings.length} 项全局设置`);
+    } catch (e) {
+        showToast('导出失败: ' + e.message, 'danger');
+    }
+}
+
+function triggerSettingsImport() {
+    const input = document.getElementById('settings-import-file');
+    if (!input) return;
+    input.value = '';
+    input.click();
+}
+
+async function onSettingsImportFileChange(input) {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    try {
+        const text = await file.text();
+        let payload;
+        try { payload = JSON.parse(text); } catch (e) { throw new Error('文件不是合法的 JSON'); }
+        const list = Array.isArray(payload) ? payload : (payload && (Array.isArray(payload.settings) || (payload.settings && typeof payload.settings === 'object')) ? payload.settings : null);
+        if (!list) throw new Error('文件格式不正确：缺少 settings 配置列表');
+        const count = Array.isArray(list) ? list.length : Object.keys(list).length;
+        if (!count) { showToast('备份文件中没有配置数据', 'warning'); return; }
+        if (!confirm(`确认从备份文件「${file.name}」导入恢复 ${count} 项全局设置？\n\n去重规则：按配置项 key 去重，文件中重复的 key 以最后一项为准；已存在的配置项将用文件中的值覆盖。`)) return;
+        const res = await api('/api/config/global-settings/import', { method: 'POST', body: JSON.stringify(payload) });
+        let msg = `导入完成：新增 ${res.created} 项，更新 ${res.updated} 项，未变化 ${res.unchanged} 项`;
+        if (res.skipped_invalid) msg += `，忽略无效项 ${res.skipped_invalid} 项`;
+        if (res.errors && res.errors.length) msg += `，失败 ${res.errors.length} 项`;
+        showToast(msg, res.errors && res.errors.length ? 'warning' : 'success');
+        await loadSettings();
+    } catch (e) {
+        showToast('导入失败: ' + e.message, 'danger');
+    } finally {
+        input.value = '';
     }
 }
 

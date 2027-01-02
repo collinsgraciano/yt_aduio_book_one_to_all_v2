@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Optional
 from psycopg.types.json import Jsonb
@@ -10,6 +11,8 @@ from psycopg import sql
 
 from ..database import fetch_one, fetch_all, execute, table_identifier, transaction
 from ..config_schema import DEFAULT_CONFIG, coerce_value, CONFIG_SCHEMA
+
+logger = logging.getLogger(__name__)
 
 
 # 新增频道时跳过用户自定义默认值的 Key（自动设置或另有管理入口）
@@ -761,3 +764,235 @@ def get_channel_proxy(channel_name: str) -> str:
     if not row:
         return ""
     return str(row.get("proxy") or "").strip()
+
+
+# ═══════════════════════════════════════════════════════════
+# 一键导出 / 导入恢复（全部频道）
+# ═══════════════════════════════════════════════════════════
+
+CHANNELS_BACKUP_FORMAT = "audiobook-channels-backup"
+CHANNELS_BACKUP_VERSION = 1
+
+
+def _iso_dt(value):
+    """datetime → ISO 字符串；None 原样返回。"""
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _parse_dt(value):
+    """把 ISO 时间字符串解析为 datetime（无法解析返回 None）。"""
+    if not value:
+        return None
+    if hasattr(value, "isoformat"):
+        return value
+    try:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def export_all_channels() -> dict:
+    """导出全部频道（含运行配置、OAuth client_secret、OAuth 凭证、运行时设置），用于备份/恢复。"""
+    channels = fetch_all(sql.SQL("""
+        SELECT channel_name, display_name, description, group_name, proxy,
+               is_active, oauth_status, last_auth_at, youtube_channel_id, oauth_client_secret
+        FROM public.channels
+        ORDER BY created_at, channel_name
+    """))
+    configs = {
+        r["channel_name"]: r.get("config_json")
+        for r in fetch_all(sql.SQL("SELECT channel_name, config_json FROM public.channel_configs"))
+    }
+    credentials = {
+        r["channel_name"]: r.get("token_json")
+        for r in fetch_all(sql.SQL("SELECT channel_name, token_json FROM public.youtube_credentials"))
+    }
+    runtime: dict[str, dict] = {}
+    for r in fetch_all(sql.SQL(
+        "SELECT channel_name, setting_key, setting_value FROM public.channel_runtime_settings"
+    )):
+        runtime.setdefault(r["channel_name"], {})[r["setting_key"]] = r.get("setting_value") or ""
+
+    items: list[dict] = []
+    for ch in channels:
+        name = ch["channel_name"]
+        items.append({
+            "channel_name": name,
+            "display_name": ch.get("display_name") or "",
+            "description": ch.get("description") or "",
+            "group_name": ch.get("group_name") or "",
+            "proxy": ch.get("proxy") or "",
+            "is_active": bool(ch.get("is_active", True)),
+            "oauth_status": ch.get("oauth_status") or "pending",
+            "last_auth_at": _iso_dt(ch.get("last_auth_at")),
+            "youtube_channel_id": ch.get("youtube_channel_id") or "",
+            "oauth_client_secret": ch.get("oauth_client_secret"),
+            "config": dict(configs.get(name) or {}),
+            "credentials": credentials.get(name),
+            "runtime_settings": runtime.get(name, {}),
+        })
+    return {
+        "format": CHANNELS_BACKUP_FORMAT,
+        "version": CHANNELS_BACKUP_VERSION,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "count": len(items),
+        "channels": items,
+    }
+
+
+def _restore_channel(channel_name: str, item: dict) -> None:
+    """把备份中的单个频道写回数据库（频道 + 配置 + OAuth 密钥 + 凭证 + 运行时设置，单事务）。"""
+    from ..config_schema import GLOBAL_CONFIG_KEYS, CHANNEL_SPECIFIC_KEYS
+
+    proxy = str(item.get("proxy") or "").strip()
+    display_name = str(item.get("display_name") or "").strip() or channel_name
+    description = str(item.get("description") or "")
+    group_name = str(item.get("group_name") or "").strip()
+    youtube_channel_id = str(item.get("youtube_channel_id") or "").strip() or None
+
+    is_active = item.get("is_active", True)
+    if isinstance(is_active, str):
+        is_active = is_active.strip().lower() not in ("false", "0", "no", "off", "")
+    is_active = bool(is_active)
+
+    oauth_secret = item.get("oauth_client_secret") or None
+    if not isinstance(oauth_secret, dict):
+        oauth_secret = None
+    credentials = item.get("credentials") or None
+    if not isinstance(credentials, dict) or not credentials:
+        credentials = None
+
+    # 没有凭证不能标记为已授权
+    oauth_status = str(item.get("oauth_status") or "").strip()
+    if not credentials:
+        if oauth_status in ("", "authorized"):
+            oauth_status = "pending"
+    elif not oauth_status:
+        oauth_status = "authorized"
+
+    config = item.get("config") or {}
+    if not isinstance(config, dict):
+        config = {}
+    channel_config = {k: v for k, v in config.items() if k not in GLOBAL_CONFIG_KEYS}
+    if not channel_config:
+        channel_config = {k: v for k, v in DEFAULT_CONFIG.items() if k not in GLOBAL_CONFIG_KEYS}
+        for k, v in get_new_channel_defaults().items():
+            if k in CHANNEL_SPECIFIC_KEYS and k not in _AUTO_SET_KEYS:
+                channel_config[k] = coerce_value(k, v)
+    if not str(channel_config.get("YOUTUBE_CHANNEL_NAME") or "").strip():
+        channel_config["YOUTUBE_CHANNEL_NAME"] = channel_name
+    if not str(channel_config.get("PROJECT_FLAG") or "").strip():
+        channel_config["PROJECT_FLAG"] = channel_name
+    # 代理以 channels.proxy 为准，同步到频道配置（pipeline 读取此 Key）
+    channel_config["YOUTUBE_UPLOAD_PROXIES"] = proxy
+
+    runtime_settings = item.get("runtime_settings") or {}
+    if not isinstance(runtime_settings, dict):
+        runtime_settings = {}
+
+    with transaction() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("""
+                INSERT INTO public.channels
+                    (channel_name, display_name, description, is_active, oauth_status,
+                     oauth_client_secret, last_auth_at, proxy, group_name, youtube_channel_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """), (
+                channel_name, display_name, description, is_active, oauth_status,
+                Jsonb(oauth_secret) if oauth_secret else None,
+                _parse_dt(item.get("last_auth_at")),
+                proxy or None, group_name, youtube_channel_id,
+            ))
+            cur.execute(sql.SQL("""
+                INSERT INTO public.channel_configs (channel_name, config_json, config_version)
+                VALUES (%s, %s, 1)
+                ON CONFLICT (channel_name) DO NOTHING
+            """), (channel_name, Jsonb(channel_config)))
+            if credentials:
+                cur.execute(sql.SQL("""
+                    INSERT INTO public.youtube_credentials (channel_name, token_json)
+                    VALUES (%s, %s)
+                    ON CONFLICT (channel_name) DO NOTHING
+                """), (channel_name, Jsonb(credentials)))
+            for setting_key, setting_value in runtime_settings.items():
+                key = str(setting_key or "").strip()
+                if not key:
+                    continue
+                cur.execute(sql.SQL("""
+                    INSERT INTO public.channel_runtime_settings (channel_name, setting_key, setting_value)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (channel_name, setting_key) DO NOTHING
+                """), (channel_name, key, "" if setting_value is None else str(setting_value)))
+
+
+def _extract_import_channel_items(payload) -> list:
+    """兼容 {channels:[...]} 备份格式与裸数组格式。"""
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = payload.get("channels")
+    else:
+        items = None
+    if not isinstance(items, list):
+        raise ValueError("导入文件格式不正确：缺少 channels 列表")
+    return items
+
+
+def import_channels(payload) -> dict:
+    """导入恢复频道备份（去重：已存在同名频道或文件内重复的频道一律跳过，不覆盖现有频道）。
+
+    跳过显示名/描述/代理的重复校验（恢复备份时这些字段天然可能与现有频道相同），
+    只按频道名（不区分大小写、忽略首尾空格）去重。
+    """
+    items = _extract_import_channel_items(payload)
+
+    imported_names: list[str] = []
+    skipped_existing: list[str] = []
+    skipped_duplicate: list[str] = []
+    failed_items: list[dict] = []
+    seen: set[str] = set()
+
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            failed_items.append({"channel_name": f"#{idx + 1}", "error": "数据项不是对象"})
+            continue
+        raw_name = str(item.get("channel_name") or "")
+        try:
+            name = validate_channel_name(raw_name)
+        except ValueError as e:
+            failed_items.append({"channel_name": raw_name.strip() or f"#{idx + 1}", "error": str(e)})
+            continue
+        key = name.lower()
+        if key in seen:
+            skipped_duplicate.append(name)
+            continue
+        seen.add(key)
+        if find_channel_name_conflict(name):
+            skipped_existing.append(name)
+            continue
+        try:
+            _restore_channel(name, item)
+            imported_names.append(name)
+        except Exception as e:
+            logger.warning("导入频道 %s 失败: %s", name, e)
+            failed_items.append({"channel_name": name, "error": str(e)})
+
+    return {
+        "total": len(items),
+        "imported": len(imported_names),
+        "skipped": len(skipped_existing) + len(skipped_duplicate),
+        "skipped_existing": len(skipped_existing),
+        "skipped_duplicate": len(skipped_duplicate),
+        "failed": len(failed_items),
+        "imported_names": imported_names,
+        "skipped_existing_names": skipped_existing,
+        "skipped_duplicate_names": skipped_duplicate,
+        "failed_items": failed_items,
+    }

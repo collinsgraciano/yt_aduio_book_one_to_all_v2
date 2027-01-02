@@ -106,6 +106,22 @@ def batch_delete_channels(body: BatchChannelNamesRequest):
     return {"ok": True, **result}
 
 
+@router.get("/export")
+def export_channels():
+    """一键导出全部频道（含运行配置 / OAuth 密钥 / 凭证 / 运行时设置），用于备份与恢复。"""
+    return channel_service.export_all_channels()
+
+
+@router.post("/import")
+def import_channels(body: dict):
+    """一键导入恢复频道（按频道名去重：已存在或文件内重复的频道自动跳过，不覆盖现有频道）。"""
+    try:
+        result = channel_service.import_channels(body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, **result}
+
+
 @router.get("/{channel_name}")
 def get_channel(channel_name: str):
     """获取单个频道详情。"""

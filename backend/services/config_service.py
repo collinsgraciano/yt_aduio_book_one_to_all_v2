@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import logging
+from datetime import datetime, timezone
 
 from psycopg import sql
 from psycopg.types.json import Jsonb
@@ -15,6 +16,9 @@ from ..config_schema import (
 )
 
 logger = logging.getLogger(__name__)
+
+GLOBAL_SETTINGS_BACKUP_FORMAT = "audiobook-global-settings-backup"
+GLOBAL_SETTINGS_BACKUP_VERSION = 1
 
 
 def resolve_postgres_dsn() -> str:
@@ -134,6 +138,99 @@ def save_global_settings_batch(settings: list[dict]) -> dict:
         except Exception as e:
             errors.append({"key": key, "error": str(e)})
     return {"saved": saved, "errors": errors}
+
+
+def export_global_settings() -> dict:
+    """导出全部全局设置（含密钥明文），用于备份/恢复。"""
+    rows = get_global_settings()
+    items: list[dict] = []
+    for r in rows:
+        item = {"key": r["setting_key"], "value": r.get("setting_value") or ""}
+        if r.get("description") is not None:
+            item["description"] = r["description"]
+        if r.get("is_secret") is not None:
+            item["is_secret"] = bool(r["is_secret"])
+        items.append(item)
+    return {
+        "format": GLOBAL_SETTINGS_BACKUP_FORMAT,
+        "version": GLOBAL_SETTINGS_BACKUP_VERSION,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "count": len(items),
+        "settings": items,
+    }
+
+
+def _extract_import_settings_items(payload) -> list:
+    """兼容 {settings:[...]}、{settings:{key:value}} 与裸数组三种导入格式。"""
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        raw = payload.get("settings")
+        if isinstance(raw, dict):
+            items = [{"key": k, "value": v} for k, v in raw.items()]
+        else:
+            items = raw
+    else:
+        items = None
+    if not isinstance(items, list):
+        raise ValueError("导入文件格式不正确：缺少 settings 列表")
+    return items
+
+
+def import_global_settings(payload) -> dict:
+    """导入恢复全局设置。
+
+    去重：按配置项 key 精确去重（文件内同一 key 多次出现时以最后一项为准）；
+    已存在的 key 用文件中的值覆盖，文件中没有的 key 保持不变。
+    """
+    items = _extract_import_settings_items(payload)
+
+    deduped: dict[str, dict] = {}
+    skipped_invalid = 0
+    for item in items:
+        if not isinstance(item, dict):
+            skipped_invalid += 1
+            continue
+        key = str(item.get("key") or item.get("setting_key") or "").strip()
+        if not key:
+            skipped_invalid += 1
+            continue
+        raw_value = item.get("value", item.get("setting_value", ""))
+        entry: dict = {"key": key, "value": "" if raw_value is None else str(raw_value)}
+        if "description" in item:
+            entry["description"] = item.get("description")
+        if "is_secret" in item:
+            entry["is_secret"] = item.get("is_secret")
+        deduped[key] = entry   # 同 key 后出现者覆盖前者（去重）
+
+    existing = get_global_settings_map()
+    created = updated = unchanged = 0
+    errors: list[dict] = []
+    for key, entry in deduped.items():
+        existed = key in existing
+        if existed and (existing.get(key) or "") == entry["value"]:
+            unchanged += 1
+            continue
+        try:
+            save_global_setting(key, entry["value"], entry.get("description"), entry.get("is_secret"))
+        except Exception as e:
+            errors.append({"key": key, "error": str(e)})
+            continue
+        if existed:
+            updated += 1
+        else:
+            created += 1
+
+    return {
+        "total": len(items),
+        "unique": len(deduped),
+        "imported": created + updated,
+        "created": created,
+        "updated": updated,
+        "unchanged": unchanged,
+        "skipped_invalid": skipped_invalid,
+        "errors": errors,
+    }
 
 
 def seed_global_settings() -> dict:
