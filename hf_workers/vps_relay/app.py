@@ -3093,6 +3093,45 @@ def api_seed_jobs():
         channel, category_label or "(全部)", project_flag, max_process_count, force_reprocess,
     )
 
+    # ── 续跑优先：本频道 pending_resume=true 的断点书先投递，占用 MAX_PROCESS_COUNT 名额 ──
+    # 仅 force_reprocess=false 时启用；按断点 updated_at 升序（FIFO），避免某本书长期排不上
+    resume_books = []
+    if not force_reprocess:
+        try:
+            state_table = str(_fetch_global_setting("BOOK_STATE_TABLE") or "").strip()
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", state_table or ""):
+                state_table = "book_processing_states"
+            resume_limit = int(max_process_count) if max_process_count > 0 else 500
+            resume_query = f"""
+                SELECT b.book_id, b.book_name, b.category, b.status, b.tags
+                FROM public.{state_table} s
+                JOIN public.books b ON b.book_id = s.book_id
+                WHERE s.project_flag = %s
+                  AND COALESCE(s.pending_resume, true) = true
+                  AND COALESCE(s.state_json->>'mode', '') IN ('split_upload', 'standard_upload')
+                  AND b.deleted_at IS NULL
+                  AND NOT (COALESCE(b.tags, ARRAY[]::text[]) @> ARRAY['bad'])
+                  AND NOT (s.project_flag = ANY(
+                        regexp_split_to_array(btrim(COALESCE(b.status, '')), %s)
+                  ))
+                  AND b.book_id NOT IN (
+                      SELECT book_id FROM public.hf_jobs
+                      WHERE job_type = 'tg_cache_pipeline' AND status IN ('pending', 'processing')
+                        AND COALESCE(channel_name, '') = %s
+                  )
+                ORDER BY s.updated_at ASC
+                LIMIT %s
+            """
+            resume_books = _fetch_all(resume_query, (project_flag, r"\s*,\s*", channel, resume_limit))
+        except Exception as e:
+            logger.warning("[投递] 查询续跑断点失败，跳过续跑优先: %s", e)
+            resume_books = []
+        if resume_books:
+            logger.info(
+                "[投递] 续跑优先：频道=%s 发现 %d 本待续跑断点书，优先占用本次投递名额",
+                channel, len(resume_books),
+            )
+
     # 构建查询（与本机 pipeline 的筛选逻辑一致）
     query = """
         SELECT b.book_id, b.book_name, b.category, b.status, b.tags
@@ -3145,6 +3184,11 @@ def api_seed_jobs():
         """
         params.append(channel)
 
+    # 续跑断点书优先占位，新书候选排除它们，避免同一 (book, channel) 重复投递
+    if resume_books:
+        query += " AND b.book_id <> ALL(%s)"
+        params.append([str(b.get("book_id")) for b in resume_books])
+
     books = _fetch_all(query, params)
 
     # PROJECT_FLAG 过滤（Python 端，与本机 pipeline 逻辑一致）：
@@ -3167,17 +3211,22 @@ def api_seed_jobs():
         )
         books = filtered
 
-    # MAX_PROCESS_COUNT 限制投递数量（随机选取，避免每次都投递同一批书）
-    if max_process_count > 0 and len(books) > max_process_count:
-        import random
-        random.shuffle(books)
-        logger.info(
-            "[投递] MAX_PROCESS_COUNT 限制：%d → %d 本（随机选取）", len(books), max_process_count,
-        )
-        books = books[:max_process_count]
+    # MAX_PROCESS_COUNT 限制投递数量：续跑断点书优先占名额，剩余名额才随机抽取新书
+    if max_process_count > 0:
+        remaining_slots = max(0, int(max_process_count) - len(resume_books))
+        if len(books) > remaining_slots:
+            import random
+            random.shuffle(books)
+            logger.info(
+                "[投递] MAX_PROCESS_COUNT 限制：续跑 %d 本 + 新书 %d → %d 本（随机选取）",
+                len(resume_books), len(books), remaining_slots,
+            )
+            books = books[:remaining_slots] if remaining_slots > 0 else []
+        elif remaining_slots == 0:
+            books = []
 
     inserted = 0
-    for book in books:
+    for book in list(resume_books) + list(books):
         try:
             # ON CONFLICT DO NOTHING 配合部分唯一索引 uq_hf_jobs_active_book_channel:
             # 并发 seed 时同一 (book_id, channel_name) 只会留下一个活跃任务
@@ -3200,10 +3249,16 @@ def api_seed_jobs():
             logger.warning("插入 hf_jobs 失败 book=%s: %s", book.get("book_id"), e)
 
     logger.info(
-        "[投递] 频道=%s category=%s 筛选 %d 本 TG缓存完整书，写入 %d 个任务 (force_reprocess=%s, overrides=%s)",
-        channel, category_label or "(全部)", len(books), inserted, force_reprocess, bool(config_overrides),
+        "[投递] 频道=%s category=%s 续跑 %d 本 + 新书 %d 本，写入 %d 个任务 (force_reprocess=%s, overrides=%s)",
+        channel, category_label or "(全部)", len(resume_books), len(books), inserted,
+        force_reprocess, bool(config_overrides),
     )
-    return jsonify({"ok": True, "inserted": inserted, "total_candidates": len(books)})
+    return jsonify({
+        "ok": True,
+        "inserted": inserted,
+        "resume_candidates": len(resume_books),
+        "total_candidates": len(resume_books) + len(books),
+    })
 
 
 # ═══════════════════════════════════════════════════════════

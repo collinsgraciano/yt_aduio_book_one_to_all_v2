@@ -1086,6 +1086,66 @@ def _build_video_upload_request_body(title, description, tags, privacy_status="u
     }
 
 
+class UploadQuotaExceededError(RuntimeError):
+    """YouTube 频道当日上传条数超限（uploadLimitExceeded 等），本窗口内重试不会成功。
+
+    该错误按「延期续跑」处理：不做上传重试、不再处理同一本书剩余分片，
+    保留 book_processing_states 断点，等频道下一个上传窗口由续跑队列优先补传。
+    """
+
+    def __init__(self, message, reason="uploadLimitExceeded"):
+        super().__init__(message)
+        self.reason = str(reason or "uploadLimitExceeded")
+
+
+_UPLOAD_QUOTA_ERROR_REASONS = frozenset({
+    "uploadlimitexceeded",
+    "quotaexceeded",
+    "dailylimitexceeded",
+    "ratelimitexceeded",
+})
+
+
+def _extract_youtube_http_error_reasons(error):
+    """从 HttpError 响应体解析 error.errors[].reason（解析失败时回退文本匹配）。"""
+    reasons = []
+    content = getattr(error, "content", b"")
+    if isinstance(content, bytes):
+        body = content.decode("utf-8", errors="ignore")
+    else:
+        body = str(content or "")
+    try:
+        payload = json.loads(body) if body else {}
+    except Exception:
+        payload = {}
+    err = payload.get("error") if isinstance(payload, dict) else {}
+    if isinstance(err, dict):
+        for item in err.get("errors") or []:
+            if isinstance(item, dict) and item.get("reason"):
+                reasons.append(str(item["reason"]))
+        if err.get("reason"):
+            reasons.append(str(err["reason"]))
+        if not reasons and err.get("status"):
+            reasons.append(str(err["status"]))
+    return reasons
+
+
+def is_upload_quota_exceeded_error(error):
+    """判断异常是否为 YouTube 频道上传条数超限（uploadLimitExceeded / quotaExceeded）。"""
+    if isinstance(error, UploadQuotaExceededError):
+        return True
+    reasons = []
+    if isinstance(error, HttpError):
+        try:
+            reasons = _extract_youtube_http_error_reasons(error)
+        except Exception:
+            reasons = []
+        if any(str(r).strip().lower() in _UPLOAD_QUOTA_ERROR_REASONS for r in reasons):
+            return True
+    lowered = str(error or "").lower()
+    return any(token in lowered for token in ("uploadlimitexceeded", "quotaexceeded"))
+
+
 def _format_youtube_http_error_detail(error):
     """提取 HttpError 的 HTTP 状态码与响应体，生成可读的具体失败原因。"""
     status_code = getattr(getattr(error, "resp", None), "status", None)
@@ -1251,6 +1311,12 @@ def _upload_to_youtube_with_client(
                     continue
                 raise RuntimeError(
                     f"YouTube 上传失败: 上传途中 access_token 失效且刷新重试耗尽: {_format_youtube_http_error_detail(e)}"
+                ) from e
+            if is_upload_quota_exceeded_error(e):
+                # 频道当日上传条数超限：重试在同一窗口内必然继续失败，直接按「延期续跑」处理
+                raise UploadQuotaExceededError(
+                    f"YouTube 上传失败（频道当日上传条数已超限）: {_format_youtube_http_error_detail(e)}",
+                    reason="uploadLimitExceeded",
                 ) from e
             if status_code in {500, 502, 503, 504} and retry_count < max_retries:
                 retry_count += 1

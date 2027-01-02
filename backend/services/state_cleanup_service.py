@@ -7,10 +7,14 @@
 清理规则（满足任意一条即删除，两条都会在日志/接口里分别计数）：
   A. 已处理成功：books.status 的逗号分隔频道列表里包含该行的 project_flag
      （精确 token 匹配，不是子串匹配）→ 不需要等待 TTL，直接删。
-  B. 过期：updated_at 超过 TTL（默认 24 小时）没有更新 → 失败 / 中断 / 放弃的任务。
+  B. 过期：updated_at 超过 TTL（默认 24 小时）没有更新，且该行不是待续跑断点
+     （pending_resume=false）→ 失败 / 中断 / 放弃的任务。
 
 保护：
   - hf_jobs 里该书存在 pending / processing 任务时一律跳过（可能马上要续跑）。
+  - pending_resume=true 的待续跑断点（如 YouTube 上传配额超限延期、长音频分片）
+    不受 TTL 过期清理，保留到续跑完成（books.status 写入频道后按规则 A 删除）
+    或流水线续跑成功后自行删除。
   - TTL 由 global_settings.STATE_CLEANUP_TTL_HOURS 控制，设为 0 关闭定时清理。
 
 由 main.py lifespan 启动后台线程（start_state_cleanup），每小时跑一次。
@@ -89,6 +93,7 @@ def cleanup_stale_book_states(ttl_hours: int = DEFAULT_TTL_HOURS,
         SELECT s.book_id,
                s.project_flag,
                s.state_status,
+               s.pending_resume,
                s.updated_at,
                pg_column_size(s.state_json) AS bytes,
                (s.updated_at < now() - make_interval(hours => %s)) AS expired,
@@ -105,7 +110,8 @@ def cleanup_stale_book_states(ttl_hours: int = DEFAULT_TTL_HOURS,
                 (b.book_id IS NOT NULL AND s.project_flag = ANY(
                      regexp_split_to_array(btrim(COALESCE(b.status, '')), %s)
                 ))
-                OR (%s > 0 AND s.updated_at < now() - make_interval(hours => %s))
+                OR (%s > 0 AND s.updated_at < now() - make_interval(hours => %s)
+                    AND COALESCE(s.pending_resume, false) = false)
               )
         ORDER BY s.updated_at ASC
         LIMIT %s

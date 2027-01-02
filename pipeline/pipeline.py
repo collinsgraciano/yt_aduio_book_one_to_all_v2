@@ -194,6 +194,8 @@ from .youtube import (
     get_youtube_video_max_duration_seconds,
     authenticate_youtube_from_supabase,
     MissingYouTubeCredentialsError,
+    UploadQuotaExceededError,
+    is_upload_quota_exceeded_error,
     upload_to_youtube_detailed,
     persist_youtube_upload_receipt,
     load_youtube_upload_receipt,
@@ -272,6 +274,10 @@ class BookResult:
     estimated_total_duration_seconds: int = 0
     split_mode: bool = False
     pending_resume: bool = False
+    # 频道上传条数超限导致延期（保留断点，下次频道执行时优先续跑）
+    deferred: bool = False
+    deferred_reason: str = ""
+    deferred_part_index: int = 0
     stop_requested: bool = False
     state_path: str = ""
     audio_ready: bool = False
@@ -429,6 +435,24 @@ def prepare_standard_book_cover_and_seo_with_state(result, book_record, book_dat
 # ---------------------------------------------------------------------------
 # 单本书标准处理（原文件行 7185-7340，original version before monkey-patch）
 # ---------------------------------------------------------------------------
+def _mark_standard_quota_deferred_state(book_record, result, book_name, error_text):
+    """单本模式遭遇上传配额超限：把断点状态标记为待续跑，供下次频道执行优先捡回。"""
+    try:
+        existing_state = load_split_processing_state(book_record)
+        if not isinstance(existing_state, dict) or not existing_state:
+            existing_state = build_standard_processing_state(book_record)
+        existing_state["pending_resume"] = True
+        existing_state["last_stage"] = "standard_upload_deferred"
+        existing_state["last_error"] = str(error_text or "")[:2000]
+        existing_state["deferred"] = {
+            "reason": "uploadLimitExceeded",
+            "at": dt_module.datetime.now().isoformat(),
+        }
+        result.state_path = save_split_processing_state(book_record, existing_state)
+    except Exception as state_err:  # noqa: BLE001
+        log.warning("[%s] 记录单本模式配额延期状态失败: %s", book_name, state_err)
+
+
 def process_standard_book(result, book_record, book_data, chapters_sorted, book_dir, safe_name, book_name, category):
     enable_bgm = bool(getattr(cfg, "ENABLE_BGM_MIX", True))
     skip_existing = bool(getattr(cfg, "SKIP_EXISTING", True))
@@ -613,17 +637,31 @@ def process_standard_book(result, book_record, book_data, chapters_sorted, book_
                     privacy = str(getattr(cfg, "YOUTUBE_PRIVACY_STATUS", "schedule"))
                     category_id = str(getattr(cfg, "YOUTUBE_CATEGORY_ID", ""))
                     schedule_hours = int(getattr(cfg, "YOUTUBE_SCHEDULE_AFTER_HOURS", 24) or 24)
-                    upload_result = upload_to_youtube_detailed(
-                        video_path=result.video_path,
-                        title=final_title,
-                        description=final_desc,
-                        tags=final_tags,
-                        cover_path=result.cover_image_path,
-                        channel_name=channel,
-                        privacy_status=privacy,
-                        category_id=category_id,
-                        schedule_after_hours=schedule_hours,
-                    )
+                    try:
+                        upload_result = upload_to_youtube_detailed(
+                            video_path=result.video_path,
+                            title=final_title,
+                            description=final_desc,
+                            tags=final_tags,
+                            cover_path=result.cover_image_path,
+                            channel_name=channel,
+                            privacy_status=privacy,
+                            category_id=category_id,
+                            schedule_after_hours=schedule_hours,
+                        )
+                    except UploadQuotaExceededError as quota_err:
+                        log.error(
+                            "[%s] YouTube 频道当日上传条数已超限，单本任务标记为延期续跑（不重试）: %s",
+                            book_name,
+                            quota_err,
+                        )
+                        result.error = str(quota_err)
+                        result.pending_resume = True
+                        result.deferred = True
+                        result.deferred_reason = "uploadLimitExceeded"
+                        result.upload_ready = False
+                        _mark_standard_quota_deferred_state(book_record, result, book_name, str(quota_err))
+                        return result
                     if upload_result:
                         persist_youtube_upload_receipt(
                             upload_receipt_path,
@@ -1114,6 +1152,24 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
                     except Exception as upload_err:
                         upload_result = {}
                         last_upload_error = upload_err
+                        if isinstance(upload_err, UploadQuotaExceededError) or is_upload_quota_exceeded_error(upload_err):
+                            log.error(
+                                "[%s] 分片 %d/%d 上传 YouTube 遭遇频道当日上传条数超限，不再重试，记录断点留待下次续跑: %s",
+                                book_name,
+                                part_index,
+                                part_count,
+                                upload_err,
+                            )
+                            part_state["deferred"] = True
+                            part_state["deferred_reason"] = "uploadLimitExceeded"
+                            state["deferred"] = {
+                                "reason": "uploadLimitExceeded",
+                                "part_index": part_index,
+                                "at": dt_module.datetime.now().isoformat(),
+                            }
+                            state_ref = save_split_processing_state(book_record, state)
+                            result.state_path = state_ref
+                            raise UploadQuotaExceededError(str(upload_err)) from upload_err
                         log.error(
                             "[%s] 分片 %d/%d 第 %d/%d 次上传 YouTube 失败: %s",
                             book_name,
@@ -1183,12 +1239,25 @@ def process_split_part(result, state_ref, state, split_plan, part_plan, book_rec
         if not detail.startswith("分片 "):
             detail = f"分片 {part_index}/{part_count} 失败（阶段: {stage}）: {detail}"
         detail = detail[:2000]
+        quota_exceeded = isinstance(e, UploadQuotaExceededError) or is_upload_quota_exceeded_error(e)
         part_state["status"] = "failed"
         part_state["error"] = detail
-        state["last_stage"] = f"part_{part_index}_failed"
+        if quota_exceeded:
+            part_state["deferred"] = True
+            part_state["deferred_reason"] = "uploadLimitExceeded"
+            state["deferred"] = {
+                "reason": "uploadLimitExceeded",
+                "part_index": part_index,
+                "at": dt_module.datetime.now().isoformat(),
+            }
+            state["last_stage"] = f"part_{part_index}_deferred"
+        else:
+            state["last_stage"] = f"part_{part_index}_failed"
         state["last_error"] = detail
         state_ref = save_split_processing_state(book_record, state)
         result.state_path = state_ref
+        if quota_exceeded:
+            raise UploadQuotaExceededError(detail) from e
         raise RuntimeError(detail) from e
 
 
@@ -1286,11 +1355,32 @@ def process_split_book(result, book_record, book_data, chapters_sorted, book_dir
             err_text = str(e).strip() or e.__class__.__name__
             part_failures.append((part_plan.get("part_index"), err_text))
             log.error(
-                "[%s] 分片 %s/%s 处理失败，记录后继续处理其余分片: %s",
+                "[%s] 分片 %s/%s 处理失败: %s",
                 book_name,
                 part_plan.get("part_index"),
                 result.part_count,
                 err_text,
+            )
+            if isinstance(e, UploadQuotaExceededError) or is_upload_quota_exceeded_error(e):
+                # 频道当日上传条数超限：后面的分片必然同样失败，直接停手，避免继续下载/降噪/生成视频
+                result.deferred = True
+                result.deferred_reason = "uploadLimitExceeded"
+                try:
+                    result.deferred_part_index = int(part_plan.get("part_index") or 0)
+                except (TypeError, ValueError):
+                    result.deferred_part_index = 0
+                log.warning(
+                    "[%s] 检测到频道当日上传条数超限（分片 %s/%s），停止处理本书其余分片，保留断点等待下次续跑。",
+                    book_name,
+                    part_plan.get("part_index"),
+                    result.part_count,
+                )
+                break
+            log.info(
+                "[%s] 分片 %s/%s 失败后继续处理其余分片。",
+                book_name,
+                part_plan.get("part_index"),
+                result.part_count,
             )
             if getattr(result, "stop_requested", False):
                 break
@@ -1364,6 +1454,7 @@ def process_split_book(result, book_record, book_data, chapters_sorted, book_dir
         state["pending_resume"] = False
         state["last_error"] = ""
         state["last_stage"] = "all_parts_completed"
+        state.pop("deferred", None)
         state_ref = save_split_processing_state(book_record, state)
         result.state_path = state_ref
         state = reload_split_processing_state(book_record, fallback_state=state, book_name=book_name)
