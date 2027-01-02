@@ -235,7 +235,16 @@ def get_hf_job(job_id: int):
     )
     if not row:
         return {"ok": False, "error": f"任务 {job_id} 不存在"}
-    return {"ok": True, "job": row}
+    # 频道对应的邮箱保存在 channels.description（频道管理中「描述」字段即邮箱）
+    channel_email = ""
+    channel_name = (row.get("channel_name") or "").strip()
+    if channel_name:
+        ch_row = fetch_one(
+            sql.SQL("SELECT description FROM public.channels WHERE channel_name = %s"),
+            (channel_name,),
+        )
+        channel_email = ((ch_row or {}).get("description") or "").strip()
+    return {"ok": True, "job": row, "channel_email": channel_email}
 
 
 # ═══════════════════════════════════════════════════════════

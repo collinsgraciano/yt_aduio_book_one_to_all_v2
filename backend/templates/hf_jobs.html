@@ -550,7 +550,7 @@ async function loadJobDetailInto(jobId) {
             body.innerHTML = `<div class="alert alert-warning py-2 mb-0">${escapeHtml(data.error || '查询失败')}</div>`;
             return;
         }
-        body.innerHTML = buildJobDetailHtml(data.job);
+        body.innerHTML = buildJobDetailHtml(data.job, data.channel_email || '');
     } catch (e) {
         if (expandedJobId !== jobId) return;
         const body = document.querySelector(`#jobs-tbody tr.job-detail-row[data-detail-for="${jobId}"] .job-detail-body`);
@@ -559,12 +559,19 @@ async function loadJobDetailInto(jobId) {
     }
 }
 
-function buildJobDetailHtml(j) {
+function buildJobDetailHtml(j, channelEmail) {
+    const email = (channelEmail || '').trim();
+    const emailCopyBtn = email
+        ? `<button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 ms-2" data-copy-text="${escapeHtml(email)}" onclick="copyJobDetailText(this, '频道邮箱')" title="一键复制频道邮箱"><i class="bi bi-clipboard"></i> 复制</button>`
+        : '';
     const fields = [
         ['Job ID', `${j.job_id}`],
         ['类型', escapeHtml(j.job_type || '')],
         ['书籍 ID', `<code>${escapeHtml(j.book_id || '')}</code>`],
         ['频道', escapeHtml(j.channel_name || '-')],
+        ['频道邮箱', email
+            ? `<code>${escapeHtml(email)}</code>${emailCopyBtn}`
+            : '<span class="text-muted">-</span>'],
         ['状态', hfJobStatusBadge(j.status)],
         ['Worker ID', `<code>${escapeHtml(j.worker_id || '-')}</code>`],
         ['重试次数', j.retry_count || 0],
@@ -577,7 +584,14 @@ function buildJobDetailHtml(j) {
         `<tr><td class="text-muted" style="width:110px;white-space:nowrap">${k}</td><td>${v}</td></tr>`).join('') + '</table>';
     let right = '';
     if (j.result) {
-        right += `<div class="mb-2"><div class="text-muted small fw-semibold mb-1">结果</div><pre class="small bg-light p-2 rounded mb-0" style="max-height:240px;overflow:auto">${escapeHtml(JSON.stringify(j.result, null, 2))}</pre></div>`;
+        const resultText = JSON.stringify(j.result, null, 2);
+        right += `<div class="mb-2">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+                <div class="text-muted small fw-semibold">结果</div>
+                <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" data-copy-text="${escapeHtml(resultText)}" onclick="copyJobDetailText(this, '结果')" title="一键复制结果"><i class="bi bi-clipboard"></i> 复制结果</button>
+            </div>
+            <pre class="small bg-light p-2 rounded mb-0" style="max-height:240px;overflow:auto">${escapeHtml(resultText)}</pre>
+        </div>`;
     }
     if (j.error_message) {
         right += `<div class="mb-2"><div class="text-muted small fw-semibold mb-1">错误信息</div><pre class="small text-danger bg-light p-2 rounded mb-0" style="max-height:240px;overflow:auto">${escapeHtml(j.error_message)}</pre></div>`;
@@ -587,6 +601,17 @@ function buildJobDetailHtml(j) {
         <div class="${colCls}">${left}</div>
         ${right ? `<div class="${colCls}">${right}</div>` : ''}
     </div>`;
+}
+
+// 任务详情内一键复制（邮箱 / 结果）：文本放在按钮 data-copy-text 中，避免拼进 onclick 参数
+async function copyJobDetailText(btn, label) {
+    const text = btn.dataset.copyText || '';
+    if (!text) {
+        showToast(`没有可复制的${label}`, 'warning');
+        return;
+    }
+    const ok = await copyTextToClipboard(text);
+    showToast(ok ? `${label}已复制到剪贴板` : '复制失败，请手动选中复制', ok ? 'success' : 'danger');
 }
 
 function changePage(delta) {
